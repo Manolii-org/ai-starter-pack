@@ -328,6 +328,7 @@ def clean_coderabbit_body(body, head):
     except (json.JSONDecodeError, ValueError):
         return False
     return (isinstance(value, dict) and value.get("kind") == "reviewed"
+            and value.get("pathFiltersExcludedFiles", False) is False
             and value.get("sourceCommitId") == head and value.get("coveredCommitId") == head)
 
 
