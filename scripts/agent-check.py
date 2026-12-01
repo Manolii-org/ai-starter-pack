@@ -935,6 +935,15 @@ def config_for(root: Path) -> dict:
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
             if not isinstance(item.get("paths", ["*"]), list):
                 raise ValueError(f"{identifier}: paths must be an array")
+            dotenv_dirs = item.get("dotenv_directories", [])
+            if not isinstance(dotenv_dirs, list) or any(
+                not isinstance(directory, str) or Path(directory).is_absolute()
+                or Path(directory).as_posix() != directory or ".." in Path(directory).parts
+                for directory in dotenv_dirs
+            ):
+                raise ValueError(f"{identifier}: dotenv_directories must name exact repository directories")
+            for directory in dotenv_dirs:
+                inside(root, directory)
             if kind == "environments":
                 outputs = item.get("ready_build_outputs", [])
                 if not isinstance(outputs, list) or any(
@@ -1374,13 +1383,16 @@ def readiness_status(previous: str | None, current: str | None) -> str:
 
 
 def dotenv_identity(root: Path, plan: dict, key: bytes) -> dict[str, str | None]:
-    """Keyed digests of ignored .env* files where checks and setup run.
+    """Keyed digests of ignored .env* files used by checks and setup.
 
     Frameworks read them during builds and tests, but Git ignores them, so the
     candidate snapshot does not. Keyed so cache files never hold a bare hash.
     """
     require_source_scope(root)
-    directories = {"."} | {item.get("cwd", ".") for item in [*plan["checks"], *plan["environments"]]}
+    directories = {"."}
+    for item in [*plan["checks"], *plan["environments"]]:
+        directories.add(item.get("cwd", "."))
+        directories.update(item.get("dotenv_directories", []))
     result: dict[str, str | None] = {}
     budget = [READY_IDENTITY_MAX_ENTRIES, READY_IDENTITY_MAX_BYTES]
     for directory in sorted(directories):
