@@ -188,6 +188,50 @@ def check_probe_finds_single_hook_root_marker() -> None:
         fail("single-marker", f"expected the marked repo {marked}, landed in {landed}")
 
 
+def check_refuses_multi_repo_parent_as_project_dir() -> None:
+    """Multi-repo web session: CLAUDE_PROJECT_DIR is the PARENT of the repos.
+
+    It exists, is not a repository, and HOME (/root) is elsewhere, so before this
+    check the probe accepted it and hooks wrote .ai/ state into /home/user
+    (Manolii master canary, 2026-11-23). With no marked sibling it must skip.
+    """
+    probe = _probe()
+    with tempfile.TemporaryDirectory() as td:
+        parent = Path(td).resolve()
+        _init_repo(parent / "repo-a")
+        _init_repo(parent / "repo-b")
+        landed = _run(probe, parent, {"CLAUDE_PROJECT_DIR": str(parent)})
+    if landed != "<skipped>":
+        fail("multi-repo-parent", f"expected the probe to skip, landed in {landed}")
+
+
+def check_multi_repo_parent_falls_through_to_marker() -> None:
+    """Same parent, one sibling marked: the probe resolves to that sibling."""
+    probe = _probe()
+    with tempfile.TemporaryDirectory() as td:
+        parent = Path(td).resolve()
+        marked = _init_repo(parent / "repo-a")
+        (marked / ".ai").mkdir()
+        (marked / ".ai" / "hook-root").write_text("", encoding="utf-8")
+        _init_repo(parent / "repo-b")
+        landed = _run(probe, parent, {"CLAUDE_PROJECT_DIR": str(parent)})
+    if landed != str(marked):
+        fail("multi-repo-marker", f"expected the marked repo {marked}, landed in {landed}")
+
+
+def check_repo_with_nested_repos_is_still_honoured() -> None:
+    """A real repository that contains nested repos is a project, not a parent."""
+    probe = _probe()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        repo = _init_repo(root / "proj")
+        _init_repo(repo / "vendor-lib")
+        (root / "elsewhere").mkdir()
+        landed = _run(probe, root / "elsewhere", {"CLAUDE_PROJECT_DIR": str(repo)})
+    if landed != str(repo):
+        fail("nested-repos", f"expected {repo}, landed in {landed}")
+
+
 def check_probe_is_ambiguous_safe_with_two_markers() -> None:
     """Two markers is ambiguous — must fall back to $PWD, not guess."""
     probe = _probe()
@@ -409,6 +453,9 @@ def main() -> int:
         check_probe_honours_valid_var,
         check_probe_finds_single_hook_root_marker,
         check_probe_is_ambiguous_safe_with_two_markers,
+        check_refuses_multi_repo_parent_as_project_dir,
+        check_multi_repo_parent_falls_through_to_marker,
+        check_repo_with_nested_repos_is_still_honoured,
         check_refuses_to_run_in_a_non_repo_home,
         check_refuses_when_home_has_a_stale_git_entry,
         check_still_runs_when_home_is_itself_a_repo,
@@ -428,7 +475,7 @@ def main() -> int:
         for f in failures:
             print(f"  ✗ {f}")
         return 1
-    print("✔ plugin hook cwd probe: 14 cases pass (resolves, exports, never runs in a non-repo $HOME)")
+    print("✔ plugin hook cwd probe: 17 cases pass (resolves, exports, never runs in a non-repo $HOME or a multi-repo parent)")
     return 0
 
 

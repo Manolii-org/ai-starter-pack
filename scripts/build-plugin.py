@@ -200,9 +200,18 @@ def build_hooks_config() -> dict:
     # skips with exit 0 rather than running somewhere it would pollute. Fail-open on
     # the permission decision, fail-safe on the filesystem. A genuine repository at
     # $HOME still proceeds, hence the .git test.
+    # Multi-repo parent (Manolii master, canary 2026-11-23): a Claude Code session
+    # attached to several repos exports CLAUDE_PROJECT_DIR as their PARENT (e.g.
+    # /home/user). That directory exists, so step 1 used to accept it and every hook
+    # wrote .ai/ state there — and HOME is /root on the web, so the $HOME guard below
+    # never fired. `_mp DIR` is true only for a directory that is not itself a git
+    # top level yet directly holds git repos; step 1 skips such a value and the
+    # final guard refuses it. Plain directories (no child repos) are unaffected.
     CWD_PROBE = (
+        '_mp() { [ "$(cd "$1" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
+        '!= "$(cd "$1" 2>/dev/null && pwd -P)" ] && ls -d "$1"/*/.git >/dev/null 2>&1; }; '
         '_R="${CLAUDE_PROJECT_DIR:-}"; '
-        '{ [ -n "$_R" ] && [ -d "$_R" ]; } || '
+        '{ [ -n "$_R" ] && [ -d "$_R" ] && ! _mp "$_R"; } || '
         '_R="$(git rev-parse --show-toplevel 2>/dev/null)"; '
         'if [ -z "$_R" ]; then _n=0; for _c in "$PWD"/*; do '
         '[ -f "$_c/.ai/hook-root" ] && { _R="$_c"; _n=$((_n+1)); }; done; '
@@ -228,9 +237,10 @@ def build_hooks_config() -> dict:
         '_RP="$(cd "$_R" 2>/dev/null && pwd -P)"; '
         '_HP="$(cd "${HOME:-/nonexistent}" 2>/dev/null && pwd -P)"; '
         '_GT="$(cd "$_R" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)"; '
-        'if [ -n "$_HP" ] && [ "$_RP" = "$_HP" ] && [ "$_GT" != "$_RP" ]; then '
+        'if [ "$_GT" != "$_RP" ] && { { [ -n "$_HP" ] && [ "$_RP" = "$_HP" ]; } || _mp "$_R"; }; then '
         'echo "[manolii-hook] no repository root resolved (would run in the home '
-        'directory) — skipping to avoid writing .ai/ state outside a repo" >&2; '
+        'directory or a multi-repo parent) — skipping to avoid writing .ai/ state '
+        'outside a repo" >&2; '
         'exit 0; fi; '
         # `cd` alone is NOT sufficient (Codex #71, second P1). Several bundled
         # entrypoints read CLAUDE_PROJECT_DIR directly and fall back to their OWN
