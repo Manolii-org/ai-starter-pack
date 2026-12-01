@@ -10,11 +10,15 @@
     },
     ".claude/skills/autonomy-follow-through/SKILL.md": {
       "kind": "file",
-      "sha256": "cdb24aaf9a66c0fe32e8806080c97ffea86c93324df12752ebc6a986b37770ce"
+      "sha256": "b3cdc8db9250d30547d1686752814ba6ad86a9af78144c441208205dce72dab1"
     },
     ".claude/skills/autonomy-follow-through/evals/cases.json": {
       "kind": "file",
-      "sha256": "b502eb50ca1b37fed21203333f83686c194bd4f2e50516b7435ac178a811cbbd"
+      "sha256": "507212440353a09d2d3f97addd350cf47d87ac1de4c26b35ef8617cd6549e89e"
+    },
+    ".claude/skills/autonomy-follow-through/review-evidence.md": {
+      "kind": "file",
+      "sha256": "901cdccb271ca3011584c3c43ad84fac4cb9ece251fe7884f87c76518913be4f"
     },
     ".claude/skills/compatibility-improvement/SKILL.md": {
       "kind": "file",
@@ -38,11 +42,11 @@
     },
     "AGENTS.md": {
       "kind": "block",
-      "sha256": "d9c3e8200fe702ca1737485bad490d12b66c36aa2f72ac135f228d3ced6a3ca7"
+      "sha256": "9602b533aa45a0bc6a44121e66bf5c4d105857d0e81ff63ab2d3aaad58e56082"
     },
     "CLAUDE.md": {
       "kind": "block",
-      "sha256": "ba00ea14eb3642e06960658bbab241b81238e21c556a01f5e854c7794cc94ecb"
+      "sha256": "97527a606bc5c01be51b5e51880e3fae092136edafa4147596e6598f7727454a"
     }
   },
   "plugin": "platform/framework",
