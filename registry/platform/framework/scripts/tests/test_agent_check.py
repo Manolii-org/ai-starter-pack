@@ -1480,10 +1480,31 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check("--provision", expected=1)
         self.assertFalse(self.receipt()["cached"])
 
+    def test_github_cli_failure_invalidates_cached_pass_without_a_path_change(self):
+        directory = self.root / "node_modules/bin"
+        directory.mkdir(parents=True)
+        binary = directory / "gh"
+        binary.write_text("#!/bin/sh\nprintf 'gh version 2.81.0\\n'\n")
+        binary.chmod(0o755)
+        self.config["checks"][0].update({"tools": ["gh"], "commands": [["gh", "--version"]]})
+        self.save_config()
+        env = {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"]}
+
+        self.run_check(env=env)
+        self.assertEqual(self.receipt()["tool_versions"]["gh"], "gh version 2.81.0")
+        self.run_check(env=env)
+        self.assertTrue(self.receipt()["cached"])
+
+        binary.write_text("#!/bin/sh\nexit 4\n")
+        self.run_check(env=env, expected=1)
+        self.assertFalse(self.receipt()["cached"])
+        self.assertEqual(self.receipt()["tool_versions"]["gh"], "unavailable")
+
     def test_tool_version_changes_invalidate_cached_pass(self):
         directory = self.root / "node_modules/bin"
         directory.mkdir(parents=True)
-        for tool, executable, old, new in (("node", "node", "v22.1.0", "v22.2.0"),
+        for tool, executable, old, new in (("gh", "gh", "gh version 2.81.0", "gh version 2.82.0"),
+                                           ("node", "node", "v22.1.0", "v22.2.0"),
                                            ("swift", "swiftc", "Apple Swift version 6.2.0", "Apple Swift version 6.2.1")):
             with self.subTest(tool=tool):
                 binary = directory / executable
