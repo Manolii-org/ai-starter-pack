@@ -66,6 +66,8 @@ Recipe details that keep receipts honest:
 - For a command that builds workspaces from the repository root, set
   `dotenv_directories` to the directories whose dotenv files the command uses.
   For example, declare `["apps/web"]` for a root command that loads `apps/web/.env`.
+  On a setup environment, the declared files also bind the setup receipt. The
+  validator reruns setup when that input changes and checks it again afterward.
 - For a linked workspace, `ready_build_outputs` can name exact repository-relative
   files or directories that validation generates from tracked source.
   For example, `packages/shared/dist` can be out of scope for dependency readiness

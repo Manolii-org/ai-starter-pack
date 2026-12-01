@@ -1154,24 +1154,22 @@ def environment_tools(item: dict, tools: dict, plan: dict) -> dict:
 
 
 def environment_digest(root: Path, item: dict, tools: dict, key: bytes, inherited: dict,
-                       *, plan: dict | None = None) -> str:
+                       *, plan: dict | None = None) -> str | None:
     require_source_scope(root)
     inputs = {}
     for name in item.get("inputs", []):
         path = inside(root, name)
         inputs[name] = sha(path.read_bytes()) if path.is_file() else None
-    # A declared `dotenv_directories` is part of the environment's own inputs
-    # but lives outside tracked source. Bind keyed dotenv fingerprints for the
-    # declared directories alone so a change invalidates the saved receipt,
-    # mirroring the candidate PASS reuse of `identity["dotenv"]`. Absent key
-    # preserves the prior digest shape for environments without declarations.
-    payload: dict = {"tool_contract": "agent-environment-tools/v2", "recipe": item, "inputs": inputs,
-                     "tools": environment_tools(item, tools, plan) if plan is not None else tools,
-                     "execution_environment": environment_fingerprint(key, execution_environment(item, inherited))}
-    declared = item.get("dotenv_directories", [])
-    if declared:
-        payload["dotenv"] = dotenv_identity(root, {"checks": [], "environments": [item]}, key)
-    return sha(encoded(payload))
+    identity: dict = {"tool_contract": "agent-environment-tools/v2", "recipe": item, "inputs": inputs,
+                      "tools": environment_tools(item, tools, plan) if plan is not None else tools,
+                      "execution_environment": environment_fingerprint(key, execution_environment(item, inherited))}
+    directories = set(item.get("dotenv_directories", []))
+    if directories:
+        dotenv = dotenv_directory_identity(root, directories, key)
+        if any(value is None for value in dotenv.values()):
+            return None
+        identity["dotenv"] = dotenv
+    return sha(encoded(identity))
 
 
 def ready_path(root: Path, value: str) -> Path:
@@ -1402,6 +1400,11 @@ def dotenv_identity(root: Path, plan: dict, key: bytes) -> dict[str, str | None]
     for item in [*plan["checks"], *plan["environments"]]:
         directories.add(item.get("cwd", "."))
         directories.update(item.get("dotenv_directories", []))
+    return dotenv_directory_identity(root, directories, key)
+
+
+def dotenv_directory_identity(root: Path, directories: set[str], key: bytes) -> dict[str, str | None]:
+    require_source_scope(root)
     result: dict[str, str | None] = {}
     budget = [READY_IDENTITY_MAX_ENTRIES, READY_IDENTITY_MAX_BYTES]
     for directory in sorted(directories):
@@ -1611,9 +1614,11 @@ def main(argv=None) -> int:
         # Candidate authority starts at the readiness actually validated by
         # setup/reuse. A later scan may compare it, never replace this baseline.
         ready_identities: dict[str, str | None] = {}
+        setup_input_digests: dict[str, str | None] = {}
         results.append(execute(root, {"id": "diff-check", "commands": [["git", "diff", "--check", plan["base"]]]}, inherited))
         for environment in plan["environments"]:
             env_digest = environment_digest(root, environment, tools, key, inherited, plan=plan)
+            cache_reusable = cache_reusable and env_digest is not None
             # One slot per environment prevents an earlier tool fingerprint
             # from resurrecting success after a failed reinstall changes tools.
             env_receipt = state / "environments" / f"environment-{sha(encoded(environment['id']))}.json"
@@ -1626,11 +1631,14 @@ def main(argv=None) -> int:
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     print(f"AGENT-CHECK {environment['id']}: invalid environment receipt; frozen setup needs validation")
             current_ready = ready_identity(root, environment, key=key)
-            if (isinstance(previous_environment, dict) and previous_environment.get("digest") == env_digest
+            if (env_digest is not None and isinstance(previous_environment, dict)
+                    and previous_environment.get("digest") == env_digest
                     and isinstance(previous_environment.get("result"), dict)
                     and previous_environment["result"].get("status") == "passed" and ready
                     and current_ready is not None and previous_environment.get("ready") == current_ready):
                 ready_identities[environment["id"]] = current_ready
+                if environment.get("dotenv_directories"):
+                    setup_input_digests[environment["id"]] = env_digest
                 reused_environments.append((environment, env_receipt, env_digest, current_ready,
                     environment_tools(environment, tools, plan),
                     environment_fingerprint(key, execution_environment(environment, inherited))))
@@ -1654,6 +1662,9 @@ def main(argv=None) -> int:
                 # later selected environment can replace any of those tools.
                 tools = versions(root, plan, inherited)
                 validated_digest = environment_digest(root, environment, tools, key, inherited, plan=plan)
+                cache_reusable = cache_reusable and validated_digest is not None
+                if environment.get("dotenv_directories"):
+                    setup_input_digests[environment["id"]] = validated_digest
                 validated_ready = ready_identity(root, environment, key=key)
                 ready_identities[environment["id"]] = validated_ready
                 provisioned.append((environment, env_receipt, input_digest, validated_digest, validated_ready, result,
@@ -1722,7 +1733,7 @@ def main(argv=None) -> int:
                               if status == "unavailable" else
                               "provisioned environment invalidated by later provisioning or changed inputs; rerun with --provision")
                 report_context_change(environment["id"], changed)
-            else:
+            elif validated_digest is not None:
                 write_json(env_receipt, {"digest": validated_digest, "result": result, "ready": validated_ready})
         identity: dict = {"schema": SCHEMA, "source": sha(Path(__file__).read_bytes()),
                     "config": config, "plan": plan, "tools": tools, "snapshot": before,
@@ -1761,6 +1772,17 @@ def main(argv=None) -> int:
                 current_tools = versions(root, plan, inherited)
                 context_stable = current_tools == tools
                 changed_context = changed_tool_contexts(tools, current_tools)
+            # A change between setup and the candidate's first dotenv scan
+            # must still be compared with the inputs that produced setup output.
+            changed_setup = [item["id"] for item in plan["environments"]
+                             if item["id"] in setup_input_digests
+                             and environment_digest(root, item, tools, key, inherited, plan=plan)
+                             != setup_input_digests[item["id"]]]
+            if changed_setup:
+                context_stable = False
+                changed_context.append("setup-inputs")
+                for identifier in changed_setup:
+                    (state / "environments" / f"environment-{sha(encoded(identifier))}.json").unlink(missing_ok=True)
             current_ready_identities = {
                 item["id"]: ready_identity(root, item, key=key) for item in plan["environments"]}
             dependency_statuses = []

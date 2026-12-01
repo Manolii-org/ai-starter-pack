@@ -2740,6 +2740,52 @@ class AgentCheckTests(unittest.TestCase):
         stored = "".join(path.read_text() for path in state.rglob("*.json"))
         self.assertNotIn("SYNTHETIC_SETUP_MODE", stored)
 
+    def test_declared_workspace_dotenv_change_reprovisions_setup(self):
+        with open(self.root / ".gitignore", "a") as stream:
+            stream.write(".env.local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore setup dotenv")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        dotenv = workspace / ".env.local"
+        dotenv.write_text("MODE=first\n")
+        self.config["environments"] = [{
+            "id": "setup",
+            "dotenv_directories": ["apps/web"],
+            "ready_paths": ["node_modules/setup-output"],
+            "commands": [[sys.executable, "-c", "from pathlib import Path; "
+                "output = Path('node_modules/setup-output'); output.parent.mkdir(exist_ok=True); "
+                "output.write_bytes(Path('apps/web/.env.local').read_bytes())"]],
+        }]
+        check = self.config["checks"][0]
+        check["environment"] = "setup"
+        check["commands"] = [[sys.executable, "-c", "from pathlib import Path; "
+            "assert Path('node_modules/setup-output').read_bytes() == Path('apps/web/.env.local').read_bytes()"]]
+        self.save_config()
+        self.run_check("--provision")
+        self.run_check("--provision")
+        self.assertTrue(self.receipt()["cached"])
+
+        dotenv.write_text("MODE=second\n")
+        self.run_check("--provision")
+        self.assertFalse(self.receipt()["cached"])
+        self.assertEqual((self.root / "node_modules/setup-output").read_bytes(), dotenv.read_bytes())
+
+        runner = load("agent-check")
+        scan = runner.dotenv_identity
+
+        def change_after_setup(root, plan, key):
+            if plan["checks"]:
+                dotenv.write_text("MODE=third\n")
+            return scan(root, plan, key)
+
+        with mock.patch.object(runner, "dotenv_identity", side_effect=change_after_setup):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provision"]), 1)
+        results = {item["id"]: item["status"] for item in self.receipt()["results"]}
+        self.assertEqual(results["context-stability"], "failed")
+        self.assertNotIn("test", results)
+
     def test_unreadable_or_directory_dotenv_binds_state_without_blocking(self):
         runner = load("agent-check")
         plan = {"checks": [], "environments": []}
