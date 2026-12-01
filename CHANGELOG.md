@@ -102,7 +102,8 @@
 ### Security
 
 - Refreshed the feature-controls and exploratory-bug-bash harness lockfiles
-  to pick up patched transitive dependencies. Updated the exact ESLint and
+  to pick up patched transitive dependencies, including `cross-spawn` and
+  Hono. Updated the exact ESLint and
   TypeScript-ESLint pins for patched minimatch resolution, and regenerated
   the plugin and platform registry harness copies.
 - **Production identifier removed; leak lint widened.** A production Supabase
