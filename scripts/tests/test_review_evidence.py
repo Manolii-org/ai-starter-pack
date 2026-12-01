@@ -53,6 +53,18 @@ def test_actual_clean_summary_requires_no_synthetic_approval():
                                        "state": "COMMENTED", "body": ""}], SHA) == "none"
 
 
+
+@pytest.mark.parametrize("excluded", ["true", "null", "0", '"false"'])
+def test_clean_summary_requires_complete_path_coverage(excluded):
+    body = BODY.replace('"kind":"reviewed"', '"kind":"reviewed","pathFiltersExcludedFiles":' + excluded)
+    assert not verdict([dict(COMMENT, body=body)])
+
+
+def test_explicitly_empty_path_exclusions_are_compatible():
+    body = BODY.replace('"kind":"reviewed"', '"kind":"reviewed","pathFiltersExcludedFiles":false')
+    assert verdict([dict(COMMENT, body=body)])
+
+
 def test_generated_header_preserves_raw_body_provenance():
     wrapped = with_provenance(dict(COMMENT, body=module.GENERATED_HEADER + BODY))
     assert module.coderabbit_clean_summary([wrapped], SHA, REPO, 201)
