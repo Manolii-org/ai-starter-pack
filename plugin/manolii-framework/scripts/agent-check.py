@@ -934,6 +934,15 @@ def config_for(root: Path) -> dict:
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
             if not isinstance(item.get("paths", ["*"]), list):
                 raise ValueError(f"{identifier}: paths must be an array")
+            if kind == "environments":
+                outputs = item.get("ready_build_outputs", [])
+                if not isinstance(outputs, list) or any(
+                    not isinstance(output, str) or Path(output).is_absolute()
+                    or Path(output).as_posix() != output or len(Path(output).parts) < 2
+                    or {"..", "node_modules"}.intersection(Path(output).parts)
+                    for output in outputs
+                ):
+                    raise ValueError(f"{identifier}: ready_build_outputs must name exact workspace paths")
     environments = {item["id"] for item in config.get("environments", [])}
     for check in config.get("checks", []):
         if check.get("environment") and check["environment"] not in environments:
@@ -1187,6 +1196,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     digest = hmac.new(key, domain, hashlib.sha256) if key is not None else hashlib.sha256(domain)
     remaining_entries = READY_IDENTITY_MAX_ENTRIES
     remaining_bytes = READY_IDENTITY_MAX_BYTES
+    build_outputs = {root / output for output in item.get("ready_build_outputs", [])}
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
     missing_paths: list[Path] = []
@@ -1325,6 +1335,11 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                     entry_details = full.lstat()
                     if entry in READY_IDENTITY_SKIP and (stat.S_ISDIR(entry_details.st_mode)
                                                          or stat.S_ISLNK(entry_details.st_mode)):
+                        continue
+                    # A linked workspace can produce build output during validation.
+                    # Match the declared physical path and keep symlinks and installed packages bound.
+                    if real / entry in build_outputs and (stat.S_ISDIR(entry_details.st_mode)
+                                                          or stat.S_ISREG(entry_details.st_mode)):
                         continue
                     relative = f"{logical}/{entry}"
                     if not add(relative, full, entry_details):

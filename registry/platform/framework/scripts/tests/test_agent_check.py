@@ -2712,6 +2712,39 @@ class AgentCheckTests(unittest.TestCase):
         (package / ".vite").mkdir()  # excluded tool cache; moves the target's mtime and ctime
         self.assertEqual(first, runner.ready_identity(self.root, item))
 
+    def test_only_declared_workspace_build_directory_is_excluded_from_readiness(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        package.mkdir(parents=True)
+        source = package / "index.js"
+        source.write_text("local source")
+        installed = self.root / "node_modules/vendor/dist"
+        installed.mkdir(parents=True)
+        installed_file = installed / "index.js"
+        installed_file.write_text("installed dependency")
+        (self.root / "node_modules/shared").symlink_to(package, target_is_directory=True)
+        item = {"ready_paths": ["node_modules"],
+                "ready_build_outputs": ["packages/shared/dist", "packages/shared/tsconfig.tsbuildinfo"]}
+        initial = runner.ready_identity(self.root, item)
+        self.assertIsNotNone(initial)
+
+        output = package / "dist"
+        output.mkdir()
+        (output / "index.js").write_text("generated output")
+        (package / "tsconfig.tsbuildinfo").write_text("generated incremental state")
+        self.assertEqual(initial, runner.ready_identity(self.root, item))
+        installed_file.write_text("changed dependency")
+        changed_install = runner.ready_identity(self.root, item)
+        self.assertNotEqual(initial, changed_install)
+        source.write_text("changed local source")
+        changed_source = runner.ready_identity(self.root, item)
+        self.assertNotEqual(changed_install, changed_source)
+
+        (output / "index.js").unlink()
+        output.rmdir()
+        output.symlink_to(installed, target_is_directory=True)
+        self.assertNotEqual(changed_source, runner.ready_identity(self.root, item))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)
