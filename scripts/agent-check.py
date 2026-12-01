@@ -1160,9 +1160,18 @@ def environment_digest(root: Path, item: dict, tools: dict, key: bytes, inherite
     for name in item.get("inputs", []):
         path = inside(root, name)
         inputs[name] = sha(path.read_bytes()) if path.is_file() else None
-    return sha(encoded({"tool_contract": "agent-environment-tools/v2", "recipe": item, "inputs": inputs,
-                        "tools": environment_tools(item, tools, plan) if plan is not None else tools,
-                        "execution_environment": environment_fingerprint(key, execution_environment(item, inherited))}))
+    # A declared `dotenv_directories` is part of the environment's own inputs
+    # but lives outside tracked source. Bind keyed dotenv fingerprints for the
+    # declared directories alone so a change invalidates the saved receipt,
+    # mirroring the candidate PASS reuse of `identity["dotenv"]`. Absent key
+    # preserves the prior digest shape for environments without declarations.
+    payload: dict = {"tool_contract": "agent-environment-tools/v2", "recipe": item, "inputs": inputs,
+                     "tools": environment_tools(item, tools, plan) if plan is not None else tools,
+                     "execution_environment": environment_fingerprint(key, execution_environment(item, inherited))}
+    declared = item.get("dotenv_directories", [])
+    if declared:
+        payload["dotenv"] = dotenv_identity(root, {"checks": [], "environments": [item]}, key)
+    return sha(encoded(payload))
 
 
 def ready_path(root: Path, value: str) -> Path:
