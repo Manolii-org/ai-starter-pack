@@ -582,6 +582,7 @@ def require_content_path_scope(path: Path) -> None:
 
 TOOLS = {
     "git": ["git", "--version"],
+    "gh": ["gh", "--version"],
     # Optional Pack Linux source-executor contract; never selected by the
     # portable consumer recipe. Unknown/missing tools remain unavailable.
     "bwrap": ["/usr/bin/bwrap", "--version"],
