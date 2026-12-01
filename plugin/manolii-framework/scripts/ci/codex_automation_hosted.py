@@ -52,6 +52,10 @@ BACKUP_REASONS = frozenset({
     "hosted_credential_unavailable", "profile_probe_unavailable",
     "profile_session_expiry_unverified", "profile_capacity_exhausted",
 })
+SCHEDULED_WORKLOAD_SECONDS = {
+    "prompt-evolution-pilot": 14_700,
+    "cost-review-weekly": 2_400,
+}
 
 _state: dict = {}
 
@@ -245,6 +249,40 @@ def _assignment(repository: str, role: str, policy: dict, workflow: str) -> dict
     return assignment
 
 
+def prepare_scheduled_login(policy: dict, home: Path, token: str, workload: str) -> dict:
+    """Admit an explicitly consented, default-branch scheduled CLI operation."""
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    workflow = os.environ.get("GITHUB_WORKFLOW_REF", "")
+    sha = os.environ.get("GITHUB_SHA", "")
+    if (
+        workload not in SCHEDULED_WORKLOAD_SECONDS
+        or not profiles.REPO.fullmatch(repository.lower())
+        or workflow != f"{repository}/.github/workflows/{workload}.yml@refs/heads/main"
+        or os.environ.get("GITHUB_REF") != "refs/heads/main"
+        or os.environ.get("GITHUB_WORKFLOW_SHA") != sha
+        or not re.fullmatch(r"[a-f0-9]{40}", sha)
+        or os.environ.get("GITHUB_EVENT_NAME") not in {"schedule", "workflow_dispatch"}
+    ):
+        raise ProfileError("profile_host_access_unverified")
+    if policy.get("data_sensitivity") != "internal" or credential_mode(policy) != "access_only":
+        raise ProfileError("profile_scheduled_policy_invalid")
+    assignment = _assignment(repository.lower(), workload, policy, workflow)
+    if not token:
+        raise ProfileError("hosted_credential_unavailable")
+    try:
+        home.mkdir(mode=0o700)
+    except OSError:
+        raise ProfileError("profile_session_unprotected") from None
+    admitted = False
+    try:
+        _, snapshot = _prepare_access_only(assignment, home, token, SCHEDULED_WORKLOAD_SECONDS[workload])
+        admitted = True
+        return snapshot
+    finally:
+        if not admitted:
+            (home / "auth.json").unlink(missing_ok=True)
+
+
 def persist() -> str:
     """Write a rotated login back once, only over the login this run started from."""
     home, coords, token, start = (_state.get(k) for k in ("home", "coords", "token", "start"))
@@ -335,16 +373,7 @@ def _prepare_session(assignment: dict, home: Path, *, backup=False) -> tuple[dic
         if backup:
             home.mkdir(mode=0o700, exist_ok=True)
         # A different worker may have refreshed since this run was admitted.
-        _load_login(home, _state["token"], assignment["credential"], "access_only", backup=backup)
-        auth = profiles.read_auth(home, assignment, require_refresh=False)
-        seconds = _state["seconds"]
-        profiles.require_session_lifetime(auth, seconds=seconds)
-        account, limits = profiles.account_probe(home, refresh=False)
-        snapshot = profiles.capacity(account, limits, assignment)
-        auth = profiles.read_auth(home, assignment, require_refresh=False)
-        profiles.require_session_lifetime(auth, seconds=seconds)
-        snapshot["credential"] = "access_only"
-        return auth, snapshot
+        return _prepare_access_only(assignment, home, _state["token"], _state["seconds"], backup=backup)
     if _state["start"] is None:
         auth = _load_login(home, _state["token"], assignment["credential"], "refresh")
         _state["start"] = fingerprint(auth)
@@ -373,4 +402,16 @@ def _prepare_session(assignment: dict, home: Path, *, backup=False) -> tuple[dic
                 raise
             outcome = "writeback_failed"
     snapshot["credential"] = outcome
+    return auth, snapshot
+
+
+def _prepare_access_only(assignment: dict, home: Path, token: str, seconds: int, *, backup=False) -> tuple[dict, dict]:
+    _load_login(home, token, assignment["credential"], "access_only", backup=backup)
+    auth = profiles.read_auth(home, assignment, require_refresh=False)
+    profiles.require_session_lifetime(auth, seconds=seconds)
+    account, limits = profiles.account_probe(home, refresh=False)
+    snapshot = profiles.capacity(account, limits, assignment)
+    auth = profiles.read_auth(home, assignment, require_refresh=False)
+    profiles.require_session_lifetime(auth, seconds=seconds)
+    snapshot["credential"] = "access_only"
     return auth, snapshot
