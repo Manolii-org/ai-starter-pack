@@ -3,14 +3,66 @@
 Canonical home for AI Starter Pack reusable GitHub Actions workflows. Consumed via:
 
 ```yaml
-uses: manolii-org/ai-starter-pack/.github/workflows/<name>-reusable.yml@v1.25.1
+uses: manolii-org/ai-starter-pack/.github/workflows/<name>-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
 ```
 
 Frozen at v1 (additive=non-breaking; rename/remove/default-change=v2).
 
-Pin pack releases (`vX.Y.Z`, full commit SHA preferred). Component tags
-(`email-capture-vX.Y.Z`, `feature-controls-vX.Y.Z`) are not pack releases and
-never move `v1`; see README § Tag namespaces.
+**Pin the full commit SHA of a pack release, with the version as a trailing
+comment** (`@<sha> # vX.Y.Z`). A tag pin runs whatever the tag points at today,
+with your secrets; a SHA cannot be moved. Renovate (via the
+`github>Manolii-org/ai-starter-pack` preset) converts remaining tag pins and
+proposes each release as one grouped, reviewed PR. `workflow-security-reusable.yml`
+enforces SHA pins in your repo. Component tags (`email-capture-vX.Y.Z`,
+`feature-controls-vX.Y.Z`) are not pack releases and never move `v1`; see
+README § Tag namespaces.
+
+Each pack release's job summary (`release-tag.yml` → *release security diff*)
+lists what changed since the previous release in triggers, permissions, secrets
+referenced, external `uses:`, event/input expressions inside `run:` and hosts —
+read it before approving the grouped Renovate PR.
+
+## Workflow security (`workflow-security-reusable.yml`)
+
+```yaml
+jobs:
+  workflow-security:
+    uses: Manolii-org/ai-starter-pack/.github/workflows/workflow-security-reusable.yml@<sha> # vX.Y.Z
+    with:
+      pack_ref: <sha> # vX.Y.Z — same commit as the uses: pin
+```
+
+Pass `pack_ref` explicitly: the scripts are checked out from that commit, so
+they match the workflow you pinned. If `pack_ref` is empty the workflow falls
+back to `job.workflow_sha`, and fails loudly if that cannot be resolved —
+it never falls back to the pack's default branch.
+
+Fails when any `uses:` in your workflows or composite actions is not pinned to a
+full commit SHA — composite actions under `.github/actions/` and every local
+action a workflow calls as `uses: ./<dir>`, wherever it lives (`allow_ref` takes newline-separated full-match regexes for
+deliberate exceptions), and when actionlint reports errors. zizmor runs as a
+ratchet against `zizmor_baseline` (default `config/zizmor-baseline.json`) when
+that file exists, and report-only otherwise. Needs no secrets. Scanner
+versions and hashes are pinned in `scripts/install-workflow-scanners.sh`.
+
+To create the baseline (Linux x86_64, Python 3.12), use the scripts and
+scanners from the **same pack commit** your `uses:` line pins, run from your
+repository root:
+
+```bash
+PACK_SHA=<the commit SHA in your uses: line>
+git clone --quiet https://github.com/Manolii-org/ai-starter-pack.git /tmp/pack
+git -C /tmp/pack checkout --quiet "$PACK_SHA"
+bash /tmp/pack/scripts/install-workflow-scanners.sh /tmp/pack-bin
+python3 /tmp/pack/scripts/workflow-security-ratchet.py \
+  --zizmor /tmp/pack-bin/zizmor --write-baseline
+git add config/zizmor-baseline.json
+```
+
+Copier-rendered repos already have `scripts/workflow-security-ratchet.py`;
+they still need the pinned zizmor from `install-workflow-scanners.sh`. Fix
+findings rather than baselining them where you can; the baseline may only
+shrink afterwards.
 
 ## Runner selection — opt into `ubuntu-slim` for light jobs
 
@@ -32,11 +84,11 @@ sharing the receipt and pin-SHA controls introduced in v1.10.0:
 
 ```yaml
 - id: resolve
-  uses: Manolii-org/ai-starter-pack/.github/actions/resolve-held-promote-sha@v1.25.1
+  uses: Manolii-org/ai-starter-pack/.github/actions/resolve-held-promote-sha@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
   with:
     sha: ${{ inputs.sha }}
 
-- uses: Manolii-org/ai-starter-pack/.github/actions/emit-deployment-receipt@v1.25.1
+- uses: Manolii-org/ai-starter-pack/.github/actions/emit-deployment-receipt@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
   with:
     emit_when: alias-confirmed
     target_sha: ${{ steps.resolve.outputs.sha }}
@@ -85,7 +137,13 @@ receipt writers are unsupported and may not invoke this action.
 
 ## Provider Wiring
 
-Default: **Anthropic** (`ANTHROPIC_API_KEY` direct). Opt-in: **Proxy mode** (`ANTHROPIC_BASE_URL` + `LITELLM_MASTER_KEY`).
+Default: **Governed proxy** (`ANTHROPIC_BASE_URL` + `LITELLM_MASTER_KEY`).
+`ANTHROPIC_BASE_URL` is the Messages compatibility wire, not a provider pin.
+External consumers can explicitly opt into the existing Anthropic transport.
+Assessment maps `provider_mode=proxy` to the supported `direct` runtime mode;
+its committed external admission is still required. Proxy mode leaves the
+trusted runtime's version-compatible default unset. A restrictive `CLIENT_AI_POLICY` flag alone remains a hold
+until the owner declares a compatible route.
 
 Guard-then-wire: Always validate secrets exist before wiring. Use this guard step FIRST:
 
@@ -129,21 +187,26 @@ table.
 | **backup-kernel-validate-reusable** | `manifest_path` (req), `pack_ref=''` | none | none |
 | **ci-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `package_manager=npm`, `pnpm_version=''`, `install_command=''`, `lint_command=npx eslint .`, `typecheck_command=npx tsc --noEmit`, `test_command=npm test -- --coverage`, `test_timeout_minutes=15: number`, `build_command=npm run build`, `build_timeout_minutes=15: number`, `audit_command=''`, `skip_lint=false: boolean`, `skip_typecheck=false: boolean`, `skip_test=false: boolean`, `skip_build=false: boolean`, `skip_security_audit=false: boolean` | none | none |
 | **claude-md-contract-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `require_contract=false: boolean` | none | none |
+| **codex-automation-request-reusable** | none | none | none |
+| **codex-automation-worker-reusable** | `pack_sha` (req), `policy_path=.github/codex-automation.json`, `enabled: boolean` (req), `publish=false: boolean` | `CODEX_AUTOMATION_DOPPLER_TOKEN` (req), `CODEX_AUTOMATION_PUBLISH_TOKEN` | none |
 | **coverage-ratchet-reusable** | `runs_on=ubuntu-latest`, `node_version=''`, `python_version=''`, `setup_command=''`, `install_command=npm ci`, `coverage_command` (req), `metric_command` (req), `baseline_file=.ci/coverage-baseline.txt`, `mode=enforce`, `require_baseline=false: boolean`, `fail_on_inert=false: boolean`, `auto_commit_baseline=false: boolean`, `cache_path=''`, `cache_key=''`, `timeout_minutes=30: number`, `job_timeout_minutes=65: number` | `GH_PAT` | `activation` |
-| **e2e-playwright-reusable** | `runs_on=ubuntu-latest`, `node_version=22`, `workdir=.`, `install_command=npm ci`, `build_command=''`, `browsers=chromium`, `playwright_args_json=[]`, `test_env=''`, `artifact_name=''`, `artifact_paths=playwright-report/\ntest-results/\ne2e-artifacts/`, `retention_days=14: number`, `timeout_minutes=30: number`, `job_timeout_minutes=90: number`, `pack_ref=v1`, `classify_results=test-results/`, `fail_on_inert=false: boolean` | `E2E_TEST_USER_EMAIL`, `E2E_TEST_USER_PASSWORD`, `VERCEL_BYPASS_SECRET` | `activation`, `test_failure_class`, `autofix_eligible`, `retryable` |
+| **e2e-playwright-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `workdir=.`, `install_command=npm ci`, `build_command=''`, `browsers=chromium`, `playwright_args_json=[]`, `test_env=''`, `artifact_name=''`, `artifact_paths=playwright-report/\ntest-results/\ne2e-artifacts/`, `retention_days=14: number`, `timeout_minutes=30: number`, `job_timeout_minutes=90: number`, `pack_ref=v1`, `classify_results=test-results/`, `fail_on_inert=false: boolean` | `E2E_TEST_USER_EMAIL`, `E2E_TEST_USER_PASSWORD`, `VERCEL_BYPASS_SECRET` | `activation`, `test_failure_class`, `autofix_eligible`, `retryable` |
 | **email-quality-reusable** | `pack_ref` (req), `profile_path=config/email-quality.json`, `sender_path` (req) | `UNSPAM_API_TOKEN` (req), `SENDER_TOKEN` | none |
 | **fast-tier-reusable** | `gates` (req), `budget_minutes=5: number`, `job_timeout_minutes=15: number`, `runs_on=ubuntu-latest`, `max_parallel=10: number`, `checkout_fetch_depth=0: number` | none | `verdict`, `breakdown` |
 | **integration-admission-reusable** | `config_path=config/integration-admission.json`, `base_sha` (req), `head_sha` (req), `installation_id` (req), `accepted_producer` (req), `pack_ref=v1`, `evidence_bundle_json=[]`, `runs_on=ubuntu-latest`, `shadow=true: boolean`, `timeout_minutes=15: number` | none | `plan`, `verdict` |
 | **migration-run-gate-reusable** | `db_image` (req), `db_ports_json` (req), `db_env_json` (req), `db_options=''`, `migrations_env_json` (req), `workdir=.`, `adapter=alembic`, `python_version=3.12`, `runs_on=ubuntu-latest`, `install_command` (req), `setup_command=''`, `run_prefix=''`, `downgrade_steps=1`, `alembic_check=false: boolean`, `url_env_var=ALEMBIC_DATABASE_URL` | none | none |
 | **outcome-check-reusable** | `outcome` (req), `operation` (req), `summary` (req), `head_sha=''` | none | none |
-| **pr-assessment-reusable** | `provider_mode=anthropic`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `pack_ref=v1`, `trusted_sync_author_id=215220684: number`, `jev_judge_shadow=off`, `jev_entity=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `JEV_TYPESAFE_API_KEY` | none |
-| **pr-autofix-loop-reusable** | `provider_mode=anthropic`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_PAT` | `activation` |
+| **pr-assessment-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `pack_ref=v1`, `trusted_sync_author_id=215220684: number`, `jev_judge_shadow=off`, `jev_entity=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `JEV_TYPESAFE_API_KEY` | none |
+| **pr-autofix-execution-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''`, `variant` (req), `skip=''`, `pr_number=''`, `head_ref=''`, `head_sha=''`, `trigger_workflow=''`, `trigger_run_url=''`, `allowed_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_PAT`, `MN_GH_AUTOMATION_TOKEN`, `LLM_API_KEY` | `activation`, `publication`, `published_sha` |
+| **pr-autofix-loop-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_PAT` | `published_sha`, `publication`, `activation` |
 | **pre-production-tier-reusable** | `gates` (req), `budget_minutes=45: number`, `job_timeout_minutes=60: number`, `runs_on=ubuntu-latest`, `max_parallel=4: number`, `environment=''`, `checkout_fetch_depth=0: number`, `open_issue_on_failure=false: boolean` | `GATE_SECRETS` | `verdict`, `breakdown` |
 | **restore-drill-reusable** | `resource_group` (req), `sql_server` (req), `source_database` (req), `sanity_queries=SELECT COUNT(*) AS table_count FROM INFORMATION_SCHEMA.TABLES`, `db_auth=sql-auth`, `sqlcmd_version=1.9.0`, `sqlcmd_sha256=b896bac71cf6ad8feca125bb42be61999116d8566a078ed475893372ccf8c0f2`, `timeout_minutes=45: number`, `runs_on=ubuntu-latest` | `DRILL_SQL_USER`, `DRILL_SQL_PASSWORD`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | none |
-| **secret-scan-reusable** | `runs_on=ubuntu-latest`, `node_version=22`, `python_version=3.12`, `require_gitleaks_license=false: boolean`, `npm_audit_omit_dev=false: boolean`, `gitleaks_version=8.30.0`, `fail_on_inert=false: boolean` | `GITLEAKS_LICENSE` | `npm_audit_activation`, `pip_audit_activation` |
-| **static-review-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `python_version=3.14` | none | none |
+| **secret-scan-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `python_version=3.12`, `require_gitleaks_license=false: boolean`, `npm_audit_omit_dev=false: boolean`, `gitleaks_version=8.30.0`, `fail_on_inert=false: boolean`, `engine=gitleaks`, `trufflehog_version=3.95.5`, `trufflehog_sha256=8d151a19465973bec226be5992a2a11b053f4ab92c77861f642089892ae9aa58`, `trufflehog_only_verified=true: boolean`, `osv_scanner=off` | `GITLEAKS_LICENSE` | `npm_audit_activation`, `pip_audit_activation` |
+| **source-qualification-reusable** | `pr: number` (req), `head_sha` (req), `base_sha` (req), `pack_ref` (req), `policy_path=config/source-qualification.json` | none | `source_qualified` |
+| **static-review-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `python_version=3.14`, `semgrep_runs_on=''`, `semgrep_config=p/default p/secrets p/owasp-top-ten`, `semgrep_local_rules=''` | none | none |
 | **tier-gate-summary-reusable** | `gate_name` (req), `tier=fast`, `applies: boolean` (req), `skip_reason=no files in scope changed`, `command=''`, `runs_on=ubuntu-latest`, `working_directory=.`, `timeout_minutes=10: number`, `setup_command=''`, `checkout_fetch_depth=0: number` | none | `verdict`, `applied` |
 | **ui-smoke-reusable** | `base_url` (req), `routes=''`, `profile=default`, `config_path=config/qa.json`, `pack_ref=v1`, `playwright_version=1.63.0`, `axe_core_version=4.10.3`, `node_version=22`, `runs_on=ubuntu-latest`, `timeout_minutes=10: number`, `artifact_name=''` | `VERCEL_BYPASS_SECRET` | `status` |
+| **workflow-security-reusable** | `zizmor_baseline=config/zizmor-baseline.json`, `allow_ref=''`, `pack_ref=''`, `runs_on=ubuntu-latest`, `changed_only=false: boolean` | none | none |
 
 <!-- reusable-matrix:end -->
 
@@ -173,7 +236,7 @@ permissions:
 
 jobs:
   ci:
-    uses: manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@v1.25.1
+    uses: manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       runs_on: ubuntu-latest
       node_version: '24'
@@ -181,23 +244,34 @@ jobs:
 
 ### Proxy Mode
 
+The deterministic draft/skip-label scan behavior described below is pending a
+reviewed release containing that implementation. The caller example remains
+pinned to v1.25.1, whose classifier skips drafts and `skip-ai-review` PRs; its
+dependent SAST job therefore skips too. Copying that historical example does
+not provide the newer scan guarantee. After publication, update both the
+workflow `uses` pin and matching `pack_ref` to the same supporting immutable
+release before relying on the behavior below.
+
 Callers of `pr-assessment-reusable` must include `ready_for_review`,
-`converted_to_draft`, and `edited` in `on.pull_request.types`. `classify` runs only when
-`github.event_name == 'pull_request'` and `draft != true`. Without
-`ready_for_review`, a PR opened as a draft never starts assessment when it
-is marked ready. `converted_to_draft` starts a skip run; `edited` re-runs
-assessment when the title/body changes without a push — metadata-based
-checks (scope-adherence under-delivery) would otherwise keep evaluating
-the stale description. Callers must also
-set workflow-level `concurrency` with `cancel-in-progress: true` so an
-in-flight LLM/SAST run is cancelled. Do not add `paths` or `paths-ignore`
-on the caller: GitHub applies those filters to `converted_to_draft`, so a
-revert that leaves only ignored files plus convert-to-draft never occupies
-the concurrency group. Downstream jobs require classify success so SAST
-does not start when classify is skipped.
-`workflow_dispatch` is not a supported assessment path: `classify` does
-not run, and later jobs would otherwise read empty `github.base_ref` and
-`github.event.pull_request.number`.
+`converted_to_draft` and `edited` in `on.pull_request.types`. Deterministic
+`classify` runs on `pull_request`, including drafts, without model credentials.
+Every observed nonempty diff selects the existing full SAST scan after classify
+success. Unknown paths stay conservative; AI-review skip labels, mechanical
+titles and trusted sync exclusions apply only to optional model routing.
+
+`review-routing` retains the existing model classifier, credentials and provider
+validation behind an explicit non-draft guard. Specialists, broad agents and
+Judge also require non-draft status, classify success and review-routing
+success. A model routing denial does not block deterministic source scans.
+Ready events enable optional review; converted-to-draft events keep source
+qualification running. Edited events refresh metadata-based review scope.
+
+Set workflow-level `concurrency` with `cancel-in-progress: true` so older runs
+are superseded. Do not add caller `paths` or `paths-ignore`: those filters also
+apply to `converted_to_draft` and can prevent the latest event from occupying
+the concurrency group. `workflow_dispatch` remains unsupported: classify does
+not run without a pull-request payload. Unchanged ready-verdict reuse is not
+implemented; it requires separately qualified provenance.
 
 ```yaml
 name: PR Assessment
@@ -217,10 +291,11 @@ permissions:
 
 jobs:
   assessment:
-    uses: manolii-org/ai-starter-pack/.github/workflows/pr-assessment-reusable.yml@v1.25.1
+    uses: manolii-org/ai-starter-pack/.github/workflows/pr-assessment-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       provider_mode: proxy
       litellm_proxy_url: ${{ vars.LITELLM_PROXY_URL }}
+      pack_ref: 321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1 — keep identical to the uses: pin
     secrets:
       LITELLM_MASTER_KEY: ${{ secrets.LITELLM_MASTER_KEY }}
 ```
@@ -246,13 +321,31 @@ So adopting the pipeline in a repo that has no `.claude/` tree at all is a
 conditional on the probe, an unreachable or mistyped `pack_ref` cannot break a
 repo that needs no hydration.
 
-`pack_ref` defaults to the moving `v1` alias. If you pin the reusable to an
-immutable tag and want prompts and workflow to move together, pass the same tag:
+`pack_ref` retains its legacy `v1` default for old readers. Release publication
+leaves that existing alias unchanged; it no longer upgrades callers implicitly.
+**For ordinary callers, pass the same full commit SHA as your `uses:` pin**
+so prompts and workflow are immutable and advance together through the
+consumer's owning gates:
 
 ```yaml
     with:
-      pack_ref: v1.25.1
+      pack_ref: 321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1 — keep identical to the uses: pin
 ```
+
+#### Opt-in Jev shadow exception
+
+`jev_judge_shadow` stays `off` by default.
+Its existing key-bearing checkout gate accepts release tags and rejects a raw
+SHA `pack_ref`, so the ordinary SHA example does not enable shadow receipts.
+For a separately authorised opt-in, the owning adoption agent must automatically
+prepare a full patch release tag such as `pack_ref: v1.25.1` paired with the
+executable workflow's full SHA. It must verify that the immutable `vX.Y.Z` tag
+resolves to the same commit as that `uses:` SHA before advancing the adoption PR
+through its owning gates. For the example above, `v1.25.1` resolves to
+`321810f558463b2363d3372d669efcd3ea8283ec`. Hold a mismatched pair. Retained
+major/minor aliases are unsuitable for this adoption contract even though the
+legacy gate accepts their shape. A provenance-verified raw-SHA path is not
+implemented in this gate; its key policy and opt-in controls remain unchanged.
 
 The hydration list lives in the workflow-level `ASSESSMENT_RUNTIME_FILES` env.
 `tests/test_hydrate_assessment.py` derives the required set from the runners
@@ -277,11 +370,19 @@ Auto-bump reusable-workflow pins via this custom manager:
 }
 ```
 
-Tag strategy: immutable vX.Y.Z + moving `v1` major alias (regex tracks the moving tag).
-The alias is moved by `release-tag.yml` on every release. It was documented as
-moving long before anything moved it — `v1` sat on v1.7.2 while releases ran to
-v1.8.0, so anyone extending the alias silently got stale content. Treat a `v1`
-that lags the newest vX.Y.Z as a release-workflow bug, not as intended pinning.
+Tag strategy: new immutable annotated `vX.Y.Z` tags and retained existing
+aliases. `release-tag.yml` never creates, patches or force-moves `v1`, `v2` or
+any other major alias, and never overwrites an existing release tag. An alias
+write could activate code in consumers that have not qualified that source.
+Consumer automation prepares a grouped PR using matching full commit SHA pins
+for executable `uses:` and `pack_ref` inputs. Existing aliases and version-tag
+readers remain supported without changing the release dispatch interface or
+adding a routine operator action. Publication is not consumer qualification.
+
+The v2 line changes the Playwright and secret-scan Node defaults from 22 to 24;
+`ci-reusable` already used 24. All three retain explicit `node_version` overrides.
+See [Node runtime support](../../docs/node-runtime-support.md) for the release,
+supported Node 22 overrides, library floors and pinned consumer qualification.
 
 ## Decision Log
 
@@ -504,7 +605,7 @@ jobs:
           EOF
   fast-tier:
     needs: detect
-    uses: manolii-org/ai-starter-pack/.github/workflows/fast-tier-reusable.yml@v1.25.1
+    uses: manolii-org/ai-starter-pack/.github/workflows/fast-tier-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       gates: ${{ needs.detect.outputs.gates }}
       budget_minutes: 5
@@ -524,7 +625,7 @@ permissions:
   issues: write
 jobs:
   pre-production-tier:
-    uses: manolii-org/ai-starter-pack/.github/workflows/pre-production-tier-reusable.yml@v1.25.1
+    uses: manolii-org/ai-starter-pack/.github/workflows/pre-production-tier-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       gates: >-
         [{"name":"e2e","applies":true,"command":"pnpm test:e2e"},
@@ -550,10 +651,10 @@ Phase-1 exit) — see `kernel/backup/README.md`.
 ```yaml
 jobs:
   validate-backup-manifest:
-    uses: manolii-org/ai-starter-pack/.github/workflows/backup-kernel-validate-reusable.yml@v1.25.1
+    uses: manolii-org/ai-starter-pack/.github/workflows/backup-kernel-validate-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       manifest_path: config/backup-tenant.yaml
-      pack_ref: v1.25.1   # keep identical to the `uses:` pin — the pack cannot discover its own ref
+      pack_ref: 321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1 — keep identical to the `uses:` pin
 ```
 
 ## pr-autofix-loop-reusable
@@ -561,13 +662,35 @@ jobs:
 Thin caller for review-comment Autofix. **Keep `runs_on` at `ubuntu-latest`**
 (hosted control-plane). See `docs/fly-runner-setup.md`.
 
-Caller owns triggers + concurrency. OSS / Buro universes use `provider_mode: proxy`.
+Caller owns triggers and concurrency, and selects its entity's approved provider.
+The existing anthropic/proxy executor is excluded when a verified retained-session
+claim is present. Never change provider just to resume a blocked native owner.
+
+`activation` remains the legacy execution-file signal, not successful handling. Additive
+`publication` and `published_sha` outputs report verified controller publication.
+The editor uses read-only code credentials; optional `GH_PAT` is available only
+to the trusted publisher. Without it, local repair can proceed and unpublished
+Git objects are retained for seven days, but publication remains unfinished.
+New-head CI/review/merge and the parent outcome require separate verification.
+See [custody and publication](../../docs/pr-autofix-loop-policy.md). The public
+caller delegates to `pr-autofix-execution-reusable.yml` at the same framework
+commit. Copy installations must adopt both workflow files atomically. The existing
+caller lock covers editing and isolated publication; the additive nested job
+names require review if consumer policies bind individual check names. The
+internal workflow is an implementation detail; retain the public caller API.
 
 **Optional `workflow_run`:** The reusable supports `workflow_run` triggers to retry
 failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail).
 Autofix will only run on Pull Requests, not scheduled runs or other workflow_run events.
 
-**Relay acceptance:** Autofix processes comments starting with `**[@` posted by
+**Native review routing:** Approved native Codex/CodeRabbit bot events are admitted
+directly using immutable IDs; optional `AUTOFIX_TRUSTED_REVIEWER_IDS` replaces the
+JSON string-array policy. Include `edited` review/comment types for updated
+findings. The built-in-token relay is presentation-only and cannot trigger a
+new issue-comment workflow. It needs no PAT. See the event policy above; original
+owner custody remains mandatory.
+
+**Legacy relay format compatibility:** Autofix processes comments starting with `**[@` posted by
 `github-actions[bot]` (typically relayed by `bot-review-relay.yml`). The pack owns
 relay transport — do **not** install `manolii-org/master` `auto-address-review.yml`
 on the same repo alongside pack Autofix (creates duplicate processing).
@@ -607,7 +730,7 @@ permissions:
 
 jobs:
   autofix:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/pr-autofix-loop-reusable.yml@v1.25.1
+    uses: Manolii-org/ai-starter-pack/.github/workflows/pr-autofix-loop-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       provider_mode: proxy
       litellm_proxy_url: ${{ vars.LITELLM_PROXY_URL }}
@@ -629,8 +752,9 @@ inputs that the action ignored, so Autofix never ran — after upgrading it
 pushes `[autofix]` commits and spends tokens. A dispatched agent step that
 produces no `execution_file` fails the job; skips (loop-break, budget,
 `skip-ai-review`, bot actors other than the relay, actors without write
-access) stay green. `GH_PAT` is optional; pushes made with `github.token` do
-not re-trigger PR checks.
+access) stay green. `GH_PAT` is optional; without it the trusted publisher
+does not push, retains unpublished Git objects, and reports
+`publication_credential_unavailable`.
 
 **Model (lean by default).** The agent always runs with an explicit model:
 the reusable's `model` input, or the standalone's repository variable
@@ -717,7 +841,7 @@ graph is sound, this one proves the migrations actually execute.
 ```yaml
 jobs:
   migration-run:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/migration-run-gate-reusable.yml@v1.25.1
+    uses: Manolii-org/ai-starter-pack/.github/workflows/migration-run-gate-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       db_image: mcr.microsoft.com/mssql/server:2022-latest
       db_ports_json: '["1433:1433"]'
@@ -748,9 +872,10 @@ HTML report, test-results (traces/failure screenshots), and the conventional
 ```yaml
 jobs:
   e2e:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/e2e-playwright-reusable.yml@v1.25.1
+    uses: Manolii-org/ai-starter-pack/.github/workflows/e2e-playwright-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       playwright_args_json: '["--grep", "@smoke"]'
+      pack_ref: 321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1 — keep identical to the uses: pin
     secrets:
       E2E_TEST_USER_EMAIL: ${{ secrets.E2E_TEST_USER_EMAIL }}
       E2E_TEST_USER_PASSWORD: ${{ secrets.E2E_TEST_USER_PASSWORD }}
@@ -771,8 +896,8 @@ Failure classification (v1.20.0+, advisory): every run ends with a
 reports under `classify_results` (default `test-results/`; add
 `['json', { outputFile: 'test-results/results.json' }]` to the config's CI
 reporters for per-test precision) and otherwise parses the captured reporter
-stdout. The classifier is loaded from the pack at `pack_ref` (default `v1`;
-keep identical to your `uses:` pin). It never changes the job conclusion. Downstream automation should
+stdout. The classifier is loaded from the pack at `pack_ref` (default: the moving
+`v1` alias — set it to the same commit SHA as your `uses:` pin). It never changes the job conclusion. Downstream automation should
 retry `retryable == 'true'`, hand `autofix_eligible == 'true'` to code
 fixers, and escalate `environment` to whoever owns the secret/seed/config.
 
@@ -801,10 +926,10 @@ on: deployment_status
 jobs:
   ui-smoke:
     if: github.event.deployment_status.state == 'success'
-    uses: Manolii-org/ai-starter-pack/.github/workflows/ui-smoke-reusable.yml@v1.25.1
+    uses: Manolii-org/ai-starter-pack/.github/workflows/ui-smoke-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       base_url: ${{ github.event.deployment_status.environment_url }}
-      pack_ref: v1.25.1
+      pack_ref: 321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1 — keep identical to the uses: pin
     secrets:
       VERCEL_BYPASS_SECRET: ${{ secrets.VERCEL_BYPASS_SECRET }}
 ```
@@ -861,7 +986,7 @@ the caller below. Bind required checks to that full string, not bare
 ```yaml
 jobs:
   coverage:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/coverage-ratchet-reusable.yml@v1.25.1
+    uses: Manolii-org/ai-starter-pack/.github/workflows/coverage-ratchet-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
     with:
       node_version: '22'
       install_command: npm ci --ignore-scripts
@@ -903,6 +1028,17 @@ diffs `base...head`, fails when a block-mode guard's paths changed without a
 `guard-ok:<id>` PR label or `Guarded-Path: <id>` commit trailer. See
 [`docs/guarded-paths.md`](../../docs/guarded-paths.md) for the taxonomy and a
 ready-to-paste caller job.
+
+## Coordinated release proposal validation
+
+`.github/actions/validate-release-manifest` validates the version 1 immutable
+subject against `schemas/release-manifest.v1.schema.json` and its independently
+retained expected ID. It grants no execution authority. Generic activation-only
+continuation and Git admission CAS helpers live beside it; provider approval
+binding remains an explicit qualification gate. See
+[`docs/coordinated-releases.md`](../../docs/coordinated-releases.md) for the
+ownership, legacy/shadow rollout and recovery contracts. Pin a reviewed immutable
+release containing this action; existing products are not automatically adopted.
 
 ## Registry + contract schemas and validators
 

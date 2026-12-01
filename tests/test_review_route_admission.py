@@ -25,6 +25,13 @@ def load(name, prefix=''):
     return module
 
 
+@pytest.fixture(autouse=True)
+def explicit_external_compatibility_lane(monkeypatch):
+    # These tests exercise the retained, explicitly selected direct lane.
+    # The vendor-neutral default is tested separately through real runners.
+    monkeypatch.setenv("SECURITY_REVIEW_MODE", "direct")
+
+
 @pytest.fixture
 def external(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
@@ -159,6 +166,10 @@ def test_valid_ci_base_admitted_and_child_env_has_no_credentials(external, monke
 
 
 class NoCredentialReads(dict):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # This helper observes credential admission in the explicit legacy lane.
+        self.setdefault("SECURITY_REVIEW_MODE", "direct")
     def get(self, key, default=None):
         assert key not in SECRET_NAMES, 'credential accessed before admission'
         return super().get(key, default)
@@ -204,7 +215,7 @@ def test_specialist_real_role_denial_persists_missing_coverage(monkeypatch, tmp_
     module = load('run-specialists.py')
     with monkeypatch.context() as patch:
         patch.setattr(module.os, 'environ', NoCredentialReads(
-            GITHUB_REPOSITORY='Manolii-org/ai-starter-pack', LITELLM_PROXY_URL='https://proxy.example'))
+            GITHUB_REPOSITORY='ExternalExample/project', LITELLM_PROXY_URL='https://proxy.example'))
         patch.setattr(module, '_urlopen_https', lambda *a, **k: pytest.fail('network dispatch'))
         result = module._invoke_skill('security-boundary-test', 'complete source', tmp_path)
     marker = json.loads((tmp_path / 'security-boundary-test.json').read_text())
@@ -306,7 +317,7 @@ def test_specialist_cli_persists_policy_denial_before_any_key_read(monkeypatch, 
         '--diff', str(diff), '--candidates-dir', str(output)])
     with monkeypatch.context() as patch:
         patch.setattr(module.os, 'environ', NoCredentialReads(
-            GITHUB_REPOSITORY='Manolii-org/ai-starter-pack', LITELLM_PROXY_URL='https://proxy.example'))
+            GITHUB_REPOSITORY='ExternalExample/project', LITELLM_PROXY_URL='https://proxy.example'))
         patch.setattr(module, '_urlopen_https', lambda *a, **k: pytest.fail('network dispatch'))
         with pytest.raises(SystemExit) as exc:
             module.main()
@@ -328,7 +339,7 @@ def test_broad_cli_persists_policy_denial_before_any_key_read(monkeypatch, tmp_p
     output = tmp_path / 'output'
     with monkeypatch.context() as patch:
         patch.setattr(module.os, 'environ', NoCredentialReads(
-            GITHUB_REPOSITORY='Manolii-org/ai-starter-pack', LITELLM_PROXY_URL='https://proxy.example'))
+            GITHUB_REPOSITORY='ExternalExample/project', LITELLM_PROXY_URL='https://proxy.example'))
         patch.setattr(module, '_urlopen_https', lambda *a, **k: pytest.fail('network dispatch'))
         assert module.run_broad_agents(manifest, diff, output, agents) == 0
     marker = json.loads((output / 'security-deep-dive.json').read_text())
@@ -385,7 +396,7 @@ def test_old_helper_preserves_proxy_but_never_admits_direct(monkeypatch, tmp_pat
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     with monkeypatch.context() as patch:
-        patch.setattr(module.os, 'environ', {'GITHUB_REPOSITORY': 'ExampleOrg/project',
+        patch.setattr(module.os, 'environ', {'GITHUB_REPOSITORY': 'ExampleOrg/project', 'SECURITY_REVIEW_MODE': 'direct',
             'LITELLM_PROXY_URL': 'https://proxy.example', 'LLM_API_KEY': 'offline-proxy'})
         if name == 'run-broad-agents.py':
             assert module.get_api_key() == 'offline-proxy'
@@ -500,7 +511,8 @@ def test_valid_first_policy_plus_failed_second_blob_denied(external, monkeypatch
     original = policy.subprocess.run
     reads = []
     def fail_second(args, **kwargs):
-        assert '--no-lazy-fetch' in args
+        assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
         if 'cat-file' in args:
             reads.append(args[-1])
             if len(reads) == 2:
@@ -546,3 +558,138 @@ def test_external_pr_policy_base_requires_nonshallow_checkout(external, monkeypa
     # Only a local fixture is fetched; admission itself must never lazy-fetch.
     subprocess.run(['git', 'fetch', '-q', '--unshallow', 'origin'], check=True)
     assert policy.require_direct_llm_admission() is None
+
+
+def test_committed_pack_policy_admits_exactly_the_readonly_reviewers():
+    manifest = json.loads((ROOT / '.ai/capabilities.json').read_text(encoding='utf-8'))
+    assert policy.resolve_manifest(manifest) == {}
+    assert policy.admitted_reviewers(manifest) == policy.READ_ONLY_DIRECT_REVIEWERS
+
+
+def test_write_capability_is_not_a_readonly_review_grant():
+    manifest = {'version': 1, 'mode': 'capabilities', 'capabilities': ['deploy-vercel'],
+                'direct_review': sorted(policy.READ_ONLY_DIRECT_REVIEWERS)}
+    with pytest.raises(ValueError, match='credentials'):
+        policy.admitted_reviewers(manifest)
+
+
+def test_estate_readonly_policy_admits_only_named_roles(external):
+    root, _manifest, commit = external
+    commit({
+        'version': 1, 'mode': 'capabilities', 'capabilities': [],
+        'consumer_scope': 'estate', 'consumer_repository': 'ExternalExample/project',
+        'direct_review': sorted(policy.READ_ONLY_DIRECT_REVIEWERS),
+    })
+    # The estate allowlist is a proxy grant. It must not admit direct credits.
+    for role in policy.READ_ONLY_DIRECT_REVIEWERS:
+        with pytest.raises(policy.RouteAdmissionError, match='policy evidence'):
+            policy.require_direct_llm_admission(role=role)
+    with pytest.raises(policy.RouteAdmissionError, match='policy evidence'):
+        policy.require_direct_llm_admission()
+    with pytest.raises(policy.RouteAdmissionError, match='policy evidence'):
+        policy.require_direct_llm_admission(role='sast-scan')
+    assert policy.readonly_proxy_fallback('security-boundary-test') is True
+    assert policy.readonly_proxy_fallback('sast-scan') is False
+
+
+def test_admitted_readonly_reviewer_runs_on_proxy_without_direct_key(external, monkeypatch):
+    root, _manifest, commit = external
+    commit({
+        'version': 1, 'mode': 'capabilities', 'capabilities': [],
+        'consumer_scope': 'estate', 'consumer_repository': 'ExternalExample/project',
+        'direct_review': sorted(policy.READ_ONLY_DIRECT_REVIEWERS),
+    })
+    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://proxy.example')
+    monkeypatch.setenv('LLM_API_KEY', 'offline-proxy-key')
+    monkeypatch.delenv('ANTHROPIC_DIRECT_API_KEY', raising=False)
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    specialists = load('run-specialists.py')
+    seen = []
+
+    class _Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def read(self):
+            return json.dumps({'content': [{'type': 'text', 'text':
+                '{"source":"security-boundary-test","findings":[]}'}]}).encode()
+
+    def _open(req, *, timeout, host):
+        seen.append((host, req.full_url))
+        return _Response()
+
+    monkeypatch.setattr(specialists, '_urlopen_https', _open)
+    out = root / 'candidates'
+    out.mkdir()
+    name, error = specialists._invoke_skill('security-boundary-test', 'diff line\n', out)
+    assert name == 'security-boundary-test'
+    assert error is None
+    assert seen and seen[0][0] == 'proxy.example'
+    marker = json.loads((out / 'security-boundary-test.json').read_text())
+    assert 'skipped' not in marker
+    assert marker.get('first_party') is not True
+    _name, denied = specialists._invoke_skill('sast-scan', 'diff line\n', out)
+    assert 'direct review denied' in denied
+    denied_marker = json.loads((out / 'sast-scan.json').read_text())
+    assert denied_marker['skipped'] == 'route_policy_denied'
+
+
+@pytest.mark.parametrize('shipped_role', [False, True])
+def test_estate_readonly_reviewer_stays_on_proxy_when_direct_key_exists(external, monkeypatch, shipped_role):
+    """A direct key must not pull an estate reviewer onto api.anthropic.com."""
+    root, _manifest, commit = external
+    commit({
+        'version': 1, 'mode': 'capabilities', 'capabilities': [],
+        'consumer_scope': 'estate', 'consumer_repository': 'ExternalExample/project',
+        'direct_review': sorted(policy.READ_ONLY_DIRECT_REVIEWERS),
+    })
+    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://proxy.example')
+    monkeypatch.setenv('LLM_API_KEY', 'offline-proxy-key')
+    monkeypatch.setenv('ANTHROPIC_DIRECT_API_KEY', 'sk-ant-offline-direct')
+    for role in ('security-boundary-test', 'security-deep-dive'):
+        with pytest.raises(policy.RouteAdmissionError, match='policy evidence'):
+            policy.require_direct_llm_admission(role=role)
+
+    class _Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+        def read(self):
+            return json.dumps({'content': [{'type': 'text', 'text':
+                '{"source":"security-boundary-test","findings":[]}'}]}).encode()
+
+    seen = []
+
+    def _open(req, *, timeout, host):
+        seen.append(host)
+        assert 'x-api-key' not in {k.lower() for k in req.headers}
+        return _Response()
+
+    specialists = load('run-specialists.py')
+    monkeypatch.setattr(specialists, '_urlopen_https', _open)
+    out = root / 'candidates'
+    out.mkdir()
+    _name, error = specialists._invoke_skill('security-boundary-test', 'diff line\n', out)
+    assert error is None and seen == ['proxy.example']
+    marker = json.loads((out / 'security-boundary-test.json').read_text())
+    assert marker.get('first_party') is not True
+
+    seen.clear()
+    broad = load('run-broad-agents.py')
+    monkeypatch.setattr(broad, '_urlopen_https', _open)
+
+    def _read(self):
+        return json.dumps({'content': [{'type': 'text', 'text':
+            '{"source":"security-deep-dive","findings":[]}'}]}).encode()
+    _Response.read = _read
+    config = (broad.parse_agent_file(ROOT / '.claude/agents/security-deep-dive.md')
+              if shipped_role else broad.AgentConfig(
+                  'security-deep-dive', 'sonnet', 'internal', 'sys', 'instructions', first_party=True))
+    monkeypatch.setattr(broad, 'require_direct_llm_admission',
+                        lambda **_: pytest.fail('read-only proxy grant must not request direct credits'))
+    result = broad.invoke_agent(config, '', 'diff line\n')
+    assert seen == ['proxy.example']
+    assert result.get('skipped') is None
+    assert result.get('first_party') is not True

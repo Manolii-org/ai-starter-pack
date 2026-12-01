@@ -6,18 +6,26 @@ the product repo. Do not copy those into pack workflows.
 
 ## 1. Skip drafts on expensive PR automation
 
-`pull_request`-triggered LLM jobs (PR Assessment) skip
-`github.event.pull_request.draft`. Always list `ready_for_review` and
-`converted_to_draft` in `on.pull_request.types`. Without `ready_for_review`,
-marking ready never starts the job. `converted_to_draft` starts a skip run;
-pair it with workflow-level `concurrency` and `cancel-in-progress: true` so
-an in-flight LLM/SAST run is cancelled. Do **not** add `paths` /
-`paths-ignore` on that workflow: GitHub evaluates those filters for
-`converted_to_draft` too, so a revert to ignored-only files plus convert-to-
-draft never occupies the concurrency group. Put the draft skip on the
-**job** `if:` so no runner starts (`$0`). Reusable callers must also require
-`github.event_name == 'pull_request'` on `classify` — a missing PR payload
-is not a supported assessment path.
+`Classify PR` performs deterministic source classification on every
+`pull_request`, including drafts, without model or deployment credentials. It
+reads the trusted classifier's existing literal manifests without executing
+model code. Every observed nonempty diff, including unknown paths, selects the
+existing full SAST scan; an empty diff does not. Optional `review-routing`,
+specialist, broad-agent and Judge jobs each require a non-draft PR. Provider
+validation and model credentials remain in those optional jobs. AI-review skip
+labels, mechanical titles and trusted sync exclusions apply to model routing,
+not deterministic source qualification.
+
+Always list `ready_for_review`, `converted_to_draft` and `edited` in
+`on.pull_request.types`. Ready events enable optional model review; converting
+to draft keeps source qualification automatic while disabling model jobs. Pair
+these events with workflow-level `concurrency` and `cancel-in-progress: true`
+so older assessment runs are superseded. Do **not** add `paths` /
+`paths-ignore`: those filters also apply to `converted_to_draft` and can prevent
+the latest event from occupying the concurrency group. Put model draft guards
+on the **job** `if:` so no model runner starts. Reusable callers must require
+`github.event_name == 'pull_request'` on `classify`; a missing PR payload is not
+a supported assessment path.
 
 Autofix (`pr-autofix-loop.yml`) is **not** draft-gated. It runs on
 `issue_comment`, `pull_request_review`, `pull_request_review_comment`, and
@@ -25,12 +33,47 @@ failing `workflow_run`. Review payloads can include `pull_request.draft`;
 the shipped job `if:` still does not inspect it. Do not tell consumers
 Autofix is `$0` on drafts.
 
-When classify can be skipped, every downstream job must also require
-`needs.classify.result == 'success'`. An empty output is **not** the string
-`'none'`, so `outputs.depth != 'none'` alone still starts Semgrep/Bandit on
-drafts.
+SAST and every optional model job require `needs.classify.result == 'success'`.
+SAST additionally requires the explicit deterministic `sast_required == 'true'`
+output, so skipped, failed or incomplete classification cannot start it.
+Specialists, broad agents and Judge also require optional review-routing
+success. A routing failure blocks model review without suppressing source scans.
+
+Reusing an unchanged verdict on `ready_for_review` is not implemented here.
+That needs source, runtime, tool and configuration provenance before it can
+avoid another billable run; this eligibility repair makes no savings claim.
 
 Required fast-tier names and secret-scan stay unconditional on drafts.
+
+SAST completion must be real before specialist or Judge work can use its
+findings. Both Assessment forms use pinned Semgrep and Bandit CLI reports;
+Semgrep 1.185.0 restores supported shell parsing, with a 30-second per-rule
+ceiling and no early file abandonment after a timeout. Timeouts remain failures.
+GitHub expressions enter shell steps through environment variables; reusable
+command callbacks execute through their existing native shell, retaining each
+step's errexit, nounset and pipefail settings.
+`--config auto` and the existing whole-repository scan scope remain. The old
+Semgrep action accepted only `config`/`publishToken`, so its `output`/`json`
+arguments did not establish a report. Missing, malformed, scanner-error or
+scope-less reports, skipped rules and inconsistent file metrics now fail the SAST job, preserving its existing name.
+Semgrep 1.185.0 labels `time.fixpoint_timeouts` experimental profiling/debug
+metadata. The [provider source](https://github.com/semgrep/semgrep/blob/9240f708f8d7e2fbd38b67aa6cd17704b1f81e14/src/core/Core_error.ml#L383)
+separates these limits from native errors. They are retained as diagnostic counts
+when available; a missing or unrecognized field stays unknown. They do
+not replace the provider's native exit/error contract or prove exhaustive taint
+analysis. Native top-level timeouts and parsing errors still fail, including
+warning-level errors alongside findings. The 30-second rule/file ceiling,
+no-early-abandonment setting, provider versions, rule selection and job deadline
+are unchanged.
+Raw scanner reports are retained as a separate owner-local diagnostic artifact
+for seven days, including failed jobs. Those reports never authorize findings
+publication, specialist work or a release.
+
+Native exit 1 with valid findings remains a completed scan; other native errors
+fail. Bandit may be inapplicable only when the checkout has no Python files.
+Empty findings from a complete scan remain valid. This is failure propagation,
+not a measured saving or a pinned remote Semgrep rule snapshot. Roll out the
+workflow repair through owning reviewed pins; it grants no release authority.
 
 ## 2. Do not add unfiltered `pull_request` browser / local-stack jobs
 
@@ -79,6 +122,43 @@ See the deployment-framework gate-concurrency rule in the orchestrator repo
 Cancel leftover PR / merge-queue runs after close rather than waiting them
 out. Orchestrator example: `merged-pr-run-sweeper`. Do not add a dense GHA
 poller.
+
+## 6. Maintainer source-contract execution budget
+
+The 2026-11-12 E3 policy migration sets the existing
+`assessment-sast-failure-contract` in `config/agent-checks.json` to **180 seconds
+per command**, replacing its 120-second limit. This applies only to the Pack's
+maintainer contract: the same 22 pytest modules and the existing pinned-reference
+check. Its check identity, selectors, complete test scope and provider remain
+unchanged. The check newly declares the `release-contract-python` environment,
+which the base recipe did not declare. The contract uses the already provisioned
+`release-contract-python` interpreter; its Jinja2 prerequisite must not depend on
+ambient Python packages.
+
+The old limit had little execution margin. Local source-head observations were:
+
+| Observation | Result |
+| --- | --- |
+| Old 120-second whole-recipe attempts at `037d549a` and `57c1c1e3` | Contract timed out at 120.005 and 120.007 seconds; both remain failed. |
+| Related full-scope run at `902bf546` | 1,435 cases passed in 119.41 seconds, close to the old ceiling. |
+| Controlled full-scope diagnostic, before changing this policy | 1,435 cases passed, zero skips, in 113.67 seconds; runner wall time 114.378 seconds and CPU time 111.918 seconds. |
+
+The diagnostic used a fresh normal declared release environment and verified
+actionlint 1.7.12. Its 180-second diagnostic cap was not a passing receipt under
+the old policy. No individual test exceeded 0.95 seconds; the budget accounts for
+the cumulative deterministic contract workload and execution variation. Relative
+to that observation, 180 seconds leaves 65.622 seconds (about 36%) of headroom.
+Source heads and execution conditions differ across these observations; they
+are not matched billing samples or native enforcement proof. Invoice savings
+remain unmeasured and are not claimed.
+
+Nonzero exits, missing prerequisites and deadline expiration still fail the
+contract. The native missing-Jinja2 collection error is a separate prerequisite
+failure, addressed by the declared interpreter binding rather than this budget.
+All product scanner rule limits, workflow job deadlines, source-executor limits
+and release/production authority deadlines retain their owning policies. Apply
+this migration only through reviewed source and actual new-head owning gates;
+there is no routine operator task or manual enable switch.
 
 ## What this pack will not absorb
 
@@ -164,3 +244,23 @@ fail that suite.
   `scripts/gha-cost-sample.py` cross-checked against the billing API in
   `scripts/gha-billing-assert.py` (master repo)); estimates in design docs
   are not claims.
+
+## Release work admission
+
+Publish a settled, locally validated candidate through the owning integration
+lane. Release-intent workflows may run full qualification after selection of a
+candidate. Keep product staging feedback and weekly full-suite canaries,
+and alert when a candidate needs qualification.
+
+Use the pinned `current-integration-head` action in an integration workflow
+before starting expensive preparation. The action reads the exact branch ref
+in the owning repository. A superseded candidate should produce an explicit
+outcome and skip unused work. A denied or malformed observation fails the
+action. Repeat the freshness check immediately before starting staging writes
+when the workflow has a long preparation phase. This is admission control
+for pending builds. Keep immutable source and artifact identities, writer
+serialization, evidence freshness, and rollback protection during mutation.
+
+Release and CI events should wake the existing owner. Keep a bounded
+reconciliation backstop for missed events. A wake cannot grant an approval,
+establish qualification, or replace a check on the synthetic merge candidate.

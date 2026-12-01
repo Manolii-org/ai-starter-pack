@@ -4,12 +4,20 @@
 This reads the local branch to reject protected branches, performs no Git
 mutations or network operations, and never updates settings or secrets.
 Repository owners supply recipes once; later updates preserve those recipes.
+
+Failed descriptor-based writes leave their owned temporary inode in place and
+attempt to make it private (0600). Failure cleanup never unlinks a pathname.
+Recovery diagnostics describe the held inode and a historical name observation;
+they do not authorize deletion or claim that a missing/replaced name is private.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
+import io
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -29,6 +37,8 @@ FILES = (
 )
 ALIASES = {".claude/skills": ".github/skills", ".cursor/skills": ".github/skills"}
 PROVENANCE = ".ai/agent-validation-source.json"
+# Git object IDs: 40 hex digits (SHA-1) or 64 (SHA-256 object format).
+GIT_OBJECT_ID = r"[0-9a-f]{40}|[0-9a-f]{64}"
 RECOVERY = ".ai/agent-checks/layout-recovery.json"
 DIRFD_ATOMIC = (os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd
                 and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"))
@@ -62,15 +72,29 @@ def relative_name(value: str) -> str:
     return value
 
 
+class _SnapshotSourceLoader(importlib.machinery.SourceFileLoader):
+    """Load only captured bundle bytes, never a later file or bytecode cache."""
+
+    def __init__(self, name: str, path: str, data: bytes):
+        super().__init__(name, path)
+        self._source = bytes(data)
+
+    def get_code(self, fullname: str):
+        if fullname != self.name:
+            raise ImportError("snapshot loader cannot handle another module")
+        return self.source_to_code(self._source, self.path)
+
+
 def load_module(name: str, path: Path, data: bytes | None = None):
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ValueError(f"cannot load bundled {name}")
+    spec.loader = _SnapshotSourceLoader(name, str(path), path.read_bytes() if data is None else data)
     module = importlib.util.module_from_spec(spec)
     previous = sys.dont_write_bytecode
     try:
         sys.dont_write_bytecode = True
-        exec(compile(path.read_bytes() if data is None else data, str(path), "exec"), module.__dict__)
+        spec.loader.exec_module(module)
     finally:
         sys.dont_write_bytecode = previous
     return module
@@ -173,6 +197,50 @@ def state(path: Path):
     return ("file", identity, info.st_mtime_ns, info.st_ctime_ns, data)
 
 
+
+def cleanup_owned_temporary(name: str, handle: int, parent: int, primary_error,
+                            *, selected_parent: Path | None = None):
+    """Privatise only our held inode; retain it without pathname deletion."""
+    privacy_error = None
+    try:
+        owned = os.fstat(handle)
+        named = os.stat(name, follow_symlinks=False, dir_fd=parent)
+        if (not stat.S_ISREG(named.st_mode)
+                or (named.st_dev, named.st_ino) != (owned.st_dev, owned.st_ino)):
+            raise ValueError("temporary path no longer names the owned file")
+        # A completed-but-errored rename has no temporary name. Do not chmod
+        # its already-published output while handling an ambiguous outcome.
+        try:
+            os.fchmod(handle, 0o600)
+        except OSError as error:
+            privacy_error = error
+            print(f"AGENT-VALIDATION-CLEANUP: {error}", file=sys.stderr)
+        named = os.stat(name, follow_symlinks=False, dir_fd=parent)
+        if (not stat.S_ISREG(named.st_mode)
+                or (named.st_dev, named.st_ino) != (owned.st_dev, owned.st_ino)):
+            raise ValueError("temporary path no longer names the owned file")
+        held = os.fstat(handle)
+        mode = stat.S_IMODE(held.st_mode)
+        # POSIX has no inode-CAS unlink. A name can be replaced after stat,
+        # so keep this failed write rather than risk removing another writer.
+        held_parent = os.fstat(parent)
+        record = {"name": name, "name_observation": "owned_at_check",
+                  "selected_parent": str(selected_parent) if selected_parent is not None else None,
+                  "selected_parent_observation": "historical_selection" if selected_parent is not None else "unknown",
+                  "held_parent_identity": {"device": held_parent.st_dev, "inode": held_parent.st_ino},
+                  "held_identity": {"device": held.st_dev, "inode": held.st_ino},
+                  "held_mode": f"{mode:04o}", "private": mode == 0o600,
+                  "held_links": held.st_nlink}
+        print("AGENT-VALIDATION-TEMPORARY-RECOVERY: " + json.dumps(record, sort_keys=True),
+              file=sys.stderr)
+    except (OSError, ValueError) as cleanup_error:
+        if primary_error is None:
+            raise
+        print(f"AGENT-VALIDATION-CLEANUP: {cleanup_error}", file=sys.stderr)
+    if privacy_error is not None and primary_error is None:
+        raise privacy_error
+
+
 def require_exact_case(path: Path, root: Path):
     """Check repository-internal casing without enumerating caller ancestors."""
     if path == root or not path.is_relative_to(root):
@@ -199,9 +267,59 @@ class OutputPlan:
         mask = os.umask(0)
         os.umask(mask)
         self.new_mode = 0o666 & ~mask
+        self._link_handles: dict[Path, io.FileIO] = {}
+
+    def close(self):
+        while self._link_handles:
+            _, handle = self._link_handles.popitem()
+            handle.close()
+
+    def pin_link(self, path: Path, current):
+        """Pin supported links; default inputs otherwise use repeated snapshots."""
+        if hasattr(os, "O_PATH") and hasattr(os, "O_NOFOLLOW"):
+            flags = os.O_PATH | os.O_NOFOLLOW
+        elif hasattr(os, "O_SYMLINK"):
+            flags = os.O_RDONLY | getattr(os, "O_SYMLINK")
+        else:
+            if self.layout:
+                raise ValueError("explicit layout requires retained symlink identity support")
+            # Legacy recipe aliases use repeated snapshots on portable hosts.
+            # They do not gain the inode retention of the qualified path.
+            if state(path) != current:
+                raise ValueError(f"link identity changed during planning: {path}")
+            return
+        descriptor = os.open(path, flags)
+        try:
+            handle = io.FileIO(descriptor, "rb")
+        except BaseException as error:
+            # Ownership transfers only when construction returns successfully.
+            # Preserve the primary error even if descriptor cleanup also fails.
+            try:
+                os.close(descriptor)
+            finally:
+                raise error
+        retained = False
+        try:
+            info = os.fstat(handle.fileno())
+            identity = (info.st_dev, info.st_ino, info.st_mode)
+            previous = self._link_handles.get(path)
+            if (identity != current[1] or state(path) != current
+                    or (previous is not None and identity != (
+                        os.fstat(previous.fileno()).st_dev,
+                        os.fstat(previous.fileno()).st_ino,
+                        os.fstat(previous.fileno()).st_mode))):
+                raise ValueError(f"link identity changed during planning: {path}")
+            if previous is None:
+                self._link_handles[path] = handle
+                retained = True
+        finally:
+            if not retained:
+                handle.close()
 
     def watch(self, path: Path):
         current = state(path)
+        if current is not None and current[0] == "link":
+            self.pin_link(path, current)
         if path in self.watched and self.watched[path] != current:
             raise ValueError(f"input changed during planning: {path}")
         self.watched[path] = current
@@ -239,7 +357,10 @@ class OutputPlan:
             validate()
         for path, expected in self.watched.items():
             require_exact_case(path, self.root)
-            if state(path) != expected:
+            current = state(path)
+            if current is not None and current[0] == "link":
+                self.pin_link(path, current)
+            if current != expected:
                 raise ValueError(f"input changed; reconcile before retry: {path}")
 
     def mkdirs(self, parent: Path):
@@ -259,6 +380,7 @@ class OutputPlan:
         self.mkdirs(path.parent)
         descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         temporary = None
+        handle = None
         try:
             parent = os.fstat(descriptor)
             if (parent.st_dev, parent.st_ino, parent.st_mode) != self.watched[path.parent][1]:
@@ -267,7 +389,8 @@ class OutputPlan:
             handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o600, dir_fd=descriptor)
             temporary = name
-            with os.fdopen(handle, "wb") as stream:
+            # Keep our original descriptor through rename and failure cleanup.
+            with os.fdopen(os.dup(handle), "wb") as stream:
                 stream.write(data)
                 os.fchmod(stream.fileno(), mode)
                 stream.flush()
@@ -283,15 +406,15 @@ class OutputPlan:
         finally:
             primary_error = sys.exc_info()[1]
             try:
-                if temporary is not None:
-                    try:
-                        os.unlink(temporary, dir_fd=descriptor)
-                    except OSError as cleanup_error:
-                        if primary_error is None:
-                            raise
-                        print(f"AGENT-VALIDATION-CLEANUP: {cleanup_error}", file=sys.stderr)
+                if temporary is not None and handle is not None:
+                    cleanup_owned_temporary(temporary, handle, descriptor, primary_error,
+                                            selected_parent=path.parent)
             finally:
-                os.close(descriptor)
+                try:
+                    if handle is not None:
+                        os.close(handle)
+                finally:
+                    os.close(descriptor)
 
     def portable_replace(self, path: Path, data: bytes, mode: int):
         """Retain regular-layout support where directory descriptors are absent."""
@@ -443,7 +566,7 @@ def destination(root: Path, logical: str, layout: bool) -> Path:
     return root / logical
 
 
-def validate_provenance(value: dict):
+def validate_provenance(value: dict, root: Path):
     if (not isinstance(value, dict) or set(value) not in (
             {"schema", "source", "files", "recipes"}, {"schema", "source", "files", "recipes", "layout"})
             or value.get("schema") != "agent-validation-source/v1"
@@ -460,7 +583,7 @@ def validate_provenance(value: dict):
         raise ValueError("malformed layout provenance")
     origin = record["source"]
     if (not isinstance(origin, dict) or set(origin) != {"commit", "subdir", "bundle_sha256"}
-            or not isinstance(origin["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", origin["commit"])
+            or not isinstance(origin["commit"], str) or not re.fullmatch(GIT_OBJECT_ID, origin["commit"])
             or origin["bundle_sha256"] != digest(encoded(value["files"]))):
         raise ValueError("malformed immutable source provenance")
     if origin["subdir"] != ".":
@@ -468,7 +591,7 @@ def validate_provenance(value: dict):
     owner = record["layout_file"]
     if (not isinstance(owner, dict) or set(owner) != {"path", "mode", "blob", "sha256"}
             or owner["mode"] not in ("100644", "100755")
-            or not isinstance(owner["blob"], str) or not re.fullmatch(r"[0-9a-f]{40}", owner["blob"])
+            or not isinstance(owner["blob"], str) or not re.fullmatch(GIT_OBJECT_ID, owner["blob"])
             or not isinstance(owner["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", owner["sha256"])):
         raise ValueError("malformed layout-file provenance")
     relative_name(owner["path"])
@@ -476,7 +599,10 @@ def validate_provenance(value: dict):
         raise ValueError("malformed alias provenance")
     for alias, entry in record["aliases"].items():
         raw = b"../.github/skills"
-        oid = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        # Git owns its object-format compatibility; content integrity also
+        # binds SHA-256 below. Hash raw link bytes without filters or writes.
+        oid = local_git(root, "hash-object", "--no-filters", "--stdin",
+                        input_data=raw).decode().strip()
         if entry != {"mode": "120000", "blob": oid, "target": raw.decode(), "sha256": digest(raw)}:
             raise ValueError(f"malformed alias provenance: {alias}")
     expected = {name: {"canonical": str(destination(Path("/"), name, True)).removeprefix("/"),
@@ -492,7 +618,7 @@ def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous) -> di
         return previous["layout"]["source"]
     top = Path(local_git(SOURCE, "rev-parse", "--show-toplevel").decode().strip())
     commit = local_git(SOURCE, "rev-parse", "HEAD").decode().strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    if not re.fullmatch(GIT_OBJECT_ID, commit):
         raise ValueError("source must identify an immutable Git commit")
     identities = {}
     for logical, path in paths.items():
@@ -556,13 +682,41 @@ def build_plan(args):
     explicit = args.layout is not None
     if explicit and not DIRFD_ATOMIC:
         raise ValueError("explicit layout requires no-follow directory-descriptor replacement support")
-    root = args.repo_root.absolute() if explicit else args.repo_root.resolve()
+    requested_root = args.repo_root.absolute()
+    # Public reviewed runner code is read here, never an owner data file.
+    # Refuse before layout, recipes, owner prose or output materialization.
+    scope_runner = load_module("agent_check_scope", SOURCE / "scripts/agent-check.py")
+    scope_runner.require_source_scope(requested_root)
+    # Preserve the explicit layout's final-root alias rejection while allowing
+    # ordinary ambient prefixes such as macOS /tmp. Never resolve away lexical
+    # policy ancestry before the independent scope probe above.
+    root = requested_root.parent.resolve() / requested_root.name if explicit else requested_root.resolve()
+    recipe_path = args.recipes.absolute() if args.recipes else root / "config/agent-checks.json"
+    if args.recipes:
+        # watch() snapshots regular-file payloads, so both the lexical owner and
+        # a legacy linked input's selected target must hold before any plan I/O.
+        scope_runner.require_content_path_scope(recipe_path)
     plan = OutputPlan(root, explicit)
-    context = None
+    complete = False
+    try:
+        result = _build_plan(args, plan, requested_root=requested_root, recipe_path=recipe_path)
+        complete = True
+        return result
+    finally:
+        if not complete:
+            plan.close()
+
+
+def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path):
+    explicit, root = plan.layout, plan.root
+    context: dict = {}
     if explicit:
-        _, context = layout_context(plan, args.layout)
+        layout = args.layout
+        if layout.is_absolute() and layout.is_relative_to(requested_root):
+            layout = root / layout.relative_to(requested_root)
+        _, context = layout_context(plan, layout)
     owned = plan.regular_path(safe(root, "config/agent-checks.json"))
-    recipe_path = args.recipes.absolute() if args.recipes else owned
+    recipe_path = recipe_path if args.recipes else owned
     if args.recipes and not explicit:
         # Legacy explicit recipe inputs may traverse links. Watch that mapping
         # as well as the canonical regular input; destinations stay strict.
@@ -574,11 +728,17 @@ def build_plan(args):
     config = strict_json(recipe)
     if not isinstance(config, dict) or config.get("schema_version") != 1 or not config.get("base") or "checks" not in config:
         raise ValueError("owner recipes require schema_version=1, base and checks")
+    if (not isinstance(config["checks"], list)
+            or any(not isinstance(check, dict)
+                   or not isinstance(check.get("paths", ["*"]), list)
+                   or any(not isinstance(path, str) for path in check.get("paths", ["*"]))
+                   for check in config["checks"])):
+        raise ValueError("owner recipe checks must be objects with paths arrays of strings")
     receipt_path = plan.regular_path(safe(root, PROVENANCE))
     previous = None
     if explicit and receipt_path.exists():
         previous = strict_json(plan.read(receipt_path))
-        validate_provenance(previous)
+        validate_provenance(previous, root)
         if "layout" in previous and any(previous["layout"][key] != context[key]
                                         for key in ("layout_file", "aliases")):
             raise ValueError("installed layout provenance does not match its tracked owner contract")
@@ -611,7 +771,7 @@ def build_plan(args):
         context["destinations"] = {name: {"canonical": destination(root, name, True).relative_to(root).as_posix(),
                                           "sha256": value} for name, value in hashes.items()}
         provenance["layout"] = context
-    validate_provenance(provenance)
+    validate_provenance(provenance, root)
     plan.add(receipt_path, (json.dumps(provenance, indent=2) + "\n").encode(), "provenance")
     # Capture every generator input before it reads owner prose. The generator
     # retains its own narrow secondary CLAUDE file-alias exception.
@@ -666,6 +826,16 @@ def require_task_branch(root: Path, config: dict, owned: Path, replacing_recipe:
         raise ValueError("install on an isolated task branch")
 
 
+def uncovered_managed_inputs(root: Path, config: dict, explicit: bool) -> list[str]:
+    """Managed inputs (and the recipe) that select no check in the owner recipe."""
+    names = [destination(root, logical, explicit).relative_to(root).as_posix() for logical in FILES]
+    names.append("config/agent-checks.json")
+    # Same default as agent-check: a check without paths selects every file.
+    patterns = [p for check in config.get("checks", []) if isinstance(check, dict)
+                for p in check.get("paths", ["*"]) if isinstance(p, str)]
+    return [n for n in names if not any(fnmatch.fnmatchcase(n, p) for p in patterns)]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
@@ -674,8 +844,14 @@ def main(argv=None) -> int:
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    plan = None
     try:
         plan, config, owned = build_plan(args)
+        # New pack versions can manage new files. The recipe stays the owner's,
+        # so name any managed input that no check selects instead of editing it.
+        for name in uncovered_managed_inputs(plan.root, config, args.layout is not None):
+            print(f"RECIPE-UNCOVERED {name}: add it to the check that validates the agent-validation files",
+                  file=sys.stderr)
         stale = [p for p, data in plan.outputs.items()
                  if plan.watched[p] is None or plan.watched[p][-1] != data]
         if args.check or args.dry_run:
@@ -694,6 +870,9 @@ def main(argv=None) -> int:
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"AGENT-VALIDATION-INSTALL-BLOCKED: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if plan is not None:
+            plan.close()
 
 
 if __name__ == "__main__":

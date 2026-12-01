@@ -1,6 +1,136 @@
 # Changelog
 
+## [2.0.0] — pending qualification
+
+### Fixed
+
+- `static-review` / `static-review-reusable`: on pull requests, Semgrep
+  baselines on the first parent of GitHub's test merge commit instead of
+  `pull_request.base.sha`, which goes stale when the base branch moves (findings
+  from later base commits were attributed to the PR). Also shipped on the 1.x
+  line as v1.27.2.
+- `static-review-reusable`: the Agent Routing Lint job no longer fails in a
+  caller that ships agent/skill Markdown but has no model routing config. It
+  runs only when both `scripts/lint-agent-routing.py` and
+  `.claude/model-routing.json` exist, and otherwise skips with a notice
+  (also shipped on the 1.x line as v1.27.1).
+- `static-review` / `static-review-reusable`: Semgrep no longer uses the
+  archived `returntocorp/semgrep-action` (archived 2024-04-09). The job runs in
+  Semgrep's own image pinned by tag and digest, fetches the same default
+  rulesets at run time (never vendored), sends no metrics, and on pull requests
+  and merge queues reports only findings the change introduces
+  (`--baseline-commit`). It still fails on findings.
+- `agent-check`: setup is reused only when its `ready_paths` are unchanged
+  (fingerprint of names, modes, sizes, mtimes, inodes and ctimes plus symlink
+  target state, walking symlinked directories; tool caches including
+  `.vite-temp` excluded), and a cached PASS is bound to the same fingerprints, so a
+  deleted or edited dependency can no longer reuse setup and a cached PASS.
+- `agent-check`: an untracked file's executable bit, and ignored `.env*` files
+  where checks run (keyed digests, no values stored), are part of the candidate
+  identity; a fresh failure revokes the cached PASS for the same candidate.
+- `agent-check`: a `.env*` directory binds the contents of every file under it
+  (not only entry names), an unreadable `.env*` entry binds its inode and times,
+  and a symlink to a dependency directory binds the directory like a real one, so
+  a tool cache created inside it no longer forces setup to run again.
+- `install-agent-validation`: a SHA-256 repository's alias blob IDs are accepted;
+  installing into one previously failed with `malformed alias provenance`.
+- `install-agent-validation`: provenance accepts SHA-256 Git object IDs, and the
+  installer names managed files no owner recipe check selects
+  (`RECIPE-UNCOVERED`) instead of leaving the portable test to fail later.
+
+### Added
+
+- Security assurance (central shared service):
+  - `workflow-security-reusable`: `runs_on` (default `ubuntu-latest`;
+    `ubuntu-slim` suffices) and `changed_only` (default `false`). With
+    `changed_only`, pull requests and merge queues skip the scan visibly unless
+    a workflow, composite action or `action.yml` changed; detection fails safe
+    to scanning. The job name `Workflow security` is unchanged.
+  - `secret-scan-reusable`: `engine` (`gitleaks` default, or checksum-verified
+    `trufflehog` with `trufflehog_only_verified`) and `osv_scanner`
+    (`off` default, `report`, `enforce`): one OSV-Scanner pass over every
+    supported lockfile, including known-malicious package data, inside the
+    existing Dependency Vulnerability Audit job. Job names and outputs are
+    unchanged.
+  - `static-review-reusable`: `semgrep_runs_on`, `semgrep_config` and
+    `semgrep_local_rules` (defaults keep v1 behaviour).
+  - Pack-only `skill-scan.yml` + `scripts/skill-scan-gate.py`: SkillSpector
+    (pinned, static `--no-llm`) scans the skills this pack distributes once at
+    the source and fails on HIGH/CRITICAL skill risk.
+  - `.githooks/pre-commit`: optional staged-change secret scan when `gitleaks`
+    is installed (`SKIP_GITLEAKS=1` skips once).
+- `scripts/agent-merge.py`: the merge path for agents that merge interactively
+  rather than through an auto-merge workflow. It refuses unless the PR is at the
+  reviewed head (`--head`, required to merge), `mergeable_state` is clean, every
+  required check passed on that head, no review thread is unresolved, and a
+  completed Codex advisory review at that head, when there is one, has no P0/P1
+  (P2/P3 need `--accept-findings`; a running review blocks, a missing one does
+  not). It lists tripped path guards, parsing trailers as `check-guarded-paths`
+  does, and refuses an unacknowledged one into main/prod/release. `--check`
+  evaluates only.
+- `classify-playwright-failures` input `messages: "false"`: keeps file, title,
+  project and class but leaves error text out of the summary and JSON record, for
+  consumers that withhold authenticated reporter output from logs. Titles are
+  still published, so this mode also needs test titles that carry no sensitive
+  data (parameterized titles can). Default unchanged.
+
+### Changed
+
+- Playwright and reusable secret-scan default to Node 24. `ci-reusable` already
+  defaulted to 24. Explicit `node_version` overrides remain supported, including
+  Node 22 while it is maintained. This default change requires the v2 release
+  line; existing v1 tags and the v1 alias retain their meaning.
+- The standalone secret-scan selects Node 24. CI dependency caches bind the
+  resolved Node patch, ABI, architecture, package manager and lockfiles, so a
+  runtime change cannot restore native dependencies from an older runtime.
+- Public package engine floors remain compatibility floors. No consumer,
+  application runtime, framework major or provider configuration is upgraded
+  by this source change. See `docs/node-runtime-support.md` for qualification.
+
 ## Unreleased
+
+### Added
+
+- **Four skills ported from the retired `shared-ai-skills` library:**
+  `systematic-debugging`, `root-cause-tracing`, `tool-design` and
+  `mcp-builder`. Upstream MIT notices are retained in each skill's
+  Attribution section. The library's Trail of Bits-derived skills
+  (`differential-review`, `sharp-edges`, `property-based-testing`,
+  `static-analysis`) were not ported: upstream is CC BY-SA 4.0, not the MIT
+  their frontmatter claimed.
+
+### Security
+
+- **Production identifier removed; leak lint widened.** A production Supabase
+  project ref was shipped in the `migration-drift` skill examples because
+  `PACK-SURFACE` only matched the `db.<ref>.supabase.co` host form. The example
+  now uses a placeholder, and the lint also catches bare `prod:<ref>` values,
+  `<ref>.supabase.co` API hosts, dashboard URLs, real `*.fly.dev` /
+  `*.vercel.app` hostnames and `CPDcheck/<repo>` slugs (placeholders such as
+  `your-proxy.fly.dev` and `abcdefghijklmnopqrst` stay allowed). Org-private
+  registry mirrors should refresh `registry/platform/**`.
+- **New `Workflow Security` gate on this repo.** Every `uses:` must be
+  SHA-pinned, actionlint must be clean, and zizmor findings may not grow
+  beyond `config/zizmor-baseline.json` (82 known findings, burn-down only).
+  Pack PRs get a security diff in the job summary.
+- **New `workflow-security-reusable.yml`** gives consumers the same checks.
+- **Release security diff.** `release-tag.yml` now reports, for each pack
+  release, changes to triggers, permissions, secrets, external `uses:`,
+  event/input expressions in `run:` and hosts since the previous release.
+- **Renovate preset converts pack tag pins to SHA pins** (`pinDigests` for
+  the github-actions manager, still one grouped and reviewed PR).
+  `REUSABLE-WORKFLOWS.md` examples now show `@<sha> # vX.Y.Z`.
+- **`pack_ref` follows the `uses:` pin.** Several reusables load pack code
+  from `pack_ref`, whose default is the moving `v1` alias — so a SHA-pinned
+  `uses:` still ran code from wherever `v1` points. Docs now set `pack_ref` to
+  the same commit SHA, and a Renovate regex manager updates
+  `pack_ref: <sha> # vX.Y.Z` together with the `uses:` pin. (The `v1` default
+  itself is unchanged: changing it is a v2 contract change.)
+- `check-pinned-uses.py` parses YAML (flow mappings and quoted keys are
+  checked too); `workflow-security-reusable.yml` fails loudly if its own pack
+  revision cannot be resolved, installs hash-pinned PyYAML, and audits
+  composite actions in report-only mode. The ratchet exits 2 on scanner
+  errors (1 = baseline drift).
 
 ### Changed
 
