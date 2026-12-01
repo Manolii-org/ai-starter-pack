@@ -2,10 +2,10 @@
   "schema": "agent-validation-source/v1",
   "source": "ai-starter-pack",
   "files": {
-    "scripts/agent-check.py": "b509058499495506c2fdb1fe925f6b8e634876833bfe58bab5883b3427162292",
+    "scripts/agent-check.py": "e5e5c8780396184b33a74fec1fc7603f0d40389fd7bfe86c83d0a9cfee633296",
     "scripts/sync-agent-validation.py": "bc2965f1deefc0092dab85c4f96f769e523012f17507bd938a75d0e8a65bbee6",
     "scripts/install-agent-validation.py": "f50c7b81ac7526ff3b05486c488a72912b4824df09957f6acb49bb50682cb7ec",
-    "scripts/tests/test_agent_check.py": "a616aa82ebc5c0e7748dbac48f2f9d3c8d6127a868662db11259e79c5a10ae70",
+    "scripts/tests/test_agent_check.py": "d48e780b08817e0d6d3925b6253cab37de596cce4cc99457bc9f0b38f415ea76",
     "docs/agent-validation.md": "cf67d745cccb3425e9ec3321dbfd6e4060d2837691d3449893f7d8375ef44bdc",
     ".claude/skills/agent-validation/SKILL.md": "bad9635e7b332e67df7eed144925a495af5e832a45fdbca2b54f01e15af9d880"
   },

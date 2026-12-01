@@ -63,6 +63,11 @@ Recipe details that keep receipts honest:
   caches, are not inputs. Run with `--no-cache` when a check depends on any of
   these unbound inputs; `ready_paths` must exist right after provisioning, so
   they suit what setup creates, not caches a check writes later.
+- For a linked workspace, `ready_build_outputs` can name exact repository-relative
+  files or directories that validation generates from tracked source.
+  For example, `packages/shared/dist` can be out of scope for dependency readiness
+  while installed dependency contents and the workspace source remain bound.
+  Keep the command that builds the workspace before checks that consume its output.
 - Patterns use `fnmatch`, where `*` also matches `/`: give a linter that only
   accepts workflow YAML `.github/workflows/*.yml` and `*.yaml`, not
   `.github/workflows/*`, if that directory holds other files. The installer records content hashes in
