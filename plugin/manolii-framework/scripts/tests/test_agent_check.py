@@ -2641,6 +2641,48 @@ class AgentCheckTests(unittest.TestCase):
         stored = "".join(p.read_text() for p in state.rglob("*.json"))
         self.assertNotIn("MODE=", stored)
 
+    def test_declared_workspace_dotenv_appearance_invalidates_a_cached_pass(self):
+        with open(self.root / ".gitignore", "a") as stream:
+            stream.write(".env.local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore workspace dotenv")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        check = self.config["checks"][0]
+        check["dotenv_directories"] = ["apps/web"]
+        check["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; assert not Path('apps/web/.env.local').exists()"]]
+        self.save_config()
+        self.run_check()
+        self.run_check()
+        self.assertTrue(self.receipt()["cached"])
+
+        dotenv = workspace / ".env.local"
+        dotenv.write_text("SYNTHETIC_WORKSPACE_MODE=invalid\n")
+        self.run_check(expected=1)
+        self.assertFalse(self.receipt()["cached"])
+        state = self.root / ".ai/agent-checks"
+        stored = "".join(path.read_text() for path in state.rglob("*.json"))
+        self.assertNotIn("SYNTHETIC_WORKSPACE_MODE", stored)
+
+    def test_environment_can_declare_dotenv_directories(self):
+        runner = load("agent-check")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        (workspace / ".env.local").write_text("MODE=fixture\n")
+        plan = {"checks": [], "environments": [{"dotenv_directories": ["apps/web"]}]}
+        self.assertIn("apps/web/.env.local", runner.dotenv_identity(self.root, plan, b"k" * 32))
+
+    def test_declared_dotenv_directories_must_be_repository_relative(self):
+        runner = load("agent-check")
+        for invalid in ("apps/web", [str(self.root)], ["../outside"], ["apps/../web"]):
+            with self.subTest(invalid=invalid):
+                self.config["checks"][0]["dotenv_directories"] = invalid
+                self.save_config()
+                with self.assertRaisesRegex(ValueError, "dotenv_directories"):
+                    runner.config_for(self.root)
+
     def test_unreadable_or_directory_dotenv_binds_state_without_blocking(self):
         runner = load("agent-check")
         plan = {"checks": [], "environments": []}
