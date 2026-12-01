@@ -115,6 +115,76 @@ class FakeDoppler:
 
 
 @pytest.fixture
+def scheduled_workflow(monkeypatch):
+    workload = "prompt-evolution-pilot"
+    sha = "a" * 40
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", f"{REPO}/.github/workflows/{workload}.yml@refs/heads/main")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_SHA", sha)
+    monkeypatch.setenv("GITHUB_WORKFLOW_SHA", sha)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    value = policy(roles=["assessment", workload])
+    value.update(data_sensitivity="internal", credential_mode="access_only")
+    return workload, value
+
+
+def test_scheduled_admission_uses_an_access_only_copy_without_refresh(monkeypatch, tmp_path, scheduled_workflow):
+    workload, value = scheduled_workflow
+    doppler = FakeDoppler(login())
+    monkeypatch.setattr(hosted, "_request", doppler)
+    home = tmp_path / "codex"
+
+    def probe(path, *, refresh):
+        assert path == home and refresh is False
+        assert json.loads((path / "auth.json").read_text())["tokens"]["refresh_token"] == ""
+        return {"account": {"type": "chatgpt"}}, {"ordinaryUsageAllowed": True, "rateLimits": {
+            "credits": {"hasCredits": False, "unlimited": False},
+            "primary": {"usedPercent": 20, "resetsAt": int(time.time()) + 3600},
+        }}
+
+    monkeypatch.setattr(profiles, "account_probe", probe)
+    assert hosted.prepare_scheduled_login(value, home, "dp.st.fixture", workload)["credential"] == "access_only"
+    assert (home / "auth.json").stat().st_mode & 0o777 == 0o600
+    assert doppler.writes == []
+
+
+@pytest.mark.parametrize("key, replacement", [
+    ("GITHUB_REF", "refs/heads/other"),
+    ("GITHUB_WORKFLOW_REF", REPO + "/.github/workflows/other.yml@refs/heads/main"),
+    ("GITHUB_WORKFLOW_SHA", "b" * 40),
+    ("GITHUB_EVENT_NAME", "pull_request_target"),
+])
+def test_scheduled_admission_refuses_wrong_workflow_before_materializing(
+    monkeypatch, tmp_path, scheduled_workflow, key, replacement,
+):
+    workload, value = scheduled_workflow
+    monkeypatch.setenv(key, replacement)
+    home = tmp_path / "codex"
+    with pytest.raises(profiles.ProfileError, match="host_access_unverified"):
+        hosted.prepare_scheduled_login(value, home, "dp.st.fixture", workload)
+    assert not home.exists()
+
+
+def test_scheduled_admission_requires_its_own_consent(tmp_path, scheduled_workflow):
+    workload, value = scheduled_workflow
+    value["consent"]["roles"] = ["assessment", "judge"]
+    home = tmp_path / "codex"
+    with pytest.raises(profiles.ProfileError, match="consent_unavailable"):
+        hosted.prepare_scheduled_login(value, home, "dp.st.fixture", workload)
+    assert not home.exists()
+
+
+def test_scheduled_admission_removes_the_copy_on_refusal(monkeypatch, tmp_path, scheduled_workflow):
+    workload, value = scheduled_workflow
+    monkeypatch.setattr(hosted, "_request", FakeDoppler(login(exp=int(time.time()) + 3600)))
+    home = tmp_path / "codex"
+    with pytest.raises(profiles.ProfileError, match="session_expiry_unverified"):
+        hosted.prepare_scheduled_login(value, home, "dp.st.fixture", workload)
+    assert not (home / "auth.json").exists()
+
+
+@pytest.fixture
 def two_accounts(monkeypatch, tmp_path, controller):
     value = backup_policy()
     home = tmp_path / "home"
