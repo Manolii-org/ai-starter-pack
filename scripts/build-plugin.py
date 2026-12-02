@@ -32,6 +32,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Resolve this script's own lib package whether run as a CLI (script directory
+# already first on sys.path) or loaded by path through importlib (tests, the
+# installed-pack surface check), never a same-named package elsewhere.
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if sys.path[:1] != [_SCRIPTS]:
+    sys.path.insert(0, _SCRIPTS)
+from lib import delivery_component  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN_NAME = "manolii-framework"  # kebab-case (plugin name constraint)
 PLUGIN_COMPONENTS = ("agents", "commands", "skills")
@@ -192,9 +200,26 @@ def build_hooks_config() -> dict:
     # skips with exit 0 rather than running somewhere it would pollute. Fail-open on
     # the permission decision, fail-safe on the filesystem. A genuine repository at
     # $HOME still proceeds, hence the .git test.
+    # Multi-repo parent (Manolii master, canary 2026-11-23): a Claude Code session
+    # attached to several repos exports CLAUDE_PROJECT_DIR as their PARENT (e.g.
+    # /home/user). That directory exists, so step 1 used to accept it and every hook
+    # wrote .ai/ state there — and HOME is /root on the web, so the $HOME guard below
+    # never fired. `_mp DIR` is true only for a directory that is not itself a git
+    # top level yet directly holds git repos; step 1 skips such a value and the
+    # final guard refuses it. Plain directories (no child repos) are unaffected.
+    # A child counts only when git itself says it is a top level (CodeRabbit #383):
+    # a stale or empty `vendor/.git` must not turn a plain project into a "parent"
+    # and silently skip every hook. The three globs `*/`, `.[!.]*/` and `..?*/`
+    # together match every child name except `.` and `..` (so hidden `.x` and
+    # `..x` children count too), each candidate tested on its own so a missing
+    # glob cannot mask a real match.
     CWD_PROBE = (
+        '_mp() { [ "$(cd "$1" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
+        '!= "$(cd "$1" 2>/dev/null && pwd -P)" ] && { for _k in "$1"/*/ "$1"/.[!.]*/ "$1"/..?*/; do '
+        '[ -e "$_k.git" ] && [ "$(cd "$_k" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
+        '= "$(cd "$_k" 2>/dev/null && pwd -P)" ] && return 0; done; return 1; }; }; '
         '_R="${CLAUDE_PROJECT_DIR:-}"; '
-        '{ [ -n "$_R" ] && [ -d "$_R" ]; } || '
+        '{ [ -n "$_R" ] && [ -d "$_R" ] && ! _mp "$_R"; } || '
         '_R="$(git rev-parse --show-toplevel 2>/dev/null)"; '
         'if [ -z "$_R" ]; then _n=0; for _c in "$PWD"/*; do '
         '[ -f "$_c/.ai/hook-root" ] && { _R="$_c"; _n=$((_n+1)); }; done; '
@@ -220,9 +245,10 @@ def build_hooks_config() -> dict:
         '_RP="$(cd "$_R" 2>/dev/null && pwd -P)"; '
         '_HP="$(cd "${HOME:-/nonexistent}" 2>/dev/null && pwd -P)"; '
         '_GT="$(cd "$_R" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)"; '
-        'if [ -n "$_HP" ] && [ "$_RP" = "$_HP" ] && [ "$_GT" != "$_RP" ]; then '
+        'if [ "$_GT" != "$_RP" ] && { { [ -n "$_HP" ] && [ "$_RP" = "$_HP" ]; } || _mp "$_R"; }; then '
         'echo "[manolii-hook] no repository root resolved (would run in the home '
-        'directory) — skipping to avoid writing .ai/ state outside a repo" >&2; '
+        'directory or a multi-repo parent) — skipping to avoid writing .ai/ state '
+        'outside a repo" >&2; '
         'exit 0; fi; '
         # `cd` alone is NOT sufficient (Codex #71, second P1). Several bundled
         # entrypoints read CLAUDE_PROJECT_DIR directly and fall back to their OWN
@@ -304,6 +330,7 @@ def assemble_hooks_and_scripts(rendered: Path, out: Path) -> dict:
     # recipes remain repository-owned and are never silently installed.
     (out / "docs").mkdir(exist_ok=True)
     shutil.copy2(rendered / "docs/agent-validation.md", out / "docs/agent-validation.md")
+    shutil.copy2(rendered / "docs/source-scope-boundary.md", out / "docs/source-scope-boundary.md")
     rsrc = rendered / "scripts"
     if rsrc.is_dir():
         # Pack-dev tests live under scripts/tests/ but must not ship in the
@@ -344,6 +371,18 @@ def assemble_hooks_and_scripts(rendered: Path, out: Path) -> dict:
         json.dumps(build_hooks_config(), indent=2) + "\n"
     )
     return counts
+
+
+def assemble_delivery_component(rendered: Path, out: Path) -> dict:
+    """Preserve the existing action/module layout and root-relative schemas."""
+    observed = delivery_component.verify(rendered)
+    for name in (*delivery_component.FILES, delivery_component.INPUTS):
+        source = rendered / name
+        destination = out / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    delivery_component.verify(out, expected_digest=observed["input_digest"])
+    return {"delivery_component": len(delivery_component.FILES)}
 
 
 def assemble_data(rendered: Path, out: Path) -> dict:
@@ -679,6 +718,13 @@ def main() -> None:
     build_framework = args.plugin in ("all", PLUGIN_NAME)
     build_om = args.plugin in ("all", OM_PLUGIN_NAME)
 
+    if build_framework:
+        if args.out:
+            # Fresh/drift builds must detect stale canonical provenance rather
+            # than silently repairing the source while reporting a clean build.
+            delivery_component.verify(REPO)
+        else:
+            delivery_component.write_inputs(REPO)
     rendered = render_template(args.install_mode)
     try:
         if build_framework:
@@ -686,6 +732,7 @@ def main() -> None:
                 else REPO / "plugin" / PLUGIN_NAME
             counts = assemble_plugin(rendered, out)
             counts.update(assemble_hooks_and_scripts(rendered, out))
+            counts.update(assemble_delivery_component(rendered, out))
             counts.update(assemble_data(rendered, out))
             counts.update(assemble_telemetry(out))
             verify(out, counts, rendered)

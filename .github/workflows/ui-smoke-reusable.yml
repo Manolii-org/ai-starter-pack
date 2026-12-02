@@ -69,8 +69,7 @@ on:
         default: ''
         description: >-
           Override the pack revision that provides ui-smoke.mjs. Default:
-          this reusable workflow's own commit (job.workflow_sha). Never the
-          moving v1 alias and never the default branch.
+          the commit of this reusable workflow.
       playwright_version:
         type: string
         required: false
@@ -139,14 +138,15 @@ jobs:
 
       - name: Resolve pack revision
         id: pack
+        shell: bash
         env:
           PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
         run: |
-          if [ -z "$PACK_REF" ]; then
-            echo "::error::Could not resolve this workflow's own pack commit; pass pack_ref: <40-char commit SHA>"
+          if [[ -z "$PACK_REF" || "$PACK_REF" == *[[:space:]]* ]]; then
+            echo "::error::Could not resolve a valid pack commit. Pass pack_ref as a commit SHA or release tag."
             exit 1
           fi
-          echo "ref=$PACK_REF" >> "$GITHUB_OUTPUT"
+          printf 'ref=%s\n' "$PACK_REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pack ui-smoke
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6

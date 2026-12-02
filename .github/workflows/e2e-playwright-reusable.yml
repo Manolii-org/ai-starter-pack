@@ -52,8 +52,8 @@ on:
       node_version:
         type: string
         required: false
-        default: '22'
-        description: Node version for setup-node.
+        default: '24'
+        description: Node version for setup-node. v2 defaults to 24; supported callers may explicitly override with 22.
       workdir:
         type: string
         required: false
@@ -129,8 +129,7 @@ on:
         default: ''
         description: >-
           Override the pack revision that provides the failure classifier.
-          Default: this reusable workflow's own commit (job.workflow_sha).
-          Never the moving v1 alias and never the default branch.
+          Defaults to the commit of this reusable workflow.
       classify_results:
         type: string
         required: false
@@ -202,8 +201,11 @@ jobs:
     steps:
       - name: Validate timeout contract
         shell: bash
+        env:
+          JOB_TIMEOUT_MINUTES: ${{ inputs.job_timeout_minutes }}
+          TEST_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         run: |
-          if [ "${{ inputs.job_timeout_minutes }}" -lt $(( ${{ inputs.timeout_minutes }} + 60 )) ]; then
+          if [ "${JOB_TIMEOUT_MINUTES}" -lt $(( ${TEST_TIMEOUT_MINUTES} + 60 )) ]; then
             echo "::error::job_timeout_minutes must be >= timeout_minutes + 60 (install, browsers, build, upload headroom)"
             exit 1
           fi
@@ -220,14 +222,18 @@ jobs:
         shell: bash
         working-directory: ${{ inputs.workdir }}
         timeout-minutes: 20
-        run: ${{ inputs.install_command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install_command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Build
         shell: bash
         if: ${{ inputs.build_command != '' }}
         working-directory: ${{ inputs.workdir }}
         timeout-minutes: 20
-        run: ${{ inputs.build_command }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: eval "$BUILD_COMMAND"
 
       - name: Install Playwright browsers
         shell: bash
@@ -324,14 +330,16 @@ jobs:
       - name: Resolve pack revision
         id: pack
         if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
         env:
           PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
         run: |
-          if [ -z "$PACK_REF" ]; then
-            echo "::error::Could not resolve this workflow's own pack commit; pass pack_ref: <40-char commit SHA>"
+          if [[ -z "$PACK_REF" || "$PACK_REF" == *[[:space:]]* ]]; then
+            echo "::warning::Playwright failure classification skipped because the pack revision could not be resolved."
             exit 1
           fi
-          echo "ref=$PACK_REF" >> "$GITHUB_OUTPUT"
+          printf 'ref=%s\n' "$PACK_REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pack failure classifier
         if: ${{ always() && steps.pack.outcome == 'success' }}

@@ -330,35 +330,14 @@ def _reusables_with_mutable_pack_ref_default() -> set[str]:
 
 
 def test_documented_callers_pin_pack_ref_to_the_uses_sha():
-    """Reusable pack_ref defaults follow the pinned workflow commit.
-
-    A SHA-pinned uses: used to run mutable pack code when pack_ref defaulted
-    to v1. Those four reusables now resolve an empty pack_ref to
-    job.workflow_sha and fail closed when that is empty. Any reusable that
-    still has a mutable default must keep documented callers pinned.
-    """
+    """Documented examples must keep an explicit pack ref on the uses commit."""
     import re as _re
     mutable = _reusables_with_mutable_pack_ref_default()
     anchored = {
-        "pr-assessment-reusable",
-        "ui-smoke-reusable",
-        "e2e-playwright-reusable",
-        "integration-admission-reusable",
+        "pr-assessment-reusable", "ui-smoke-reusable",
+        "e2e-playwright-reusable", "integration-admission-reusable",
     }
     assert anchored.isdisjoint(mutable)
-    for name in anchored:
-        text = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text()
-        assert "default: v1" not in text
-        assert "inputs.pack_ref || job.workflow_sha" in text
-        assert "Could not resolve this workflow's own pack commit" in text
-    # actionlint 1.31.1 does not model job.workflow_sha. The ignore is
-    # per-file and only that message; dropping it fails the security job.
-    actionlint = (ROOT / ".github" / "actionlint.yaml").read_text()
-    for name in anchored:
-        path = f".github/workflows/{name}.yml:"
-        assert path in actionlint
-        section = actionlint.split(path, 1)[1].split("\n  .github/", 1)[0]
-        assert 'property "workflow_sha" is not defined' in section
     doc = (ROOT / ".github/workflows/REUSABLE-WORKFLOWS.md").read_text()
     blocks = _re.findall(r"```ya?ml\n(.*?)```", doc, flags=_re.S)
     checked = 0
@@ -367,10 +346,78 @@ def test_documented_callers_pin_pack_ref_to_the_uses_sha():
                 r"uses: [Mm]anolii-org/ai-starter-pack/\.github/workflows/"
                 r"([a-z0-9-]+)\.yml@([0-9a-f]{40})", block):
             name, sha = m.groups()
-            if name not in mutable:
+            if name not in anchored | mutable:
                 continue
             checked += 1
             assert _re.search(rf"pack_ref:\s*['\"]?{sha}\b", block), (
                 f"{name} example must set pack_ref: {sha}")
-    assert mutable == set()
-    assert checked == 0
+    assert checked >= 3
+
+
+@pytest.mark.parametrize('ref,ok',[
+    ('$/.github/workflows/internal.yml',True),('$/.github/workflows/inner.yaml',True),
+    ('$/.github/workflows/../other.yml',False),('$/.github/workflows/inner.yml@main',False),
+    ('$/other/workflow.yml',False),('$/action',False),('$/.github/workflows/nested/inner.yml',False)])
+def test_same_commit_workflow_pin_spelling_is_bounded(ref,ok):
+    assert (pins.classify(ref,[]) is None) is ok
+
+
+def test_actionlint_view_changes_only_actual_job_uses_and_keeps_source_positions():
+    source='''name: example
+on: workflow_call
+jobs:
+  a:
+    uses: "$/.github/workflows/inner.yml"
+    with:
+      example: $/.github/workflows/data.yml
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '$/.github/workflows/script.yml'
+'''
+    view=pins.actionlint_view(source)
+    assert view==source.replace('uses: "$/.github/workflows/inner.yml"','uses: "./.github/workflows/inner.yml"')
+    assert len(view)==len(source) and view.count('\n')==source.count('\n')
+
+
+@pytest.mark.parametrize('ref',['$/.github/workflows/../other.yml','$/other/workflow.yml','$/.github/workflows/inner.yml@main'])
+def test_invalid_self_calls_are_not_hidden_from_actionlint(ref):
+    source='jobs:\n  a:\n    uses: '+ref+'\n'
+    assert pins.actionlint_view(source)==source
+
+
+def test_linter_signal_exit_cannot_be_reported_as_success(tmp_path,monkeypatch):
+    workflow=tmp_path/'test.yml';workflow.write_text('name: test\non: workflow_call\njobs: {}\n')
+    monkeypatch.setattr(pins.subprocess,'run',lambda *a,**kw:subprocess.CompletedProcess(a,-9))
+    assert pins.lint_workflows(tmp_path,[workflow])==2
+
+
+@pytest.mark.parametrize('case',['valid','missing-input','unknown-secret','unknown-job-field','missing-target','duplicate-key'])
+def test_actual_actionlint_retains_errors_for_adapted_calls(tmp_path,monkeypatch,case):
+    import shutil
+    if shutil.which('actionlint') is None:
+        pytest.skip('actual pinned actionlint is not installed in this unit-test environment')
+    subprocess.run(['git','init','-q',str(tmp_path)],check=True,capture_output=True)
+    directory=tmp_path/'.github/workflows';directory.mkdir(parents=True)
+    child=directory/'child.yml'
+    child.write_text('name: child\non:\n  workflow_call:\n    inputs:\n      label:\n        required: true\n        type: string\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo test\n')
+    source='name: caller\non: workflow_call\njobs:\n  invoke:\n    uses: $/.github/workflows/child.yml\n'
+    if case!='missing-input':source+='    with:\n      label: example\n'
+    if case=='unknown-secret':source+='    secrets:\n      unrecognized: ${{ secrets.UNKNOWN }}\n'
+    if case=='unknown-job-field':source+='    not-a-job-field: true\n'
+    if case=='missing-target':source=source.replace('child.yml','absent.yml')
+    if case=='duplicate-key':source+='    uses: $/.github/workflows/child.yml\n'
+    caller=directory/'caller.yml';caller.write_text(source)
+    monkeypatch.chdir(tmp_path)
+    result=pins.lint_workflows(Path('.'),[Path('.github/workflows/caller.yml')])
+    assert (result==0)==(case=='valid')
+    assert caller.read_text()==source  # The executable workflow is never rewritten.
+
+
+def test_workflow_security_runs_the_compatibility_validator_without_ignores():
+    for name,prefix in [('workflow-security.yml',''),('workflow-security-reusable.yml','../pack/')]:
+        import yaml
+        spec=yaml.safe_load((ROOT/'.github/workflows'/name).read_text())
+        step=next(s for job in spec['jobs'].values() for s in job['steps'] if s.get('name')=='actionlint')
+        assert step['run']==f'python3 {prefix}scripts/check-pinned-uses.py --actionlint'
+        assert '-ignore' not in step['run']

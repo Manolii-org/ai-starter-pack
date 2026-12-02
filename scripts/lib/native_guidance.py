@@ -1,7 +1,8 @@
 """Native policy delivery for curated registry consumers (no settings merge).
 
 Uses the resolver's scope/pin validation, repository mutex, no-follow reads and
-atomic writer. Owns named blocks and three skills with eval fixtures, never whole local trees.
+atomic writer. Owns named blocks and selected policy skills with eval fixtures,
+never whole local trees.
 """
 from __future__ import annotations
 
@@ -15,6 +16,9 @@ import subprocess
 from time import monotonic
 
 NAMES = ("adaptable-development", "design-feature-adoption", "compatibility-improvement")
+CONTINUATION = "autonomy-follow-through"
+RELEASE_VERIFICATION = "release-verification"
+OPERATIONAL_SURFACE_ROOTS = {"codex": ".agents/skills", "cursor": ".cursor/skills"}
 LOCK = ".ai/native-guidance-lock.json"
 BEGIN = b"<!-- ai-starter-pack:development-policy:begin -->"
 END = b"<!-- ai-starter-pack:development-policy:end -->"
@@ -142,20 +146,30 @@ def apply_outputs(root: Path, outputs: dict, snapshots: dict, resolver) -> None:
                                         rel, snapshots[rel], "before replacement"))
             written.append(rel)
     except Exception:
+        unrestored = []
         for rel in reversed(written):
-            if snapshot(rel) != (outputs[rel], snapshots[rel][1] if snapshots[rel] else 0o644):
-                raise ValueError(f"{rel}: concurrent edit during rollback; retained for manual recovery")
-            dfd = dfds[Path(rel).parent.as_posix()]
-            old = snapshots[rel]
-            if old is None:
-                require_snapshot(rel, (outputs[rel], 0o644),
-                                 "before rollback removal; retained for manual recovery")
-                os.unlink(Path(rel).name, dir_fd=dfd)
-            else:
-                expected = (outputs[rel], old[1])
-                resolver.atomic_replace(root / rel, lambda f, data=old[0]: f.write(data), mode=old[1], dfd=dfd,
-                                        before_replace=lambda rel=rel, expected=expected: require_snapshot(
-                                            rel, expected, "during rollback; retained for manual recovery"))
+            try:
+                if snapshot(rel) != (outputs[rel], snapshots[rel][1] if snapshots[rel] else 0o644):
+                    raise ValueError(f"{rel}: concurrent edit during rollback; retained for manual recovery")
+                dfd = dfds[Path(rel).parent.as_posix()]
+                old = snapshots[rel]
+                if old is None:
+                    require_snapshot(rel, (outputs[rel], 0o644),
+                                     "before rollback removal; retained for manual recovery")
+                    os.unlink(Path(rel).name, dir_fd=dfd)
+                else:
+                    expected = (outputs[rel], old[1])
+                    resolver.atomic_replace(root / rel, lambda f, data=old[0]: f.write(data), mode=old[1], dfd=dfd,
+                                            before_replace=lambda rel=rel, expected=expected: require_snapshot(
+                                                rel, expected, "during rollback; retained for manual recovery"))
+            except Exception as rollback_err:
+                unrestored.append((rel, str(rollback_err)))
+        if unrestored:
+            names = ", ".join(sorted({rel for rel, _ in unrestored}))
+            raise ValueError(
+                f"rollback left {names} with new content; {len(unrestored)} recoveries failed: "
+                + "; ".join(f"{rel}: {err}" for rel, err in unrestored)
+                + " — reconcile manually")
         raise
     finally:
         for dfd in dfds.values():
@@ -278,9 +292,23 @@ def _resolve(args, root, resolver, manifest, registry, index):
         canonical = root / skill_root
         if canonical.resolve() != canonical or (root / ".claude/skills").resolve() != canonical:
             raise ValueError("custom skill root must be the explicit repository-local canonical target of .claude/skills")
-    sources, evals = {}, {}
-    for name in NAMES:
-        for leaf, destination in (("SKILL.md", sources), ("evals/cases.json", evals)):
+    continuation = flags.get("native_guidance_continuation", False)
+    if type(continuation) is not bool:
+        raise ValueError("native_guidance_continuation must be boolean")
+    operational = flags.get("native_guidance_operational_skills", False)
+    if type(operational) is not bool:
+        raise ValueError("native_guidance_operational_skills must be boolean")
+    names = NAMES
+    if continuation or operational:
+        names += (CONTINUATION,)
+    if operational:
+        names += (RELEASE_VERIFICATION,)
+    sources, evals, companions = {}, {}, {}
+    for name in names:
+        assets = [("SKILL.md", sources), ("evals/cases.json", evals)]
+        if name == CONTINUATION:
+            assets.append(("review-evidence.md", companions))
+        for leaf, destination in assets:
             rel = f"skills/{name}/{leaf}"
             registry_rel = f"{plugin_relative}/{rel}"
             snapshot = resolver._read_source(registry, registry_rel)
@@ -292,7 +320,7 @@ def _resolve(args, root, resolver, manifest, registry, index):
                                       capture_output=True, timeout=10)
                 if blob.returncode or blob.stdout != data:
                     raise ValueError(f"{rel} differs from the pinned object")
-            destination[name] = data
+            destination[name if destination is not companions else f"{name}/{leaf}"] = data
     metadata = resolver._frontmatter(sources[NAMES[0]])
     version = metadata.get("version")
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -301,8 +329,8 @@ def _resolve(args, root, resolver, manifest, registry, index):
     if not 250 <= len(policy.split()) <= 350:
         raise ValueError("standing policy must remain 250–350 words")
     wanted = BEGIN + b"\n" + (
-        f"<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy {version}; sha256 {digest(sources[NAMES[0]])}. -->\n"
-    ).encode() + policy + END
+        f"<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy {version}; sha256 {digest(sources[NAMES[0]])}. -->\n\n"
+    ).encode() + policy + b"\n" + END
 
     def snapshot(rel):
         return file_snapshot(root, rel, resolver)
@@ -342,12 +370,22 @@ def _resolve(args, root, resolver, manifest, registry, index):
         previous = snapshot(rel)
         loaded = previous and (live_import(previous[0], target) or live_import(previous[0], legacy_target))
         if not loaded or block(previous[0]):
-            add(rel, BEGIN + b"\n" + target + b"\n" + END, "block")
+            add(rel, BEGIN + b"\n\n" + target + b"\n\n" + END, "block")
     if "cursor" in surfaces:
         add(".cursor/rules/adaptable-development.mdc", b"---\ndescription: Apply the shared development policy and select the relevant task procedure.\nalwaysApply: true\n---\n\nEssential policy is in the discovered root AGENTS.md. Before design handoffs, new features or substantial redesigns read `.claude/skills/design-feature-adoption/SKILL.md`. Before existing-app refactoring read `.claude/skills/compatibility-improvement/SKILL.md`. Keep trivial unrelated edits proportionate. Referenced procedure contents require an explicit read.\n")
     for name, data in sources.items():
         add(f"{skill_root}/{name}/SKILL.md", data)
         add(f"{skill_root}/{name}/evals/cases.json", evals[name])
+    for rel, data in companions.items():
+        add(f"{skill_root}/{rel}", data)
+    if operational:
+        for surface, native_root in OPERATIONAL_SURFACE_ROOTS.items():
+            if surface not in surfaces:
+                continue
+            for name in (CONTINUATION, RELEASE_VERIFICATION):
+                add(f"{native_root}/{name}/SKILL.md", sources[name])
+            for rel, data in companions.items():
+                add(f"{native_root}/{rel}", data)
     # Never silently abandon a surface that a previous install managed.
     if set(records) - set(outputs):
         raise ValueError("surface selection removes managed files; revert their owning commit explicitly")

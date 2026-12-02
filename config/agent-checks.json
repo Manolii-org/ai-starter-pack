@@ -19,7 +19,8 @@
         "config/agent-checks.json"
       ],
       "ready_paths": [
-        ".ai/agent-checks/type-venv/pyvenv.cfg"
+        ".ai/agent-checks/type-venv/pyvenv.cfg",
+        ".ai/agent-checks/type-venv"
       ],
       "tools": [
         "uv"
@@ -50,7 +51,8 @@
         "config/agent-checks.json"
       ],
       "ready_paths": [
-        ".ai/agent-checks/release-venv/pyvenv.cfg"
+        ".ai/agent-checks/release-venv/pyvenv.cfg",
+        ".ai/agent-checks/release-venv"
       ],
       "tools": [
         "uv"
@@ -89,7 +91,9 @@
       ],
       "ready_paths": [
         "node_modules/.package-lock.json",
-        ".ai/agent-checks/feature-controls-venv/pyvenv.cfg"
+        ".ai/agent-checks/feature-controls-venv/pyvenv.cfg",
+        ".ai/agent-checks/feature-controls-venv",
+        "node_modules"
       ],
       "tools": [
         "npm",
@@ -130,16 +134,35 @@
         "scripts/agent-check.py",
         "scripts/sync-agent-validation.py",
         "scripts/tests/test_agent_check.py",
+        "plugin/manolii-framework/scripts/agent-check.py",
+        "plugin/manolii-framework/scripts/tests/test_agent_check.py",
+        "registry/platform/framework/scripts/agent-check.py",
+        "registry/platform/framework/scripts/tests/test_agent_check.py",
         "docs/agent-validation.md",
         "AGENTS.md",
         "CLAUDE.md",
         ".cursor/rules/agent-validation.mdc",
         "scripts/install-agent-validation.py",
         "config/agent-checks.json",
-        ".claude/skills/agent-validation/SKILL.md"
+        ".claude/skills/agent-validation/SKILL.md",
+        "scripts/tests/test_source_scope_boundary.py",
+        "scripts/qa/finalise-gate.py",
+        "schemas/source-scope-policy.v1.schema.json",
+        "docs/source-scope-boundary.md",
+        "scripts/lib/source_projection.py",
+        "scripts/tests/test_source_projection.py",
+        "scripts/lib/source_executor.py",
+        "scripts/tests/test_source_executor.py",
+        "docs/source-only-execution.md",
+        ".github/workflows/plugin-eval-gate.yml",
+        "scripts/source-adapter-probe.py",
+        "scripts/tests/test_source_adapter_probe.py"
       ],
       "tools": [
-        "python"
+        "python",
+        "git",
+        "bwrap",
+        "cc"
       ],
       "commands": [
         [
@@ -156,6 +179,50 @@
           "scripts/tests",
           "-p",
           "test_agent_check.py",
+          "-v"
+        ],
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "scripts/tests",
+          "-p",
+          "test_source_scope_boundary.py",
+          "-v"
+        ],
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "scripts/tests",
+          "-p",
+          "test_source_projection.py",
+          "-v"
+        ],
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "scripts/tests",
+          "-p",
+          "test_source_executor.py",
+          "-v"
+        ],
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "scripts/tests",
+          "-p",
+          "test_source_adapter_probe.py",
           "-v"
         ]
       ]
@@ -195,6 +262,7 @@
         ".github/workflows/REUSABLE-WORKFLOWS.md",
         "schemas/release-adoption.v1.schema.json",
         "scripts/tests/test_release_admission_git.py",
+        "scripts/tests/test_release_validation_gate.py",
         "plugin/manolii-framework/schemas/release-adoption.v1.schema.json",
         "plugin/manolii-framework/schemas/release-manifest.v1.schema.json",
         "registry/platform/framework/schemas/release-adoption.v1.schema.json",
@@ -203,7 +271,39 @@
         "config/agent-checks.json",
         "schemas/deployment-contract.schema.json",
         "README-STARTER-PACK.md.jinja",
-        "tests/test_copier_render.py"
+        "tests/test_copier_render.py",
+        "schemas/release-manifest.v2.schema.json",
+        "scripts/tests/test_release_vector.py",
+        "scripts/tests/fixtures/release-manifest.v2.json",
+        "plugin/manolii-framework/schemas/release-manifest.v2.schema.json",
+        "registry/platform/framework/schemas/release-manifest.v2.schema.json",
+        "schemas/release-source-policy.v1.schema.json",
+        "plugin/manolii-framework/schemas/release-source-policy.v1.schema.json",
+        "registry/platform/framework/schemas/release-source-policy.v1.schema.json",
+        "scripts/tests/test_release_source_policy.py",
+        "scripts/tests/fixtures/release-manifest.c435.py",
+        "scripts/lib/delivery_component.py",
+        "scripts/build-plugin.py",
+        "scripts/build-registry.py",
+        "scripts/bootstrap-mirror.py",
+        "tests/test_delivery_component_distribution.py",
+        "plugin/manolii-framework/.github/actions/validate-release-manifest/**",
+        "registry/platform/framework/.github/actions/validate-release-manifest/**",
+        "plugin/manolii-framework/scripts/lib/delivery_component.py",
+        "registry/platform/framework/scripts/lib/delivery_component.py",
+        ".github/workflows/release-tag.yml",
+        "tests/test_release_tag_namespaces.py",
+        "tests/test_hydrate_assessment.py",
+        "tests/test_workflow_security.py",
+        "README.md",
+        "docs/renovate-preset.md",
+        "docs/node-runtime-support.md",
+        "docs/contracts/integration-admission.md",
+        "default.json",
+        "tests/test_renovate_config.py",
+        "config/workflow-outcomes.json",
+        ".github/workflows/integration-admission-reusable.yml",
+        "scripts/tests/test_lint_workflow_outcomes.py"
       ],
       "tools": [
         "uv"
@@ -227,7 +327,7 @@
         [
           ".ai/agent-checks/release-venv/bin/python",
           "-c",
-          "from pathlib import Path; import sys; names=['release-adoption.v1.schema.json','release-manifest.v1.schema.json']; targets=['plugin/manolii-framework/schemas','registry/platform/framework/schemas']; ok=all((Path('schemas')/n).read_bytes()==(Path(t)/n).read_bytes() for t in targets for n in names); sys.exit(0 if ok else 'generated release schemas differ; run owning plugin and registry builders')"
+          "from pathlib import Path; import sys; names=['release-adoption.v1.schema.json','release-manifest.v1.schema.json','release-manifest.v2.schema.json','release-source-policy.v1.schema.json']; targets=['plugin/manolii-framework/schemas','registry/platform/framework/schemas']; ok=all((Path('schemas')/n).read_bytes()==(Path(t)/n).read_bytes() for t in targets for n in names); sys.exit(0 if ok else 'generated release schemas differ; run owning plugin and registry builders')"
         ],
         [
           ".ai/agent-checks/release-venv/bin/python",
@@ -236,11 +336,37 @@
           "-q",
           "tests/test_copier_render.py",
           "-k",
-          "test_rendered_readme_counts_match_rendered_tree or test_release_capability_distribution_boundary or test_agent_validation_base_uses_owner_ref"
+          "test_rendered_readme_counts_match_rendered_tree or test_release_capability_distribution_boundary or test_agent_validation_base_uses_owner_ref or test_executor_public_linux_setup_consumes_metadata_and_fails_closed or test_watch_continuity_maintainer_fixture_never_ships or test_subscription_guest_distribution_boundary"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_delivery_component_distribution.py"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_release_tag_namespaces.py",
+          "tests/test_hydrate_assessment.py::test_pack_ref_input_exists_and_defaults_to_major_alias",
+          "tests/test_workflow_security.py::test_documented_callers_pin_pack_ref_to_the_uses_sha",
+          "tests/test_renovate_config.py",
+          "scripts/tests/test_lint_workflow_outcomes.py"
         ]
       ],
       "timeout_seconds": 180,
-      "environment": "release-contract-python"
+      "environment": "release-contract-python",
+      "ci_sources": [
+        {
+          "path": ".github/workflows/plugin-eval-gate.yml",
+          "contains": "python3 -m pytest tests/ -q"
+        }
+      ]
     },
     {
       "id": "feature-controls",
@@ -329,6 +455,385 @@
         ]
       ],
       "timeout_seconds": 240
+    },
+    {
+      "id": "assessment-sast-failure-contract",
+      "environment": "release-contract-python",
+      "paths": [
+        ".github/workflows/pr-assessment*.yml",
+        "tests/test_assessment_sast_failure.py",
+        "tests/test_pr_assessment_draft_skip.py",
+        "config/agent-checks.json",
+        "tests/test_broad_agents_complete_input.py",
+        "tests/test_security_deep_dive_adapter.py",
+        "scripts/run-broad-agents.py",
+        "tests/test_hydrate_assessment.py",
+        "tests/test_pr_assessment_runner_policy.py",
+        "scripts/lib/sast_evidence.py",
+        "scripts/safe_env.sh",
+        "tests/test_sast_evidence.py",
+        "tests/test_safe_env.py",
+        ".github/actions/validate-database-migrations/action.yml",
+        ".github/workflows/e2e-playwright-reusable.yml",
+        ".github/workflows/email-capture-live-conformance.yml",
+        ".github/workflows/integration-admission-reusable.yml",
+        ".github/workflows/pr-autofix*.yml",
+        ".github/workflows/setup-env-secret.yml",
+        ".github/workflows/static-review.yml",
+        "tests/test_autofix_hardening.py",
+        "tests/test_e2e_activation.py",
+        "tests/test_integration_admission_workflow.py",
+        "tests/test_shared_gates_yaml.py",
+        ".github/actions/check-guarded-paths/action.yml",
+        ".github/workflows/coverage-ratchet-reusable.yml",
+        ".github/workflows/migration-run-gate-reusable.yml",
+        ".github/workflows/tier-gate-summary-reusable.yml",
+        ".github/workflows/publish-litellm-product-release.yml",
+        "tests/test_tier_reusables.py",
+        "tests/test_coverage_ratchet_activation.py",
+        "tests/test_guard_check.py",
+        "tests/test_litellm_product_asset.py",
+        "scripts/ci/autofix-*",
+        "scripts/sync-autofix-control.py",
+        "tests/test_autofix_custody.py",
+        "tests/test_autofix_reusable_yaml.py",
+        "tests/test_reusable_matrix.py",
+        "tests/test_routine_ci_repair_policy.py",
+        "scripts/gen-reusable-matrix.py",
+        ".github/workflows/REUSABLE-WORKFLOWS.md",
+        ".claude/skills/autonomy-follow-through/**",
+        "scripts/check-pinned-uses.py",
+        ".github/workflows/workflow-security.yml",
+        ".github/workflows/workflow-security-reusable.yml",
+        "tests/test_workflow_security.py",
+        "tests/test_action_pins.py",
+        "scripts/ci/autofix-event-gate.sh",
+        "tests/fixtures/autofix/**"
+      ],
+      "tools": [
+        "python"
+      ],
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_assessment_sast_failure.py",
+          "tests/test_pr_assessment_draft_skip.py",
+          "tests/test_pr_assessment_runner_policy.py",
+          "tests/test_broad_agents_complete_input.py",
+          "tests/test_security_deep_dive_adapter.py",
+          "tests/test_hydrate_assessment.py",
+          "tests/test_sast_evidence.py",
+          "tests/test_safe_env.py",
+          "tests/test_autofix_hardening.py",
+          "tests/test_e2e_activation.py",
+          "tests/test_integration_admission_workflow.py",
+          "tests/test_shared_gates_yaml.py",
+          "tests/test_tier_reusables.py",
+          "tests/test_coverage_ratchet_activation.py",
+          "tests/test_guard_check.py",
+          "tests/test_litellm_product_asset.py",
+          "tests/test_autofix_custody.py",
+          "tests/test_autofix_reusable_yaml.py",
+          "tests/test_reusable_matrix.py",
+          "tests/test_routine_ci_repair_policy.py",
+          "tests/test_workflow_security.py",
+          "tests/test_action_pins.py"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "scripts/check-pinned-uses.py"
+        ]
+      ],
+      "ci_sources": [
+        {
+          "path": ".github/workflows/plugin-eval-gate.yml",
+          "contains": "python3 -m pytest tests/ -q"
+        }
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "subscription-automation-text-contract",
+      "environment": "release-contract-python",
+      "paths": [
+        "scripts/ci/codex_automation_adapter.py",
+        "scripts/ci/codex_automation_context.py",
+        "scripts/ci/codex_subscription_text.py",
+        "scripts/ci/codex_text_response.py",
+        "scripts/lib/subscription_guest.py",
+        "scripts/lib/agent_capabilities.py",
+        "scripts/run-pr-classifier.py",
+        "scripts/run-specialists.py",
+        "scripts/run-broad-agents.py",
+        "scripts/run-judge.py",
+        "tests/test_codex_automation_adapter.py",
+        "tests/test_agent_capabilities.py",
+        "tests/test_classifier_rule1_scope.py",
+        "tests/test_specialists_thinking_starvation.py",
+        "tests/test_broad_agents_complete_input.py",
+        "tests/test_judge_source_evidence.py",
+        "tests/test_codex_subscription_text.py",
+        "scripts/ci/codex_automation_guest.py",
+        "scripts/ci/codex_automation_receipts.py",
+        "scripts/ci/codex_automation_worker.py",
+        "scripts/ci/codex-automation-worker.json",
+        "scripts/ci/codex_review_broker.py",
+        ".github/workflows/codex-automation-worker.yml",
+        "tests/test_codex_automation_guest.py",
+        "tests/test_codex_automation_receipts.py",
+        "tests/test_codex_automation_worker.py",
+        "scripts/ci/codex_automation_patch.py",
+        "scripts/ci/autofix-publish.py",
+        "tests/test_codex_automation_patch.py",
+        "scripts/ci/codex_automation_request.py",
+        "scripts/ci/codex_automation_custody.py",
+        "tests/test_codex_automation_request.py",
+        "tests/test_codex_automation_custody.py",
+        ".github/workflows/codex-automation-request-reusable.yml",
+        ".github/workflows/codex-automation-worker-reusable.yml",
+        "tests/test_codex_automation_hosted.py",
+        "scripts/ci/codex_automation_hosted.py",
+        "config/agent-checks.json"
+      ],
+      "tools": [
+        "python"
+      ],
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_codex_automation_adapter.py",
+          "tests/test_agent_capabilities.py",
+          "tests/test_classifier_rule1_scope.py",
+          "tests/test_specialists_thinking_starvation.py",
+          "tests/test_broad_agents_complete_input.py",
+          "tests/test_judge_source_evidence.py",
+          "tests/test_codex_subscription_text.py",
+          "tests/test_codex_automation_guest.py",
+          "tests/test_codex_automation_receipts.py",
+          "tests/test_codex_automation_worker.py",
+          "tests/test_codex_automation_patch.py",
+          "tests/test_codex_automation_request.py",
+          "tests/test_codex_automation_custody.py",
+          "tests/test_codex_automation_hosted.py"
+        ]
+      ],
+      "ci_sources": [
+        {
+          "path": ".github/workflows/plugin-eval-gate.yml",
+          "contains": "python3 -m pytest tests/ -q"
+        }
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "id": "registry-bootstrap-contract",
+      "environment": "release-contract-python",
+      "paths": [
+        "tests/test_registry.py",
+        "tests/_registry_cases_*.py",
+        "registry/pack-surface-allowlist.txt",
+        "config/agent-checks.json",
+        "scripts/lib/native_guidance.py",
+        "scripts/build-registry.py",
+        "tests/test_native_guidance.py",
+        ".claude/skills/autonomy-follow-through/**",
+        "plugin/manolii-framework/scripts/lib/native_guidance.py",
+        "registry/platform/framework/scripts/lib/native_guidance.py",
+        "scripts/bootstrap-mirror.py",
+        "scripts/build-plugin.py",
+        "scripts/lib/delivery_component.py",
+        "tests/test_protected_review.py",
+        ".github/workflows/registry-lint.yml"
+      ],
+      "tools": [
+        "uv"
+      ],
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "tests/test_protected_review.py",
+          "tests/test_registry.py",
+          "tests/test_native_guidance.py",
+          "-q"
+        ]
+      ],
+      "timeout_seconds": 600,
+      "ci_sources": [
+        {
+          "path": ".github/workflows/registry-lint.yml",
+          "contains": "python3 -m pytest tests/test_protected_review.py tests/test_registry.py tests/test_native_guidance.py -q"
+        }
+      ]
+    },
+    {
+      "id": "source-qualification-contract",
+      "paths": [
+        "scripts/ci/source_qualification.py",
+        "tests/test_source_qualification.py",
+        ".github/actions/source-qualification-receipt/**",
+        ".github/workflows/source-qualification-reusable.yml",
+        "schemas/source-qualification.schema.json",
+        "config/source-qualification.example.json",
+        "docs/contracts/source-qualification.md",
+        "scripts/ci/review_evidence.py",
+        "scripts/tests/test_review_evidence.py",
+        "config/agent-checks.json",
+        "scripts/ci/source_qualification_transport.py",
+        ".github/workflows/source-qualification-producer-proof.yml",
+        "config/source-qualification-producer.json",
+        "config/agent-checks.json.jinja",
+        "tests/test_copier_render.py",
+        "README-STARTER-PACK.md.jinja",
+        ".github/workflows/REUSABLE-WORKFLOWS.md",
+        ".github/workflows/*-reusable.yml",
+        "scripts/gen-reusable-matrix.py",
+        "tests/test_reusable_matrix.py"
+      ],
+      "tools": [
+        "uv"
+      ],
+      "environment": "release-contract-python",
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_source_qualification.py",
+          "scripts/tests/test_review_evidence.py"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "scripts/gen-reusable-matrix.py",
+          "--check"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_reusable_matrix.py::test_matrix_is_generated_and_current",
+          "tests/test_reusable_matrix.py::test_every_reusable_has_a_row"
+        ]
+      ],
+      "timeout_seconds": 120,
+      "ci_sources": [
+        {
+          "path": ".github/workflows/plugin-eval-gate.yml",
+          "contains": "python3 -m pytest tests/ -q"
+        }
+      ]
+    },
+    {
+      "id": "native-owner-recipe-contract",
+      "paths": [
+        "scripts/ci/native_owner_recipe.py",
+        ".github/workflows/native-owner-recipe.yml",
+        "tests/test_native_owner_recipe.py",
+        "docs/native-owner-recipe.md",
+        "scripts/agent-check.py",
+        "config/agent-checks.json"
+      ],
+      "tools": [
+        "uv"
+      ],
+      "environment": "release-contract-python",
+      "timeout_seconds": 120,
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_native_owner_recipe.py",
+          "-v"
+        ]
+      ]
+    },
+    {
+      "id": "installer-layout-contract",
+      "paths": [
+        "scripts/install-agent-validation.py",
+        "plugin/manolii-framework/scripts/install-agent-validation.py",
+        "registry/platform/framework/scripts/install-agent-validation.py",
+        "scripts/tests/test_agent_validation_layout.py",
+        "docs/agent-validation-layout.md",
+        "config/agent-checks.json",
+        "config/agent-checks.json.jinja",
+        "copier.yml",
+        "tests/test_copier_render.py",
+        ".github/workflows/plugin-eval-gate.yml"
+      ],
+      "tools": [
+        "uv"
+      ],
+      "environment": "release-contract-python",
+      "timeout_seconds": 360,
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "scripts/tests/test_agent_validation_layout.py",
+          "-q"
+        ]
+      ],
+      "ci_sources": [
+        {
+          "path": ".github/workflows/plugin-eval-gate.yml",
+          "contains": "python3 -m pytest scripts/tests/test_agent_validation_layout.py -q"
+        }
+      ]
+    },
+    {
+      "id": "watch-continuity-contract",
+      "environment": "release-contract-python",
+      "paths": [
+        ".claude/commands/watch-pr.md.jinja",
+        "plugin/manolii-framework/commands/watch-pr.md",
+        "registry/platform/framework/commands/watch-pr.md",
+        "tests/test_watch_pr_continuity.py",
+        "tests/test_watch_pr_subscribe_split.py",
+        "config/agent-checks.json",
+        "scripts/pr-watch-observe.py",
+        "plugin/manolii-framework/scripts/pr-watch-observe.py",
+        "registry/platform/framework/scripts/pr-watch-observe.py"
+      ],
+      "tools": [
+        "uv"
+      ],
+      "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_watch_pr_continuity.py",
+          "tests/test_watch_pr_subscribe_split.py"
+        ]
+      ],
+      "timeout_seconds": 120,
+      "ci_sources": [
+        {
+          "path": ".github/workflows/plugin-eval-gate.yml",
+          "contains": "python3 -m pytest tests/ -q"
+        }
+      ]
     }
   ]
 }

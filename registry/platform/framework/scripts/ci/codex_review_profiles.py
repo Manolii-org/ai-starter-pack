@@ -30,6 +30,7 @@ CODEX = "/opt/codex-review/bin/codex"
 SLUG = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z")
 REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+\Z")
 HASH = re.compile(r"[a-f0-9]{64}\Z")
+AUTOMATION_ROLES = frozenset({"assessment", "triage", "critic", "judge", "implementation", "autofix"})
 
 
 class ProfileError(ValueError):
@@ -103,9 +104,25 @@ def registry():
 
 
 def select(repository, lane, *, reserved=None):
+    return _select(repository, lane, reserved=reserved, automation=False)
+
+
+def select_automation(repository, role, *, reserved=None):
+    """New roles require their own protected grant and exact controller access.
+
+    They reuse the registry's one account/session; review-only consent cannot
+    grant automation privileges and a queued role cannot become another role.
+    """
+    if not isinstance(repository, str) or not isinstance(role, str):
+        raise ProfileError("profile_scope_invalid")
+    return _select(repository, role, reserved=reserved, automation=True)
+
+
+def _select(repository, lane, *, reserved, automation):
     data = registry()
     repository = repository.lower()
-    if not REPO.fullmatch(repository) or lane not in {"code", "security"}:
+    allowed_lanes = AUTOMATION_ROLES if automation else {"code", "security"}
+    if not REPO.fullmatch(repository) or lane not in allowed_lanes:
         raise ProfileError("profile_scope_invalid")
     access = data.get("runner_access")
     if not isinstance(access, dict):
@@ -114,6 +131,7 @@ def select(repository, lane, *, reserved=None):
     pieces = workflow.split("/", 2)
     if len(pieces) == 3:
         workflow = pieces[0].lower() + "/" + pieces[1].lower() + "/" + pieces[2]
+    controller = "codex-automation-worker.yml" if automation else "codex-review-worker.yml"
     if (
         access.get("mode") != "selected_trusted_workflows"
         or not valid(HASH, access.get("verification_sha256"))
@@ -122,7 +140,7 @@ def select(repository, lane, *, reserved=None):
         or not isinstance(access.get("workflows"), list)
         or workflow not in access["workflows"]
         or not workflow.startswith(
-            repository + "/.github/workflows/codex-review-worker.yml@refs/heads/"
+            repository + "/.github/workflows/" + controller + "@refs/heads/"
         )
     ):
         raise ProfileError("profile_host_access_unverified")
@@ -133,13 +151,16 @@ def select(repository, lane, *, reserved=None):
     if name not in data["profiles"]:
         raise ProfileError("profile_not_nominated")
     profile = data["profiles"][name]
-    consent = protected_json(REGISTRY.parent / "consents" / (name + ".json"))
-    if not isinstance(consent, dict) or not isinstance(consent.get("lanes"), list):
+    directory = "automation-consents" if automation else "consents"
+    grant_field = "roles" if automation else "lanes"
+    schema = "codex-automation-consent/v1" if automation else "codex-review-consent/v1"
+    consent = protected_json(REGISTRY.parent / directory / (name + ".json"))
+    if not isinstance(consent, dict) or not isinstance(consent.get(grant_field), list):
         raise ProfileError("profile_consent_unavailable")
     now = int(time.time())
     allowed = consent.get("repositories")
     if (
-        consent.get("schema") != "codex-review-consent/v1"
+        consent.get("schema") != schema
         or consent.get("profile") != name
         or consent.get("owner") != profile["owner"]
         or consent.get("account_sha256") != profile["account_sha256"]
@@ -149,7 +170,7 @@ def select(repository, lane, *, reserved=None):
         or consent["expires_at"] <= now
         or not isinstance(allowed, list)
         or repository not in allowed
-        or lane not in consent.get("lanes", [])
+        or lane not in consent.get(grant_field, [])
         or consent.get("purchased_credits_disabled") is not True
         or consent.get("automatic_purchases_disabled") is not True
     ):
@@ -164,6 +185,8 @@ def select(repository, lane, *, reserved=None):
         "generation": profile["generation"],
         "consent_sha256": digest(consent),
     }
+    if automation:
+        assignment.update(role=lane, controller_workflow=workflow)
     assignment["assignment_sha256"] = digest(assignment)
     if reserved is not None and assignment != reserved:
         raise ProfileError("profile_assignment_changed")
@@ -185,7 +208,7 @@ def private_home(account):
     return home
 
 
-def read_auth(home, assignment):
+def read_auth(home, assignment, *, require_refresh=True):
     path = home / "auth.json"
     info = path.lstat()
     if (
@@ -199,12 +222,16 @@ def read_auth(home, assignment):
     if not isinstance(auth, dict) or not isinstance(auth.get("tokens"), dict):
         raise ProfileError("profile_account_mismatch")
     tokens = auth.get("tokens") or {}
+    required = ("account_id", "access_token", "id_token")
+    if require_refresh:
+        required += ("refresh_token",)
     if (
         auth.get("auth_mode") != "chatgpt"
         or auth.get("OPENAI_API_KEY")
+        or (not require_refresh and tokens.get("refresh_token"))
         or not all(
             isinstance(tokens.get(key), str) and tokens[key]
-            for key in ("account_id", "access_token", "refresh_token", "id_token")
+            for key in required
         )
         or hashlib.sha256(tokens["account_id"].encode()).hexdigest()
         != assignment["account_sha256"]
@@ -234,7 +261,7 @@ def cli_environment(home):
     }
 
 
-def account_probe(home, *, seconds=30):
+def account_probe(home, *, seconds=30, refresh=True):
     """Official CLI handles account read/refresh; no model turn is started."""
     installed = Path(CODEX).resolve(strict=True)
     for path in (Path(CODEX), *Path(CODEX).parents, installed, *installed.parents):
@@ -255,7 +282,7 @@ def account_probe(home, *, seconds=30):
         timeout=10,
         check=False,
     )
-    if version.returncode or version.stdout.strip() != b"codex-cli 0.163.0":
+    if version.returncode or version.stdout.strip() != b"codex-cli 0.170.0":
         raise ProfileError("profile_cli_unqualified")
     requests = [
         {
@@ -264,7 +291,7 @@ def account_probe(home, *, seconds=30):
             "params": {"clientInfo": {"name": "trusted_review", "version": "1"}},
         },
         {"method": "initialized"},
-        {"id": 2, "method": "account/read", "params": {"refreshToken": True}},
+        {"id": 2, "method": "account/read", "params": {"refreshToken": bool(refresh)}},
         {"id": 3, "method": "account/rateLimits/read"},
     ]
     replies = {}
@@ -349,11 +376,28 @@ def capacity(account, limits, assignment):
     # Unknown credit state is not evidence of included-only funding. Even a
     # zero balance does not verify auto-purchase settings: owner controls above
     # remain required, and receipts do not claim provider-side spend enforcement.
-    if credits.get("hasCredits") is not False or credits.get("unlimited") is not False:
+    has_credits = credits.get("hasCredits")
+    if type(has_credits) is not bool or credits.get("unlimited") is not False:
         raise ProfileError("profile_funding_unverified")
+    if has_credits:
+        # A purchased balance is admitted only when the owner's consent says so.
+        # This is an admission-time check, not per-turn enforcement: a run is
+        # refused when the provider already reports a reached limit or spend
+        # control, or (below) when a usage window is at 80% or more. A run that
+        # starts below that ceiling is bounded by max_requests/max_seconds, not
+        # re-checked; keeping the balance untouched beyond that margin relies on
+        # the owner's provider-side spend settings.
+        if assignment.get("credit_balance_allowed") is not True:
+            raise ProfileError("profile_funding_unverified")
+        if raw.get("spendControlReached") is not False or raw.get("rateLimitReachedType") is not None:
+            raise ProfileError("profile_capacity_exhausted")
     snapshot = {"observed_at": int(time.time()), "windows": {}}
     for key in ("primary", "secondary"):
         window = raw.get(key)
+        if key == "secondary" and window is None:
+            # Some plans report no secondary (weekly) window; that is absence of
+            # a limit, not an exhausted one. The primary window stays required.
+            continue
         if not isinstance(window, dict):
             raise ProfileError("profile_capacity_unknown")
         used = window.get("usedPercent")
@@ -370,15 +414,34 @@ def capacity(account, limits, assignment):
     return snapshot
 
 
+def access_expiry(auth):
+    """Expiry (epoch seconds) of the login's access token, or None if unreadable."""
+    try:
+        payload = auth["tokens"]["access_token"].split(".")[1]
+        expiry = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        ).get("exp")
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        return None
+    return expiry if type(expiry) is int else None
+
+
+def require_session_lifetime(auth, *, seconds=1500):
+    """The access token must outlive the bounded run."""
+    expiry = access_expiry(auth)
+    if expiry is None or expiry < int(time.time()) + seconds:
+        raise ProfileError("profile_session_expiry_unverified")
+
+
 @contextmanager
-def session(assignment, repository, lane, *, wait_seconds=1250):
-    """One quota owner, one refresh writer, all code/security/repo jobs.
+def _session(assignment, repository, lane, *, wait_seconds, selector):
+    """One quota owner, one refresh writer, all admitted roles/repositories.
 
     Jobs queue in GitHub's dedicated runner queue. A busy account yields an
     explicit incomplete result rather than jumping to another person's account.
     No cancellation, account rotation or inferred extra quota is authorised here.
     """
-    select(repository, lane, reserved=assignment)
+    selector(repository, lane, reserved=assignment)
     home = private_home(assignment["account_sha256"])
     path = home / "review.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -399,23 +462,23 @@ def session(assignment, repository, lane, *, wait_seconds=1250):
                 if time.monotonic() >= deadline:
                     raise ProfileError("profile_session_busy") from exc
                 time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-        select(repository, lane, reserved=assignment)
+        selector(repository, lane, reserved=assignment)
         read_auth(home, assignment)
         account, limits = account_probe(home)
         snapshot = capacity(account, limits, assignment)
         # Read the refreshed file; never restore the initial seed or write to
         # the managed-executor/canary secret. Its session is independent.
         auth = read_auth(home, assignment)
-        try:
-            payload = auth["tokens"]["access_token"].split(".")[1]
-            expiry = json.loads(
-                base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-            ).get("exp")
-            if type(expiry) is not int or expiry < int(time.time()) + 1500:
-                raise ValueError("short token")
-        except (ValueError, IndexError, KeyError) as exc:
-            raise ProfileError("profile_session_expiry_unverified") from exc
-        select(repository, lane, reserved=assignment)
+        require_session_lifetime(auth)
+        selector(repository, lane, reserved=assignment)
         yield auth, snapshot
     finally:
         os.close(fd)
+
+
+def session(assignment, repository, lane, *, wait_seconds=1250):
+    return _session(assignment, repository, lane, wait_seconds=wait_seconds, selector=select)
+
+
+def automation_session(assignment, repository, role, *, wait_seconds=1250):
+    return _session(assignment, repository, role, wait_seconds=wait_seconds, selector=select_automation)
