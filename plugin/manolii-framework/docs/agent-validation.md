@@ -15,7 +15,10 @@ Keep owner `config/agent-checks.json` aligned with CI/toolchains.
 Missing tools or failed installs mean incomplete validation. Run explicitly
 until this host has a hook-execution receipt; files alone prove no hook ran.
 
-Batch fixes with focused tests; add regression tests for recurring defects.
+Keep intermediate commits local when the task does not need a remote preview,
+an independent review or an explicit checkpoint. Validate the affected candidate
+against its owning integration base, then batch fixes into one push. Run focused
+tests after edits and add regression tests for recurring defects.
 Independently review settled diffs,
 contracts, generated files and seams once at required scope/tier. Open ready only
 with a passing exact-head `agent-check` receipt, no expected pushes and no
@@ -26,7 +29,13 @@ Local receipts are reusable only for matching inputs, commands and tools;
 they grant no merge or protected-path authority. Run any additional owning
 preflight/review gate. Classify recurring infrastructure failures separately
 from source defects; use one owning incident and bounded recovery rather
-than repeated code pushes. Measure total agent, workspace and CI cost.
+than repeated code pushes. The originating task owns the PR through review and
+merge. A qualified wake re-reads the current head and collects failed checks and
+unresolved findings once. Batch the repair locally, then validate and publish
+that head once. If a handoff is necessary, require an accepted continuation
+receipt before a second owner acts. Recheck the candidate when its base or
+inputs change. Measure time to first green and merge, pushes per PR, and total
+agent, workspace and CI cost.
 
 Reusable results also bind the effective execution environment without recording
 its values. Keep the ignored private cache key and dependency state local; do
@@ -34,6 +43,32 @@ not upload them. Candidates containing symlinks still run their checks, but
 cannot reuse or save a cached PASS based only on Git's link text. Tracked files
 with Git filter attributes block local validation before selection or cache reuse;
 filtered working files require a raw-input adapter to validate their actual bytes.
+
+Declared dependency readiness binds regular file bytes rather than relying on
+timestamps. Tool-cache exclusions stay excluded. Unsafe/external links, special
+files and bounded-scan limits disable setup/PASS reuse; fresh provisioning and
+checks still run. The cache walker never reads file bytes or directory entries
+outside the owning repository. Dependency identities use the private cache key
+and remain in local evidence.
+
+Ignored dotenv identities share the dependency walk's entry and byte ceilings
+across the selected working directories. Exhaustion is recorded as an unknown
+(`null`) dotenv identity, disables PASS reuse and still permits fresh checks.
+File payloads are streamed and oversized files are refused before reading.
+Text-only attributes on a proven LF checkout need no filtered Git comparison;
+explicit EOL, ident, encoding and global CRLF conversions remain checked.
+
+The portable `READY_IDENTITY_CONTRACT` is `agent-ready-content/v3`; its hash
+domain separates earlier readiness evidence without changing receipt schemas,
+the CLI or the optional private-key call interface.
+
+Directory membership and physical identity are checked again after each subtree.
+Directory timestamps detect drift during a walk but never enter the persisted
+directory digest. Cached and freshly executed PASS results both recheck source,
+declared dependencies, dotenv and tool identities before publication. These are
+bounded repeated observations, not an atomic filesystem snapshot: concurrent
+writes that occur after an observation or fully reverse between observations
+cannot be ruled out. Observable changes fail closed.
 
 Install only on an isolated task branch. The installer preserves the owner's
 integration `base` and optional `protected_branches`, including the current

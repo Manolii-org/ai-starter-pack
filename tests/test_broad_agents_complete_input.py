@@ -11,13 +11,18 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load(name):
-    """Load an actual runner without launching its CLI."""
-    spec = importlib.util.spec_from_file_location('contract_' + name.replace('-', '_'), ROOT / 'scripts' / name)
+def load_source(name, path):
+    """Execute exact source bytes without trusting or writing bytecode caches."""
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
     return module
+
+
+def load(name):
+    """Load an actual runner without launching its CLI."""
+    return load_source('contract_' + name.replace('-', '_'), ROOT / 'scripts' / name)
 
 
 @pytest.fixture
@@ -199,10 +204,11 @@ def test_complete_input_keeps_existing_untrusted_boundaries(runner, monkeypatch)
 
 def test_direct_attempt_budget_does_not_gain_proxy_headroom(runner, monkeypatch):
     """Fake direct transport verifies settings only, not authorization."""
+    monkeypatch.setenv('SECURITY_REVIEW_MODE', 'direct')
     monkeypatch.delenv('LITELLM_PROXY_URL')
     monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
     monkeypatch.setenv('ANTHROPIC_DIRECT_API_KEY', 'offline-direct')
-    monkeypatch.setattr(runner, 'require_direct_llm_admission', lambda: None)
+    monkeypatch.setattr(runner, 'require_direct_llm_admission', lambda *args, **kwargs: None)
     sent = replies(monkeypatch, runner, [response(stop='max_tokens')])
     result = runner.invoke_agent(config(runner), '', 'source')
     assert result['skipped'] == 'output_limit' and len(sent) == 1
@@ -313,8 +319,12 @@ def test_api_prompt_adaptation_preserves_all_checks_and_interactive_source(runne
     assert 'Bash("mkdir' in agent.instructions and 'Bash("mkdir' not in rendered
     checks = agent.instructions.split('## Checks', 1)[1]
     assert checks in rendered
-    for required in ('fly.toml', 'deploy.sh', '.github/workflows/**', 'config.yaml',
-                     'exit 1', 'ALL config files', 'advisor_confidence', 'missing_context'):
+    for required in ('Azure CLI and OIDC', 'fly.toml', 'deploy.sh', 'config.yaml',
+                     'input-only change', 'supplied workflow evidence',
+                     'every path to the mutation', 'exit 1', 'configuration that its deployment',
+                     'Anchor a missing-file finding', 'that requires the file',
+                     'Provider conventions alone',
+                     'advisor_confidence', 'missing_context'):
         assert required in rendered
     sent = replies(monkeypatch, runner, [response()])
     result = runner.invoke_agent(agent, '', 'FULL_SOURCE_TAIL')
@@ -421,38 +431,35 @@ def test_deep_input_retains_multiplicity_full_diff_old_new_and_untrusted_bytes(r
     assert packet['provenance'] == 'caller-bound; producer authenticity not established'
 
 
-def test_actual_sast_normalizer_preserves_duplicate_bandit_ids(runner, deep_repo, monkeypatch):
-    """Execute the published direct workflow's actual normalizer, no tools."""
-    import builtins
+def test_actual_sast_normalizer_preserves_distinct_bandit_locations(runner, deep_repo, tmp_path):
+    """Execute the published normalizer with complete offline scanner reports."""
     import copy
+    import os
+    import subprocess
     import yaml
 
     document = yaml.safe_load((ROOT / '.github/workflows/pr-assessment.yml').read_text())
     step = next(s for s in document['jobs']['sast']['steps'] if s.get('name') == 'Merge SAST findings')
-    shell = step['run']
-    # Extract only the existing double-quoted Python literal; no shell launch.
-    code = shell.split('python3 -c "', 1)[1].rsplit('"', 1)[0].replace('\\"', '"')
-    code = __import__('textwrap').dedent(code)
+    shell = step['run'].replace('/tmp/', str(tmp_path) + '/')
     rows = [{'test_id': 'B101', 'filename': './flow.py', 'line_number': n,
              'issue_text': 'Review flow', 'issue_severity': 'LOW'} for n in (1, 2)]
-    output = io.StringIO()
-    def fake_open(path, mode='r', *a, **k):
-        if path == '.ai/sast-findings.json' and mode == 'w':
-            return output
-        else:
-            assert path == '/tmp/bandit-results.json'
-            return io.StringIO(json.dumps({'results': rows}))
-    real_open = builtins.open
-    monkeypatch.setattr(builtins, 'open', fake_open)
-    monkeypatch.setattr(__import__('os').path, 'exists', lambda p: p == '/tmp/bandit-results.json')
-    exec(compile(code, '<published-sast-normalizer>', 'exec'), {})
-    monkeypatch.setattr(builtins, 'open', real_open)
+    (tmp_path / 'semgrep-results.json').write_text(json.dumps({
+        'version': '1.185.0', 'results': [], 'errors': [], 'paths': {'scanned': ['flow.py']},
+        'time': {'fixpoint_timeouts': []}}))
+    (tmp_path / 'bandit-results.json').write_text(json.dumps({
+        'results': rows, 'errors': [], 'metrics': {'flow.py': {'loc': 2}, '_totals': {'loc': 2}}}))
+    result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', shell], cwd=tmp_path,
+                            env={**os.environ, 'SEMGREP_EXIT': '0', 'BANDIT_EXIT': '1',
+                                 'BANDIT_REQUIRED': 'true'}, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
     args = copy.deepcopy(deep_repo[2])
-    args['sast'] = output.getvalue().encode()
+    args['sast'] = (tmp_path / '.ai/sast-findings.json').read_bytes()
     args['sast_binding']['sast_sha256'] = __import__('hashlib').sha256(args['sast']).hexdigest()
     packet = runner.build_security_deep_dive_input(deep_repo[0], **args)
     assert len(packet['entries']) == 2
-    assert packet['entries'][0]['finding']['finding_id'] == packet['entries'][1]['finding']['finding_id']
+    assert [row['finding']['finding_id'] for row in packet['entries']] == [
+        'bandit-B101-./flow.py-1', 'bandit-B101-./flow.py-2',
+    ]
     assert packet['entries'][0]['entry_id'] != packet['entries'][1]['entry_id']
 
 
@@ -750,16 +757,18 @@ def test_deep_recomputed_hash_does_not_authorize_missing_or_changed_sast_account
 
 @pytest.mark.parametrize('directory', ['plugin/manolii-framework', 'registry/platform/framework'])
 def test_deep_generated_runtime_has_real_builder_parser_and_guard_closure(runner, deep_repo, directory):
-    spec = importlib.util.spec_from_file_location('distributed_deep_' + directory.replace('/', '_'),
-                                                  ROOT / directory / 'scripts/run-broad-agents.py')
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    path = ROOT / directory / 'scripts/run-broad-agents.py'
+    before = set(path.parent.rglob('*.pyc'))
+    module = load_source('distributed_deep_' + directory.replace('/', '_'), path)
     packet = module.build_security_deep_dive_input(deep_repo[0], **deep_repo[2])
     parsed = module.parse_security_deep_dive_output(json.dumps(deep_output(packet)), packet, stop_reason='end_turn')
     assert parsed['status'] == 'provisional_complete'
     assert parsed['provider_execution'] == 'unknown'
     assert len(parsed['promoted']) == len(parsed['dismissed']) == 1
+    assert module._deep_json('[' * 128 + '0' + ']' * 128)
+    with pytest.raises(ValueError, match='nesting'):
+        module._deep_json('[' * 129 + '0' + ']' * 129)
+    assert set(path.parent.rglob('*.pyc')) == before
 
 
 @pytest.mark.parametrize('mutation', ['text', 'sha256', 'blob', 'side', 'commit', 'mode', 'duplicate',
@@ -888,6 +897,57 @@ def test_deep_valid_json_guard_traversal_depth_is_controlled(runner, deep_repo, 
             runner.parse_security_deep_dive_output(raw, packet, stop_reason='end_turn')
 
 
+@pytest.mark.parametrize('kind', ['array', 'object', 'mixed'])
+@pytest.mark.parametrize('depth', [127, 128, 129])
+def test_deep_exact_container_depth_boundary_is_runtime_independent(runner, kind, depth):
+    import hashlib
+    value, raw = 0, '0'
+    for level in range(depth):
+        if kind == 'object' or (kind == 'mixed' and level % 2):
+            value, raw = {'value': value}, '{"value":' + raw + '}'
+        else:
+            value, raw = [value], '[' + raw + ']'
+    guard = runner._deep_screen_helpers()
+    if depth > 128:
+        for operation in (lambda: runner._deep_json(raw), lambda: runner._deep_digest(value),
+                          lambda: runner._deep_require_safe(guard, value)):
+            with pytest.raises(ValueError, match='nesting'):
+                operation()
+    else:
+        assert runner._deep_json(raw) == value
+        canonical = json.dumps(value, sort_keys=True, ensure_ascii=True,
+                               separators=(',', ':'), allow_nan=False).encode()
+        assert runner._deep_digest(value) == hashlib.sha256(canonical).hexdigest()
+        runner._deep_require_safe(guard, value)
+
+
+def test_deep_cycles_fail_as_controlled_nesting_before_recursive_consumers(runner):
+    array, mapping, linked = [], {}, []
+    array.append(array)
+    mapping['self'] = mapping
+    pair = (linked,)
+    linked.append(pair)
+    guard = runner._deep_screen_helpers()
+    for value in (array, mapping, pair):
+        with pytest.raises(ValueError, match='nesting'):
+            runner._deep_digest(value)
+        with pytest.raises(ValueError, match='nesting'):
+            runner._deep_require_safe(guard, value)
+
+
+def test_deep_aliases_and_quoted_unicode_keep_existing_canonical_identity(runner):
+    import hashlib
+    shared = {'text': 'brackets[{}] quote" slash\\ snowman \u2603'}
+    value = {'first': shared, 'second': shared, 'tuple': (None, True, 2)}
+    canonical = json.dumps(value, sort_keys=True, ensure_ascii=True,
+                           separators=(',', ':'), allow_nan=False).encode()
+    assert runner._deep_digest(value) == hashlib.sha256(canonical).hexdigest()
+    raw = json.dumps({'value': shared}, ensure_ascii=False)
+    assert runner._deep_json('\ufeff' + raw) == {'value': shared}
+    assert runner._deep_json(('\ufeff' + raw).encode()) == {'value': shared}
+    runner._deep_require_safe(runner._deep_screen_helpers(), value)
+
+
 def test_deep_malformed_source_mode_is_controlled_value_error(runner, deep_repo):
     packet = deep_packet(runner, deep_repo)
     packet['sources'][0]['mode'] = {}
@@ -928,11 +988,8 @@ def test_deep_retained_diff_requires_nontriggering_old_and_new_sources(runner, d
     args['evidence_paths'] = []
     module = runner
     if directory:
-        spec = importlib.util.spec_from_file_location('p2_' + directory.replace('/', '_'),
-                                                    ROOT / directory / 'scripts/run-broad-agents.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
+        module = load_source('p2_' + directory.replace('/', '_'),
+                             ROOT / directory / 'scripts/run-broad-agents.py')
     for name in ('get_api_key', '_proxy_base', '_urlopen_https'):
         monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail('provider/credential attempted'))
     packet = module.build_security_deep_dive_input(root, **args)
@@ -1010,11 +1067,8 @@ def test_deep_unchanged_evidence_requires_identical_source_pairs(runner, deep_re
     import hashlib
     module = runner
     if directory:
-        spec = importlib.util.spec_from_file_location('unchanged_' + directory.replace('/', '_'),
-                                                    ROOT / directory / 'scripts/run-broad-agents.py')
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
+        module = load_source('unchanged_' + directory.replace('/', '_'),
+                             ROOT / directory / 'scripts/run-broad-agents.py')
     for name in ('get_api_key', '_proxy_base', '_urlopen_https'):
         monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail('provider/credential attempted'))
     packet = module.build_security_deep_dive_input(deep_repo[0], **deep_repo[2])
