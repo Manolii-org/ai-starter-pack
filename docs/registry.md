@@ -128,7 +128,7 @@ version: 1
 universe: buro            # your universe id; unregistered repos still get platform/*
 requires:
   - plugin: platform/framework
-    ref: "^1.14"          # exact semver | ^major | tag:vX.Y.Z | sha:<hex>
+    ref: "2.0.0"          # exact semver | ^major | tag:vX.Y.Z | sha:<hex>
 feature_flags: {}
 surfaces: [claude-code]
 ```
@@ -201,8 +201,13 @@ evidence of native policy installation.
 ## Install paths per surface
 
 - **Devin:** the pack root is a meta-plugin (`.devin-plugin/plugin.json`) whose
-  `requiredPlugins` install `registry/platform/*` via `git-subdir`. Enterprise
-  manifest installs it org-wide; org manifests pin universe plugins and use
+  `requiredPlugins` install the baseline (`registry/platform/framework`) via
+  `git-subdir`. `registry/platform/om` (Operational Memory) needs a Knowledge
+  Layer backend, so it is listed under `optionalPlugins`: endorsed, never
+  auto-installed. Tenants with a KL backend add the same `git-subdir` entry
+  (`path: registry/platform/om`) to their org manifest's `requiredPlugins`;
+  KL-less tenants install the baseline unchanged. Enterprise manifest installs
+  the meta-plugin org-wide; org manifests pin universe plugins and use
   `forbiddenPlugins` globs (e.g. `buro/*` forbidden outside Buro). Repos pin or
   forbid in `.devin/config.json`. Deny-wins across scopes.
 - **Claude Code:** the registry is a marketplace — `.claude-plugin/marketplace.json`
@@ -235,3 +240,28 @@ evidence of native policy installation.
 | `plugin/manolii-om` | `registry/platform/om` | `/manolii-om:*` → `/om:*` |
 | `.claude/` template render | `registry/platform/*` (generated from it today; generates it in P2) | none (materialise-in-place) |
 | master ring-1/ring-2/routing copies | `registry/platform/*` + universe scopes | copies freeze in P2 |
+
+## Operational skill installation
+
+Consumers can opt in with `feature_flags.native_guidance_operational_skills: true`
+in their existing manifest. Use a reviewed registry revision containing
+`autonomy-follow-through` and `release-verification`. The option installs the
+two skills in the existing repository skill root. It also writes native
+`.agents/skills` and `.cursor/skills` copies only for the selected Codex and
+Cursor surfaces. The owned copies share exact source bytes and companion
+instructions. Earlier manifests and pins retain their existing install paths.
+
+Refresh a private platform mirror with the pack's
+`build-registry.py --policy-only --include-operational --registry-root <registry>`.
+The refresh also publishes the operational-readiness recovery guidance to the mirror.
+Preview and check with the matching resolver. Reconcile any curated or
+locally generated path collision before adopting. Revert the adoption commit
+to roll back the owned files and manifest together.
+
+The existing native guidance lock records the installed file digests. In a fresh
+target session, ask whether its loader discovered the skill, then exercise a
+matching and a routine unrelated task against a non-production fixture. Record
+the observed version, target host, source digest, executed tool result and
+outcome. Use a read-only PR or deployment-status fixture for background
+schedulers. Installation and a delivered notification supply setup evidence.
+Execution, deployment and acceptance each require their own readback.

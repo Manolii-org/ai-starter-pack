@@ -129,14 +129,13 @@ safe_length UNDEFINED_VAR
         """safe_prefix defaults to 6 chars and never exceeds len-4."""
         script = f"""
 set -u
-export API_KEY=sk_live_1234567890abcdef
+export API_KEY=aaaaaabbbbbbbbbbbbbbbbbb
 source {self.safe_env_script}
 safe_prefix API_KEY
 """
         output, _ = self.run_bash(script)
-        self.assertIn("sk_liv", output)
-        # Should NOT contain chars past the 6-char head
-        self.assertNotIn("1234567890", output)
+        # Exactly the complete six-character default head, nothing past it.
+        self.assertEqual(output, "aaaaaa")
 
     def test_safe_prefix_with_custom_length(self):
         """safe_prefix with custom N should show first N chars."""
@@ -158,6 +157,8 @@ export TOKEN=prefix_and_rest_of_token
 source {self.safe_env_script}
 safe_prefix TOKEN 001
 safe_prefix TOKEN 000
+safe_prefix TOKEN 00008
+safe_prefix TOKEN 00009
 safe_prefix TOKEN 18446744073709551615
 """
         output, _ = self.run_bash(script)
@@ -166,6 +167,8 @@ safe_prefix TOKEN 18446744073709551615
         self.assertEqual(lines[1], "p")
         # overflowing decimal clamps to the 8-char cap, not a 1-char wrap
         self.assertEqual(lines[2], "prefix_a")
+        self.assertEqual(lines[3], "prefix_a")
+        self.assertEqual(lines[4], "prefix_a")
 
     def test_safe_prefix_short_secret_length_only(self):
         """len<12: a prefix would expose too much of the value — length only."""
@@ -208,7 +211,7 @@ cat /tmp/test_safe_env_out.txt
         """Multiple safe_* calls should all protect values."""
         script = f"""
 set -u
-export API_TOKEN=secret_key_12345
+export API_TOKEN=aaaaaaaaaaaaaaaa
 source {self.safe_env_script}
 echo "Check 1:"; safe_summary API_TOKEN
 echo "Check 2:"; safe_prefix API_TOKEN 3
@@ -216,7 +219,7 @@ echo "Check 3:"; safe_length API_TOKEN
 """
         output, _ = self.run_bash(script)
         # None of the three checks should leak full value
-        self.assertNotIn("secret_key_12345", output)
+        self.assertNotIn("aaaaaaaaaaaaaaaa", output)
         self.assertIn("Check 1:", output)
         self.assertIn("Check 2:", output)
         self.assertIn("Check 3:", output)

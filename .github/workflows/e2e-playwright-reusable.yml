@@ -52,8 +52,8 @@ on:
       node_version:
         type: string
         required: false
-        default: '22'
-        description: Node version for setup-node.
+        default: '24'
+        description: Node version for setup-node. v2 defaults to 24; supported callers may explicitly override with 22.
       workdir:
         type: string
         required: false
@@ -139,7 +139,21 @@ on:
           Newline-separated Playwright JSON report files/dirs (relative to
           `workdir`) for the advisory failure classifier. When none is found
           the classifier falls back to the run's captured stdout.
+      fail_on_inert:
+        type: boolean
+        required: false
+        default: false
+        description: >-
+          Fail the job when the suite ran but executed no test (every test
+          skipped, or none matched). Default false in v1: an inert run warns
+          and passes; the default is planned to flip in v2.
     outputs:
+      activation:
+        description: >-
+          active | inert | unknown. `inert` = Playwright executed no test
+          (all skipped or none found); `unknown` = no reporter summary to
+          read (e.g. a JSON-only reporter). Empty when the suite never ran.
+        value: ${{ jobs.e2e.outputs.activation }}
       test_failure_class:
         description: >-
           Advisory run class: none | product | test-defect | environment |
@@ -170,6 +184,7 @@ jobs:
   e2e:
     runs-on: ${{ inputs.runs_on }}
     outputs:
+      activation: ${{ steps.run.outputs.activation }}
       test_failure_class: ${{ steps.classify.outputs.test_failure_class }}
       autofix_eligible: ${{ steps.classify.outputs.autofix_eligible }}
       retryable: ${{ steps.classify.outputs.retryable }}
@@ -187,8 +202,11 @@ jobs:
     steps:
       - name: Validate timeout contract
         shell: bash
+        env:
+          JOB_TIMEOUT_MINUTES: ${{ inputs.job_timeout_minutes }}
+          TEST_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         run: |
-          if [ "${{ inputs.job_timeout_minutes }}" -lt $(( ${{ inputs.timeout_minutes }} + 60 )) ]; then
+          if [ "${JOB_TIMEOUT_MINUTES}" -lt $(( ${TEST_TIMEOUT_MINUTES} + 60 )) ]; then
             echo "::error::job_timeout_minutes must be >= timeout_minutes + 60 (install, browsers, build, upload headroom)"
             exit 1
           fi
@@ -205,14 +223,18 @@ jobs:
         shell: bash
         working-directory: ${{ inputs.workdir }}
         timeout-minutes: 20
-        run: ${{ inputs.install_command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install_command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Build
         shell: bash
         if: ${{ inputs.build_command != '' }}
         working-directory: ${{ inputs.workdir }}
         timeout-minutes: 20
-        run: ${{ inputs.build_command }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: eval "$BUILD_COMMAND"
 
       - name: Install Playwright browsers
         shell: bash
@@ -247,6 +269,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Run Playwright suite
+        id: run
         shell: bash
         working-directory: ${{ inputs.workdir }}
         timeout-minutes: ${{ inputs.timeout_minutes }}
@@ -254,6 +277,7 @@ jobs:
           TEST_USER_EMAIL: ${{ secrets.E2E_TEST_USER_EMAIL }}
           TEST_USER_PASSWORD: ${{ secrets.E2E_TEST_USER_PASSWORD }}
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_BYPASS_SECRET }}
+          FAIL_ON_INERT: ${{ inputs.fail_on_inert }}
         run: |
           python3 -c '
           import json, os, re, subprocess, sys
@@ -277,7 +301,29 @@ jobs:
               for line in proc.stdout:
                   sys.stdout.write(line)
                   log.write(line)
-          sys.exit(proc.wait())
+          rc = proc.wait()
+          # Activation: did the suite execute any test? Read the reporter summary
+          # ("  3 passed", "  2 skipped", ...) from the captured output.
+          with open(log_path, encoding="utf-8", errors="replace") as log:
+              text = re.sub(r"\x1b\[[0-9;]*m", "", log.read())
+          counts = {}
+          for m in re.finditer(r"^\s*(\d+) (passed|failed|flaky|skipped|did not run|interrupted)\b", text, re.M):
+              counts[m.group(2)] = counts.get(m.group(2), 0) + int(m.group(1))
+          executed = sum(counts.get(k, 0) for k in ("passed", "failed", "flaky", "interrupted"))
+          if re.search(r"^\s*No tests found", text, re.M) or (counts and executed == 0):
+              activation = "inert"
+          elif counts:
+              activation = "active"
+          else:
+              activation = "unknown"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"activation={activation}\n")
+          if activation == "inert":
+              print("::warning::e2e-playwright INERT: Playwright executed no test (all skipped or none found); this check cannot fail on a regression")
+              if rc == 0 and os.environ.get("FAIL_ON_INERT") == "true":
+                  print("::error::fail_on_inert is set and the suite executed no test", file=sys.stderr)
+                  rc = 1
+          sys.exit(rc)
           '
 
       # Advisory: never changes the job conclusion (continue-on-error + the
