@@ -118,11 +118,13 @@ def imported(source):
 def test_local_git_reads_refuse_network_protocols(tmp_path, monkeypatch):
     module = imported(ROOT)
     calls = []
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "https")
 
     def observe(command, **kwargs):
         calls.append(command)
         assert "protocol.allow=never" in command
         assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
         return b"fixture\n"
 
     monkeypatch.setattr(module.subprocess, "check_output", observe)

@@ -111,6 +111,7 @@ def local_git(root: Path, *args: str, input_data=None) -> bytes:
            and k not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}}
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""
     # check-ignore accepts literal stdin names, but rejects Git pathspec magic.
     env["GIT_LITERAL_PATHSPECS"] = "0"
     options = (["-c", "core.excludesFile=" + os.devnull]
@@ -867,7 +868,7 @@ def main(argv=None) -> int:
                   file=sys.stderr)
         stale = [p for p, data in plan.outputs.items()
                  if plan.watched[p] is None or plan.watched[p][-1] != data
-                 or stat.S_IMODE(plan.watched[p][1][2]) != plan.output_mode(p)]
+                 or (os.name == "posix" and stat.S_IMODE(plan.watched[p][1][2]) != plan.output_mode(p))]
         if args.check or args.dry_run:
             plan.revalidate()
             for path in stale:
