@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 SCHEMA = "agent-check/v1"
 STATE = ".ai/agent-checks"
@@ -844,6 +845,7 @@ def raw_tracked_inputs(root: Path) -> dict:
     algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
     if algorithm not in {"sha1", "sha256"}:
         raise ValueError("unsupported Git object format for raw-input validation")
+    physical_root = root.resolve()
     result = {}
     for entry in git(root, "ls-files", "-t", "-z").split(b"\0"):
         if not entry:
@@ -852,6 +854,9 @@ def raw_tracked_inputs(root: Path) -> dict:
             raise ValueError("cannot determine tracked raw-input paths")
         name = os.fsdecode(entry[2:])
         path = root / name
+        if path.parent.resolve() != physical_root / path.relative_to(root).parent:
+            require_content_path_scope(path)
+            raise ValueError(f"linked tracked parent: {name}")
         if not os.path.lexists(path):
             if entry[:1] != b"S":
                 result[name] = ("missing", "")
@@ -985,7 +990,7 @@ def working_tree_matches_base(root: Path, name: str, actual: tuple, baseline: tu
         regular = {"100644", "100755"}
         file_mode = git(root, "config", "--type=bool", "--default=true", "--get", "core.filemode").strip()
         symlinks = git(root, "config", "--type=bool", "--default=true", "--get", "core.symlinks").strip()
-        if not ((actual[0] in regular and mode in regular and file_mode == b"false")
+        if not ((os.name == "nt" and actual[0] in regular and mode in regular and file_mode == b"false")
                 or (actual[0] in regular and mode == "120000" and symlinks == b"false")):
             return False
     expected = (git(root, "cat-file", "blob", identity) if mode == "120000" else
@@ -1153,8 +1158,13 @@ def environment_tools(item: dict, tools: dict, plan: dict) -> dict:
     return {name: value for name, value in tools.items() if name in keys}
 
 
+class EnvironmentIdentity(NamedTuple):
+    digest: str
+    reusable: bool
+
+
 def environment_digest(root: Path, item: dict, tools: dict, key: bytes, inherited: dict,
-                       *, plan: dict | None = None) -> str | None:
+                       *, plan: dict | None = None) -> EnvironmentIdentity:
     require_source_scope(root)
     inputs = {}
     for name in item.get("inputs", []):
@@ -1164,12 +1174,12 @@ def environment_digest(root: Path, item: dict, tools: dict, key: bytes, inherite
                       "tools": environment_tools(item, tools, plan) if plan is not None else tools,
                       "execution_environment": environment_fingerprint(key, execution_environment(item, inherited))}
     directories = set(item.get("dotenv_directories", []))
+    reusable = True
     if directories:
         dotenv = dotenv_directory_identity(root, directories, key)
-        if any(value is None for value in dotenv.values()):
-            return None
         identity["dotenv"] = dotenv
-    return sha(encoded(identity))
+        reusable = all(value is not None for value in dotenv.values())
+    return EnvironmentIdentity(sha(encoded(identity)), reusable)
 
 
 def ready_path(root: Path, value: str) -> Path:
@@ -1472,6 +1482,26 @@ def file_digest(path: Path) -> str:
         return unreadable_state(path).hex()
 
 
+class UnqualifiedDotenvRead(ValueError):
+    """A dotenv payload could not be bound to its qualified file."""
+
+
+def open_resolved_dotenv_file(path: Path) -> int:
+    if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
+            or os.open not in os.supports_dir_fd):
+        raise UnqualifiedDotenvRead("no qualified dotenv descriptor reader")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
 def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None:
     """Contents of a .env* file, or of every file under a .env* directory.
 
@@ -1487,19 +1517,47 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
 
     def digest_file(file: Path) -> str:
         require_content_path_scope(file)
-        details = file.stat()
+        try:
+            resolved = file.resolve(strict=True)
+            require_content_path_scope(resolved)
+            details = resolved.lstat()
+        except (FileNotFoundError, RuntimeError):
+            raise UnqualifiedDotenvRead("dotenv route changed during qualification") from None
+        if not stat.S_ISREG(details.st_mode):
+            raise UnqualifiedDotenvRead("dotenv input is no longer a regular file")
         if details.st_size > budget[1]:
             raise OverflowError("dotenv identity byte limit")
+
+        def observation(info: os.stat_result) -> tuple:
+            return (*directory_state(info), info.st_size, info.st_nlink)
+
+        expected = observation(details)
+
+        def route_matches() -> bool:
+            try:
+                return file.resolve(strict=True) == resolved and observation(resolved.lstat()) == expected
+            except (OSError, RuntimeError):
+                return False
+
         digest = hashlib.sha256()
         try:
-            with file.open("rb") as stream:
-                while block := stream.read(min(1 << 20, budget[1] + 1)):
+            descriptor = open_resolved_dotenv_file(resolved)
+            try:
+                if observation(os.fstat(descriptor)) != expected or not route_matches():
+                    raise UnqualifiedDotenvRead("dotenv route changed before reading")
+                while block := os.read(descriptor, min(1 << 20, budget[1] + 1)):
                     budget[1] -= len(block)
                     if budget[1] < 0:
                         raise OverflowError("dotenv identity byte limit")
                     digest.update(block)
+                if observation(os.fstat(descriptor)) != expected or not route_matches():
+                    raise UnqualifiedDotenvRead("dotenv route changed while reading")
+            finally:
+                os.close(descriptor)
             return digest.hexdigest()
         except OSError:
+            if not route_matches():
+                raise UnqualifiedDotenvRead("dotenv route changed during descriptor access") from None
             return unreadable_state(file).hex()
 
     try:
@@ -1550,7 +1608,7 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
                 else:
                     rows.append([relative, "other"])
         return b"directory\0" + encoded(sorted(rows))
-    except OverflowError:
+    except (OverflowError, UnqualifiedDotenvRead):
         return None
     except OSError:
         return unreadable_state(path)
@@ -1591,6 +1649,7 @@ def main(argv=None) -> int:
             # Revoke old evidence before config, Git or setup can block this
             # execution. Planning remains a read-only operation.
             receipt_path.unlink(missing_ok=True)
+            before = snapshot(root)
         config = config_for(root)
         plan = plan_for(root, config, args.base)
         if args.plan and args.select_only:
@@ -1606,19 +1665,19 @@ def main(argv=None) -> int:
                           cwd=root, env=git_environment(), timeout=GIT_TIMEOUT).returncode:
             raise ValueError(f"ignore {STATE}/ in .gitignore before executing")
         key = private_cache_key(root)
-        before = snapshot(root)
-        cache_reusable = not before["symlinks"]
+        index_entries = git(root, "ls-files", "--stage", "-z").split(b"\0")
+        cache_reusable = not before["symlinks"] and not any(entry.startswith(b"160000 ") for entry in index_entries)
         results = []
         provisioned = []
         reused_environments = []
         # Candidate authority starts at the readiness actually validated by
         # setup/reuse. A later scan may compare it, never replace this baseline.
         ready_identities: dict[str, str | None] = {}
-        setup_input_digests: dict[str, str | None] = {}
+        setup_input_digests: dict[str, EnvironmentIdentity] = {}
         results.append(execute(root, {"id": "diff-check", "commands": [["git", "diff", "--check", plan["base"]]]}, inherited))
         for environment in plan["environments"]:
             env_digest = environment_digest(root, environment, tools, key, inherited, plan=plan)
-            cache_reusable = cache_reusable and env_digest is not None
+            cache_reusable = cache_reusable and env_digest.reusable
             # One slot per environment prevents an earlier tool fingerprint
             # from resurrecting success after a failed reinstall changes tools.
             env_receipt = state / "environments" / f"environment-{sha(encoded(environment['id']))}.json"
@@ -1631,8 +1690,8 @@ def main(argv=None) -> int:
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     print(f"AGENT-CHECK {environment['id']}: invalid environment receipt; frozen setup needs validation")
             current_ready = ready_identity(root, environment, key=key)
-            if (env_digest is not None and isinstance(previous_environment, dict)
-                    and previous_environment.get("digest") == env_digest
+            if (env_digest.reusable and isinstance(previous_environment, dict)
+                    and previous_environment.get("digest") == env_digest.digest
                     and isinstance(previous_environment.get("result"), dict)
                     and previous_environment["result"].get("status") == "passed" and ready
                     and current_ready is not None and previous_environment.get("ready") == current_ready):
@@ -1662,7 +1721,7 @@ def main(argv=None) -> int:
                 # later selected environment can replace any of those tools.
                 tools = versions(root, plan, inherited)
                 validated_digest = environment_digest(root, environment, tools, key, inherited, plan=plan)
-                cache_reusable = cache_reusable and validated_digest is not None
+                cache_reusable = cache_reusable and validated_digest.reusable
                 if environment.get("dotenv_directories"):
                     setup_input_digests[environment["id"]] = validated_digest
                 validated_ready = ready_identity(root, environment, key=key)
@@ -1733,8 +1792,8 @@ def main(argv=None) -> int:
                               if status == "unavailable" else
                               "provisioned environment invalidated by later provisioning or changed inputs; rerun with --provision")
                 report_context_change(environment["id"], changed)
-            elif validated_digest is not None:
-                write_json(env_receipt, {"digest": validated_digest, "result": result, "ready": validated_ready})
+            elif validated_digest.reusable:
+                write_json(env_receipt, {"digest": validated_digest.digest, "result": result, "ready": validated_ready})
         identity: dict = {"schema": SCHEMA, "source": sha(Path(__file__).read_bytes()),
                     "config": config, "plan": plan, "tools": tools, "snapshot": before,
                     "dotenv": dotenv_identity(root, plan, key),
@@ -1824,8 +1883,13 @@ def main(argv=None) -> int:
         require_stable_inputs()
         if cache_reusable and all(r["status"] == "passed" for r in results) and cache.is_file() and not args.no_cache:
             require_evidence_route(root, cache)
-            previous = json.loads(cache.read_text(encoding="utf-8"))
-            if previous.get("digest") == candidate_digest and previous.get("outcome") == "passed":
+            try:
+                previous = json.loads(cache.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                previous = None
+            if not isinstance(previous, dict):
+                print("AGENT-CHECK: invalid candidate cache; running fresh checks")
+            elif previous.get("digest") == candidate_digest and previous.get("outcome") == "passed":
                 require_stable_inputs()
                 if all(r["status"] == "passed" for r in results):
                     previous = {**previous, "provider": args.provider, "cached": True}

@@ -6,7 +6,7 @@ portable contract tests, policy and `agent-validation` skill. The plugin and
 platform registry are generated with `scripts/build-plugin.py` and
 `scripts/build-registry.py`. Do not edit generated copies.
 
-On an isolated consumer task branch, owners define `config/agent-checks.json`
+On an isolated consumer task branch in an exclusively used worktree, define `config/agent-checks.json`
 from their actual CI commands, frozen installs, toolchain and integration branch.
 Then run the installer from a reviewed checkout or framework bundle:
 

@@ -8,7 +8,7 @@ six logical provenance keys.
 
 ## Owner contract
 
-On an isolated task branch, commit a regular owner-controlled layout file:
+On an isolated task branch in an exclusively used worktree, commit a regular owner-controlled layout file:
 
 ```json
 {
@@ -131,12 +131,11 @@ owner may establish a dedicated tracked `.ai/.gitignore` with `agent-checks/`
 before installation. Global ignores and local excludes are insufficient.
 This precondition is revalidated before replacements, so interrupted first
 adoption cannot leave the private journal available to `git add .`.
-It includes original bytes/modes, intended hashes and completed
-paths. A successful batch marks it complete. A blocked or interrupted batch
-leaves prepared evidence; stderr reports known completed replacements. If an
-input change prevents a journal refresh, the prepared snapshot and reported
-progress must be reconciled against actual file hashes. An uncertain last
-replacement is not permission to replay it. Incomplete evidence blocks another
+It includes original bytes/modes, intended hashes and completed paths. A successful
+batch marks it complete. A blocked or interrupted batch leaves prepared evidence.
+The error report includes confirmed replacements and any `in_flight` output.
+Compare that output's actual hash to its `wanted_sha256` in the journal's `before`
+map before reconciling the reported progress. Incomplete evidence blocks another
 apply/check/preview. Keep this private evidence local; it can contain owner text.
 
 ## Automatic maintainer coverage and budget

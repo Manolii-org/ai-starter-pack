@@ -110,11 +110,12 @@ def local_git(root: Path, *args: str, input_data=None) -> bytes:
            if not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
            and k not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}}
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_NO_LAZY_FETCH"] = "1"
     # check-ignore accepts literal stdin names, but rejects Git pathspec magic.
     env["GIT_LITERAL_PATHSPECS"] = "0"
     options = (["-c", "core.excludesFile=" + os.devnull]
                if args[0] == "check-ignore" else ["--literal-pathspecs"])
-    return subprocess.check_output(["git", *options, *args], cwd=root,
+    return subprocess.check_output(["git", "-c", "protocol.allow=never", *options, *args], cwd=root,
                                    env=env, input=input_data, stderr=subprocess.PIPE, timeout=15)
 
 
@@ -439,6 +440,12 @@ class OutputPlan:
             if temporary is not None:
                 os.unlink(temporary)
 
+    def output_mode(self, path: Path) -> int:
+        if path.parent.name == "scripts" and path.suffix == ".py":
+            return 0o755
+        previous = self.watched[path]
+        return stat.S_IMODE(previous[1][2]) if previous else self.new_mode
+
     def apply(self, stale: list[Path]):
         self.revalidate()
         recovery = {"schema": "agent-validation-recovery/v1", "status": "prepared",
@@ -449,14 +456,13 @@ class OutputPlan:
                         "wanted_sha256": digest(self.outputs[path])} for path in stale}}
         if self.journal:
             self.replace(self.journal, encoded(recovery), 0o600)
+        in_flight = None
         try:
             for path in stale:
-                previous = self.watched[path]
-                mode = stat.S_IMODE(previous[1][2]) if previous else self.new_mode
-                if path.parent.name == "scripts" and path.suffix == ".py":
-                    mode = 0o755
-                self.replace(path, self.outputs[path], mode)
-                self.completed.append(str(path.relative_to(self.root)))
+                in_flight = str(path.relative_to(self.root))
+                self.replace(path, self.outputs[path], self.output_mode(path))
+                self.completed.append(in_flight)
+                in_flight = None
                 recovery["completed"] = list(self.completed)
                 if self.journal:
                     self.replace(self.journal, encoded(recovery), 0o600)
@@ -467,7 +473,7 @@ class OutputPlan:
             # Keep prepared/per-file evidence; never auto-restore over a writer.
             print("AGENT-VALIDATION-RECOVERY: " + json.dumps({
                 "journal": str(self.journal) if self.journal else None,
-                "completed": self.completed, "reason": str(exc)}), file=sys.stderr)
+                "completed": self.completed, "in_flight": in_flight, "reason": str(exc)}), file=sys.stderr)
             raise
 
 
@@ -775,20 +781,26 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     plan.add(receipt_path, (json.dumps(provenance, indent=2) + "\n").encode(), "provenance")
     # Capture every generator input before it reads owner prose. The generator
     # retains its own narrow secondary CLAUDE file-alias exception.
-    for rel in ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", ".cursor/rules/agent-validation.mdc", ".gitignore"):
+    for rel in ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", ".cursor/rules/agent-validation.mdc",
+                ".gitignore", ".ai/.gitignore"):
         path = root / rel
         plan.regular_path(path.parent, directory=True)
         plan.watch(path)
+    if explicit:
+        plan.journal = plan.regular_path(safe(root, RECOVERY))
+        require_private_recovery(plan)
     plan.revalidate()
     module = load_module("sync_agent_validation", sources["scripts/sync-agent-validation.py"],
                          plan.watched[sources["scripts/sync-agent-validation.py"]][-1])
     for path, text in module.outputs(root, plan.read(SOURCE / "docs/agent-validation.md").decode("utf-8")).items():
         if not path.is_relative_to(root):
             raise ValueError("instruction output escapes original root")
+        if explicit and path == root / ".gitignore":
+            continue  # The explicit layout already binds the verified owner ignore policy.
         plan.add(path, text.encode(), "instructions")
     if explicit:
-        plan.journal = plan.regular_path(safe(root, RECOVERY))
-        require_private_recovery(plan)
+        if root / context["layout_file"]["path"] in plan.outputs:
+            raise ValueError("bundle output overlaps the tracked owner layout")
         if plan.journal.exists():
             journal = strict_json(plan.read(plan.journal))
             if (not isinstance(journal, dict) or set(journal) != {"schema", "status", "before", "completed"}
@@ -799,7 +811,7 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     return plan, config, owned
 
 
-def require_task_branch(root: Path, config: dict, owned: Path, replacing_recipe: bool, runner_data: bytes):
+def require_task_branch(root: Path, config: dict, owned: Path, replacing_recipe: bool, runner_data: bytes) -> str:
     runner = load_module("agent_check", SOURCE / "scripts/agent-check.py", runner_data)
     branch = runner.git(root, "branch", "--show-current").decode("utf-8").strip()
     owner_configs = [config]
@@ -824,6 +836,7 @@ def require_task_branch(root: Path, config: dict, owned: Path, replacing_recipe:
 
     if not branch or branch in protected_branches(owner_configs, remotes, owner_branch_ref):
         raise ValueError("install on an isolated task branch")
+    return branch
 
 
 def uncovered_managed_inputs(root: Path, config: dict, explicit: bool) -> list[str]:
@@ -853,7 +866,8 @@ def main(argv=None) -> int:
             print(f"RECIPE-UNCOVERED {name}: add it to the check that validates the agent-validation files",
                   file=sys.stderr)
         stale = [p for p, data in plan.outputs.items()
-                 if plan.watched[p] is None or plan.watched[p][-1] != data]
+                 if plan.watched[p] is None or plan.watched[p][-1] != data
+                 or stat.S_IMODE(plan.watched[p][1][2]) != plan.output_mode(p)]
         if args.check or args.dry_run:
             plan.revalidate()
             for path in stale:
@@ -862,8 +876,16 @@ def main(argv=None) -> int:
                 print(f"RECOVERY {plan.journal.relative_to(plan.root)}")
             return int(args.check and bool(stale))
         plan.revalidate()
-        require_task_branch(plan.root, config, owned, args.recipes is not None,
-                            plan.outputs[destination(plan.root, "scripts/agent-check.py", args.layout is not None)])
+        approved_branch = require_task_branch(
+            plan.root, config, owned, args.recipes is not None,
+            plan.outputs[destination(plan.root, "scripts/agent-check.py", args.layout is not None)])
+
+        def approved_branch_unchanged():
+            current = local_git(plan.root, "branch", "--show-current").decode("utf-8").strip()
+            if current != approved_branch:
+                raise ValueError("task branch changed during installation")
+
+        plan.validators.append(approved_branch_unchanged)
         if stale:
             plan.apply(stale)
         return 0
