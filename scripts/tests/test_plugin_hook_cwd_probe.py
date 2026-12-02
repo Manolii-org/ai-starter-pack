@@ -219,6 +219,34 @@ def check_multi_repo_parent_falls_through_to_marker() -> None:
         fail("multi-repo-marker", f"expected the marked repo {marked}, landed in {landed}")
 
 
+def check_stale_child_git_does_not_make_a_parent() -> None:
+    """A plain project with an empty `vendor/.git` is NOT a multi-repo parent.
+
+    CodeRabbit #383: treating any child `.git` entry as a repository classified
+    this ordinary directory as a parent and silently skipped every hook.
+    """
+    probe = _probe()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        proj = root / "project"
+        (proj / "vendor" / ".git").mkdir(parents=True)
+        (root / "elsewhere").mkdir()
+        landed = _run(probe, root / "elsewhere", {"CLAUDE_PROJECT_DIR": str(proj)})
+    if landed != str(proj):
+        fail("stale-child-git", f"expected {proj}, landed in {landed}")
+
+
+def check_hidden_child_repos_make_a_parent() -> None:
+    """A parent whose only child repos have leading-dot names is still a parent."""
+    probe = _probe()
+    with tempfile.TemporaryDirectory() as td:
+        parent = Path(td).resolve()
+        _init_repo(parent / ".repo-a")
+        landed = _run(probe, parent, {"CLAUDE_PROJECT_DIR": str(parent)})
+    if landed != "<skipped>":
+        fail("hidden-child-repos", f"expected the probe to skip, landed in {landed}")
+
+
 def check_repo_with_nested_repos_is_still_honoured() -> None:
     """A real repository that contains nested repos is a project, not a parent."""
     probe = _probe()
@@ -456,6 +484,8 @@ def main() -> int:
         check_refuses_multi_repo_parent_as_project_dir,
         check_multi_repo_parent_falls_through_to_marker,
         check_repo_with_nested_repos_is_still_honoured,
+        check_stale_child_git_does_not_make_a_parent,
+        check_hidden_child_repos_make_a_parent,
         check_refuses_to_run_in_a_non_repo_home,
         check_refuses_when_home_has_a_stale_git_entry,
         check_still_runs_when_home_is_itself_a_repo,
@@ -475,7 +505,7 @@ def main() -> int:
         for f in failures:
             print(f"  ✗ {f}")
         return 1
-    print("✔ plugin hook cwd probe: 17 cases pass (resolves, exports, never runs in a non-repo $HOME or a multi-repo parent)")
+    print("✔ plugin hook cwd probe: 19 cases pass (resolves, exports, never runs in a non-repo $HOME or a multi-repo parent)")
     return 0
 
 

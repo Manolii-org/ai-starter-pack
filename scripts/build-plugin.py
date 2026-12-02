@@ -207,9 +207,15 @@ def build_hooks_config() -> dict:
     # never fired. `_mp DIR` is true only for a directory that is not itself a git
     # top level yet directly holds git repos; step 1 skips such a value and the
     # final guard refuses it. Plain directories (no child repos) are unaffected.
+    # A child counts only when git itself says it is a top level (CodeRabbit #383):
+    # a stale or empty `vendor/.git` must not turn a plain project into a "parent"
+    # and silently skip every hook. Hidden children (`.name/`) are checked too, each
+    # candidate tested on its own so a missing glob cannot mask a real match.
     CWD_PROBE = (
         '_mp() { [ "$(cd "$1" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
-        '!= "$(cd "$1" 2>/dev/null && pwd -P)" ] && ls -d "$1"/*/.git >/dev/null 2>&1; }; '
+        '!= "$(cd "$1" 2>/dev/null && pwd -P)" ] && { for _k in "$1"/*/ "$1"/.[!.]*/; do '
+        '[ -e "$_k.git" ] && [ "$(cd "$_k" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
+        '= "$(cd "$_k" 2>/dev/null && pwd -P)" ] && return 0; done; return 1; }; }; '
         '_R="${CLAUDE_PROJECT_DIR:-}"; '
         '{ [ -n "$_R" ] && [ -d "$_R" ] && ! _mp "$_R"; } || '
         '_R="$(git rev-parse --show-toplevel 2>/dev/null)"; '
