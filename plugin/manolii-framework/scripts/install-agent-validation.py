@@ -799,15 +799,15 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
         if explicit and path == root / ".gitignore":
             continue  # The explicit layout already binds the verified owner ignore policy.
         plan.add(path, text.encode(), "instructions")
-    if explicit:
-        if root / context["layout_file"]["path"] in plan.outputs:
-            raise ValueError("bundle output overlaps the tracked owner layout")
-        if plan.journal.exists():
-            journal = strict_json(plan.read(plan.journal))
-            if (not isinstance(journal, dict) or set(journal) != {"schema", "status", "before", "completed"}
-                    or journal["schema"] != "agent-validation-recovery/v1" or journal["status"] != "complete"
-                    or not isinstance(journal["before"], dict) or not isinstance(journal["completed"], list)):
-                raise ValueError("incomplete/malformed recovery evidence; reconcile without replay")
+    if explicit and root / context["layout_file"]["path"] in plan.outputs:
+        raise ValueError("bundle output overlaps the tracked owner layout")
+    journal_path = plan.journal
+    if journal_path is not None and journal_path.exists():
+        journal = strict_json(plan.read(journal_path))
+        if (not isinstance(journal, dict) or set(journal) != {"schema", "status", "before", "completed"}
+                or journal["schema"] != "agent-validation-recovery/v1" or journal["status"] != "complete"
+                or not isinstance(journal["before"], dict) or not isinstance(journal["completed"], list)):
+            raise ValueError("incomplete/malformed recovery evidence; reconcile without replay")
     plan.revalidate()
     return plan, config, owned
 
