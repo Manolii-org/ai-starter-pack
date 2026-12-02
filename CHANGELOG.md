@@ -201,7 +201,7 @@ exactly like v1.25.0.
   probe now skips a directory that is not a git top level yet holds child
   repos, falls through to a single `.ai/hook-root` sibling, and otherwise
   refuses to run. A child counts only when git confirms it is a repository
-  (a stale `vendor/.git` does not make a parent) and hidden children are
+  (a stale `vendor/.git` does not make a parent) and hidden (`.x`, `..x`) children are
   checked. Plain directories and repos with nested repos are unaffected
   (`scripts/tests/test_plugin_hook_cwd_probe.py`, 19 cases).
 - **Autofix no longer fails on a proxy without `tier-2-agentic-pro`.**

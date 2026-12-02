@@ -2,17 +2,17 @@
 # grandfathered for the ORG-LEAK scan only (SECRETS scans all files).
 # New identifier lines FAIL; consumed entries that stop matching warn.
 # Regenerate: python3 scripts/registry-lint.py --write-allowlist
-platform/framework/hooks/hooks.json#01f704dc
-platform/framework/hooks/hooks.json#284a28cb
-platform/framework/hooks/hooks.json#2857e277
-platform/framework/hooks/hooks.json#2b23759d
-platform/framework/hooks/hooks.json#4843548f
-platform/framework/hooks/hooks.json#67b91aee
-platform/framework/hooks/hooks.json#928e8c6c
-platform/framework/hooks/hooks.json#a2443836
-platform/framework/hooks/hooks.json#c071c425
-platform/framework/hooks/hooks.json#dff9ad3d
-platform/framework/hooks/hooks.json#f045be89
+platform/framework/hooks/hooks.json#0861154b
+platform/framework/hooks/hooks.json#4589ede5
+platform/framework/hooks/hooks.json#a099e90d
+platform/framework/hooks/hooks.json#a76a6821
+platform/framework/hooks/hooks.json#cd2b36e8
+platform/framework/hooks/hooks.json#cfecfb3d
+platform/framework/hooks/hooks.json#d4a0a9d5
+platform/framework/hooks/hooks.json#de1000cd
+platform/framework/hooks/hooks.json#de69d631
+platform/framework/hooks/hooks.json#fab625e3
+platform/framework/hooks/hooks.json#fb4228ab
 platform/framework/schemas/automation-registry.schema.json#5440f2c5
 platform/framework/schemas/deployment-contract.schema.json#6408b098
 platform/framework/schemas/email-capture/allocation-request.schema.json#8e7d904d

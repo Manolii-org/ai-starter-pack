@@ -245,6 +245,13 @@ def check_hidden_child_repos_make_a_parent() -> None:
         landed = _run(probe, parent, {"CLAUDE_PROJECT_DIR": str(parent)})
     if landed != "<skipped>":
         fail("hidden-child-repos", f"expected the probe to skip, landed in {landed}")
+    # Every non-`.`/`..` name shape must count: `..x` is matched only by `..?*`.
+    with tempfile.TemporaryDirectory() as td:
+        parent = Path(td).resolve()
+        _init_repo(parent / "..repo")
+        landed = _run(probe, parent, {"CLAUDE_PROJECT_DIR": str(parent)})
+    if landed != "<skipped>":
+        fail("double-dot-child-repos", f"expected the probe to skip, landed in {landed}")
 
 
 def check_repo_with_nested_repos_is_still_honoured() -> None:

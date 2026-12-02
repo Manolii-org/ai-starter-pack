@@ -209,11 +209,13 @@ def build_hooks_config() -> dict:
     # final guard refuses it. Plain directories (no child repos) are unaffected.
     # A child counts only when git itself says it is a top level (CodeRabbit #383):
     # a stale or empty `vendor/.git` must not turn a plain project into a "parent"
-    # and silently skip every hook. Hidden children (`.name/`) are checked too, each
-    # candidate tested on its own so a missing glob cannot mask a real match.
+    # and silently skip every hook. The three globs `*/`, `.[!.]*/` and `..?*/`
+    # together match every child name except `.` and `..` (so hidden `.x` and
+    # `..x` children count too), each candidate tested on its own so a missing
+    # glob cannot mask a real match.
     CWD_PROBE = (
         '_mp() { [ "$(cd "$1" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
-        '!= "$(cd "$1" 2>/dev/null && pwd -P)" ] && { for _k in "$1"/*/ "$1"/.[!.]*/; do '
+        '!= "$(cd "$1" 2>/dev/null && pwd -P)" ] && { for _k in "$1"/*/ "$1"/.[!.]*/ "$1"/..?*/; do '
         '[ -e "$_k.git" ] && [ "$(cd "$_k" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" '
         '= "$(cd "$_k" 2>/dev/null && pwd -P)" ] && return 0; done; return 1; }; }; '
         '_R="${CLAUDE_PROJECT_DIR:-}"; '
