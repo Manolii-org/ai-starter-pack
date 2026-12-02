@@ -194,9 +194,21 @@ _exclude:
   - .github/workflows/codex-review-isolation-proof.yml
   - tests/codex_review_isolation_probe.py
   - tests/test_codex_review_isolation_probe.py
+  - tests/test_codex_automation_adapter.py
+  - tests/test_codex_automation_guest.py
+  - tests/test_codex_automation_patch.py
+  - tests/test_codex_automation_receipts.py
+  - tests/test_codex_automation_worker.py
+  - tests/test_codex_automation_hosted.py
+  # Pack-only: consumers call these reusables by pinned SHA, never a local copy.
+  - .github/workflows/codex-automation-request-reusable.yml
+  - .github/workflows/codex-automation-worker-reusable.yml
   # The pack's own leaf context manifest (master context governance); a rendered
   # instance must author its own, never inherit the template's identity.
   - /.ai/repo-context.yaml
+  # Pack estate policy. consumer_repository is this repo; a rendered consumer
+  # must commit its own admission file rather than inherit this one.
+  - /.ai/capabilities.json
   # Renovate preset: consumers extend it remotely via
   # "github>Manolii-org/ai-starter-pack" — copying it into a rendered repo
   # would shadow the shared preset with a stale local snapshot.
@@ -249,6 +261,11 @@ _exclude:
   # Template-repo-only test (needs copier.yml + .brand; also carries brand
   # literals in assertions that would trip the unbranded brand-leak scan)
   - tests/test_copier_render.py
+  # Pack-only runtime contract reads maintainer manifests and generated mirrors.
+  - tests/test_node_runtime_contract.py
+  # A native installation receipt belongs to the consumer's explicit resolver
+  # adoption. Never copy the maintainer's receipt into another repository.
+  - .ai/native-guidance-lock.json
   # Template-repo-only test: asserts on default.json and the maintainer-only
   # renovate.json, both excluded from rendered consumers.
   - tests/test_renovate_config.py
@@ -257,6 +274,7 @@ _exclude:
   # also carries its own skipif guard, so an instance that already has a copy
   # skips rather than fails.
   - tests/test_hydrate_assessment.py
+  - tests/test_assessment_sast_failure.py
   # Template-repo-only test: asserts on the pack root's .devin-plugin/plugin.json
   # meta-plugin, which is not rendered; shipping it aborts the instance's pytest
   # at collection.
@@ -271,6 +289,7 @@ _exclude:
   - tests/test_pack_plugin_parity.py
   # Same shape: asserts on plugin/ build artifacts that never render.
   - tests/test_watch_pr_subscribe_split.py
+  - tests/test_watch_pr_continuity.py
   # Build artifacts / caches
   - .ruff_cache
   - .ruff_cache/**
@@ -317,14 +336,38 @@ _exclude:
   - scripts/registry-lint.py
   - scripts/bootstrap-mirror.py
   - tests/test_registry.py
+  - tests/_registry_cases_*.py
   - tests/test_native_guidance.py
+  - tests/test_delivery_component_distribution.py
   - tests/test_session_terminal_callers.py
   - scripts/tests/test_agent_validation_layout.py
+  # Source-scope control qualification and the non-executing projection
+  # foundation are Pack-owned; portable consumers keep their existing recipe.
+  - scripts/tests/test_source_scope_boundary.py
+  - scripts/tests/test_source_projection.py
+  - scripts/lib/source_projection.py
+  # The reviewed source executor is an additive Linux Pack qualification only.
+  # Portable installations do not contain its OS/runtime adapter or tests.
+  - scripts/lib/source_executor.py
+  - scripts/tests/test_source_executor.py
+  - scripts/source-adapter-probe.py
+  - scripts/tests/test_source_adapter_probe.py
+  - docs/source-only-execution.md
+  # Native owner transport remains local to the public Pack.
+  - scripts/ci/native_owner_recipe.py
+  - .github/workflows/native-owner-recipe.yml
+  - docs/native-owner-recipe.md
+  - tests/test_native_owner_recipe.py
   # Release capability consumers use the portable action and their own product
   # qualification. These suites require the Pack-only registry/build machinery.
   - scripts/tests/test_release_manifest.py
   - scripts/tests/test_release_admission_git.py
+  - scripts/tests/test_release_vector.py
+  - scripts/tests/test_release_source_policy.py
+  - scripts/tests/fixtures/release-manifest.c435.py
+  - scripts/tests/test_release_validation_gate.py
   - scripts/tests/fixtures/release-manifest.v1.json
+  - scripts/tests/fixtures/release-manifest.v2.json
   - .github/workflows/registry-lint.yml
   # Pack-only contract caller (require_contract: true would fail legacy
   # instances whose instance-owned CLAUDE.md predates the anchored sections).
@@ -335,8 +378,15 @@ _exclude:
   # and the test that asserts on them. Consumers adopt via a caller of
   # workflow-security-reusable.yml and generate their own baseline.
   - .github/workflows/workflow-security.yml
+  # Pack-only source scan of distributed skills (scan once at the source);
+  # consumers fetch the gate at a pinned pack_ref when they need it. The
+  # matching test asserts on the excluded workflow and gate script, so a
+  # rendered consumer would fail at collection without excluding it too.
+  - .github/workflows/skill-scan.yml
+  - scripts/skill-scan-gate.py
   - config/zizmor-baseline.json
   - tests/test_workflow_security.py
+  - tests/test_security_assurance_reusables.py
   # Template-internal master content — present only in the master's
   # distribution copy (templates/ai-starter-pack/), declared TEMPLATE_ONLY in
   # scripts/check-pack-mirror-drift.py. Excluded so a render of the template
@@ -372,7 +422,12 @@ _exclude:
   - "{% if not codex_review %}.github/workflows/codex-security-diff-scan.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-worker.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-recovery.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-automation-request.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-automation-worker.yml{% endif %}"
+  - "{% if not codex_review %}scripts/ci/codex-automation-worker.json{% endif %}"
+  - "{% if not codex_review %}scripts/ci/codex-automation-runtime{% endif %}"
   - "{% if not codex_review %}tests/test_codex_review_workflows.py{% endif %}"
+  - "{% if not codex_review %}tests/test_codex_automation_request.py{% endif %}"
   # isolation_profile=strict: the maintainer's Doppler / LiteLLM / fleet-coupled files.
   - "{% if isolation_profile == 'strict' %}.github/workflows/setup-env-secret.yml{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/dependabot-manual-automerge.yml{% endif %}"
@@ -395,6 +450,7 @@ _exclude:
 # `copier update` (report §4 Lever A / ADR-0023 Decision 1).
 _skip_if_exists:
   - scripts/ci/codex-review-worker.json
+  - scripts/ci/codex-automation-worker.json
   - CLAUDE.md
   - config/agent-checks.json
   # QA framework owner config + host hook files a consumer may already own

@@ -1,56 +1,67 @@
-"""Autofix prefers a scoped GitHub App token and does not hide a broken App behind a PAT."""
-
-from __future__ import annotations
+"""A configured automation App can only issue publication credentials."""
 
 from pathlib import Path
 
+import pytest
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-PIN = "actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0"
-WORKFLOWS = (
-    ROOT / ".github/workflows/pr-autofix-loop.yml",
-    ROOT / ".github/workflows/pr-autofix-loop-reusable.yml",
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+PIN = "actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510"
+PRIVATE_KEY = "GH_AUTOMATION_APP_PRIVATE_KEY"
+
+
+def workflow(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text())
+
+
+@pytest.mark.parametrize(
+    ("variant", "existing_secret", "caller"),
+    [
+        ("standalone", "MN_GH_AUTOMATION_TOKEN", "pr-autofix-loop.yml"),
+        ("reusable", "GH_PAT", "pr-autofix-loop-reusable.yml"),
+    ],
 )
+def test_app_mint_runs_only_for_an_admitted_repository_publication(
+    variant, existing_secret, caller,
+):
+    execution = workflow("pr-autofix-execution-reusable.yml")
+    call = execution.get("on", execution.get(True))["workflow_call"]
+    assert call["secrets"][PRIVATE_KEY]["required"] is False
+    publisher = execution["jobs"][f"{variant}_publisher"]
+    editor = execution["jobs"][f"{variant}_editor"]
+    steps = publisher["steps"]
+    ids = [step.get("id") for step in steps]
+    assert ids.count("github-app") == 1
+    custody_index, mint_index, publish_index = map(ids.index, ("custody_publish", "github-app", "publish"))
+    assert custody_index < mint_index < publish_index
+    mint, publish = steps[mint_index], steps[publish_index]
 
+    assert PIN == mint["uses"]
+    admission = publish["env"]["PUBLICATION_ADMITTED"].removeprefix("${{").removesuffix("}}").strip()
+    assert " ".join(mint["if"].split()) == (
+        "vars.GH_AUTOMATION_APP_ID != '' && github.event.repository.name != '' "
+        "&& format('{0}/{1}', github.repository_owner, github.event.repository.name) == github.repository "
+        f"&& {' '.join(admission.split())}"
+    )
+    assert mint["with"] == {
+        "app-id": "${{ vars.GH_AUTOMATION_APP_ID }}",
+        "private-key": "${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}",
+        "owner": "${{ github.repository_owner }}",
+        "repositories": "${{ github.event.repository.name }}",
+        "permission-contents": "write",
+    }
+    assert PRIVATE_KEY not in yaml.safe_dump(editor)
+    assert "actions/create-github-app-token@" not in yaml.safe_dump(editor)
+    assert PRIVATE_KEY not in yaml.safe_dump(publish)
+    assert workflow(caller)["jobs"]["autofix"]["secrets"][PRIVATE_KEY] == (
+        "${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}"
+    )
 
-def _mint_steps(spec: dict) -> list[dict]:
-    found = []
-    for job in spec["jobs"].values():
-        for step in job.get("steps") or []:
-            if step.get("id") == "github-app":
-                found.append(step)
-    return found
-
-
-def test_mint_step_fails_closed_and_is_pinned() -> None:
-    for workflow in WORKFLOWS:
-        text = workflow.read_text(encoding="utf-8")
-        spec = yaml.safe_load(text)
-        steps = _mint_steps(spec)
-        assert steps, workflow.name
-        assert PIN in text
-        for step in steps:
-            assert step.get("continue-on-error") is not True
-            assert step["uses"] == PIN.split(" # ", 1)[0]
-            assert "vars.GH_AUTOMATION_APP_ID != ''" in step["if"]
-            if workflow.name == "pr-autofix-loop.yml":
-                assert step["if"].startswith("steps.lock.outputs.go == 'true' && ")
-            assert step["with"]["private-key"] == "${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}"
-            assert step["with"]["repositories"] == "${{ github.event.repository.name }}"
-            assert step["with"]["permission-contents"] == "write"
-        if workflow.name == "pr-autofix-loop-reusable.yml":
-            call = (spec.get("on") or spec.get(True) or {})["workflow_call"]
-            assert "GH_AUTOMATION_APP_PRIVATE_KEY" in call["secrets"]
-            assert call["secrets"]["GH_AUTOMATION_APP_PRIVATE_KEY"]["required"] is False
-
-
-def test_token_expressions_prefer_the_app_then_the_existing_secret() -> None:
-    loop = (ROOT / ".github/workflows/pr-autofix-loop.yml").read_text(encoding="utf-8")
-    reusable = (ROOT / ".github/workflows/pr-autofix-loop-reusable.yml").read_text(encoding="utf-8")
-    preferred = "steps.github-app.outputs.token || secrets.MN_GH_AUTOMATION_TOKEN || secrets.GITHUB_TOKEN"
-    assert loop.count(preferred) == 2
-    assert "secrets.GH_PAT || github.token" in reusable
-    assert reusable.index("steps.github-app.outputs.token") < reusable.index("secrets.GH_PAT || github.token")
-    assert "secrets.GH_PAT || secrets.GITHUB_TOKEN" in reusable
-    assert "Neither GH_AUTOMATION_APP_ID nor MN_GH_AUTOMATION_TOKEN" in loop
+    # A missing App token reaches the existing held-publication receipt path.
+    # The original writer is eligible only when no App is configured.
+    assert mint["continue-on-error"] is True
+    assert publish["env"]["PUBLISH_TOKEN"] == (
+        "${{ steps.github-app.outputs.token || "
+        f"(vars.GH_AUTOMATION_APP_ID == '' && secrets.{existing_secret}) || '' }}}}"
+    )
