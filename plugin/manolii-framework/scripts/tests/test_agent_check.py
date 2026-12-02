@@ -3207,6 +3207,24 @@ class SurfaceTests(unittest.TestCase):
             self.assertEqual(module.main(args), 0)
             self.assertEqual(ignore.read_text(), original)
 
+    def test_sync_treats_only_gits_line_endings_as_rule_boundaries(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                           env=load("agent-check").git_environment())
+            (root / "docs").mkdir()
+            (root / "docs/agent-validation.md").write_text("Current policy\n")
+            ignore = root / ".gitignore"
+            original = f"# Owner comment\r{module.STATE_DIRECTORY}\n".encode()
+            ignore.write_bytes(original)
+            args = ["--repo-root", str(root)]
+            self.assertFalse(module.owner_ignores_state(root))
+            self.assertEqual(module.main(args), 0)
+            self.assertTrue(ignore.read_bytes().startswith(original))
+            self.assertTrue(module.owner_ignores_state(root))
+            self.assertEqual(module.main(args + ["--check"]), 0)
+
     def test_other_claude_links_still_refuse_entire_write_batch(self):
         module = load("sync-agent-validation")
         for kind in ("other-local", "external", "linked-primary", "dangling", "linked-parent"):
