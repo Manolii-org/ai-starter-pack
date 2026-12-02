@@ -7,11 +7,34 @@ are preserved. Run --check in an existing CI job, never a new solo micro-job.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 BEGIN = "<!-- agent-validation:begin -->"
 END = "<!-- agent-validation:end -->"
+STATE_DIRECTORY = ".ai/agent-checks/"
+
+
+def owner_ignores_state(root: Path) -> bool:
+    """Use the winning repository rule, without local or global excludes."""
+    if not (root / ".git").exists():
+        return False
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1")
+    directory = STATE_DIRECTORY.encode()
+    result = subprocess.run(
+        ["git", "-c", f"core.excludesFile={os.devnull}", "check-ignore", "-v", "-z", "--no-index", "--stdin"],
+        cwd=root, env=env, input=directory + b"\0", capture_output=True, timeout=15,
+    )
+    if result.returncode == 1:
+        return False
+    fields = result.stdout.split(b"\0")
+    if result.returncode != 0 or len(fields) != 5 or fields[3] != directory:
+        raise ValueError("could not determine the repository ignore rule for local validation state")
+    return fields[0] in {b".gitignore", b".ai/.gitignore"} and not fields[2].startswith(b"!")
 
 
 def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
@@ -64,16 +87,19 @@ def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
             else:
                 new = block + "\n\n" + old
         result[path] = new.rstrip() + "\n"
-    ignore = root / ".gitignore"
-    if ignore.is_symlink() or ignore.resolve() != ignore:
-        raise ValueError("linked .gitignore")
-    text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
-    if not {".ai/agent-checks/", "/.ai/agent-checks/"}.intersection(text.splitlines()):
-        nested_ignore = root / ".ai/.gitignore"
-        nested_rules = (nested_ignore.read_text(encoding="utf-8").splitlines()
-                        if nested_ignore.resolve() == nested_ignore and nested_ignore.is_file() else [])
-        if not {"agent-checks/", "/agent-checks/"}.intersection(nested_rules):
-            result[ignore] = text.rstrip() + "\n\n# Local agent validation receipts and dependency state\n.ai/agent-checks/\n"
+    ignore, nested_ignore = root / ".gitignore", root / ".ai/.gitignore"
+    for path in (ignore, nested_ignore):
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError(f"linked {path.relative_to(root)}")
+    if not owner_ignores_state(root):
+        # The deepest existing file wins when the owner has conflicting rules.
+        if nested_ignore.is_file():
+            ignore = nested_ignore
+        rule = STATE_DIRECTORY if ignore.parent == root else "/agent-checks/"
+        previous = ignore.read_bytes().decode("utf-8") if ignore.is_file() else ""
+        if (root / ".git").exists() or previous.splitlines()[-1:] != [rule]:
+            ending = "" if not previous or previous.endswith("\n") else "\n"
+            result[ignore] = previous + ending + "\n# Local agent validation receipts and dependency state\n" + rule + "\n"
     return result
 
 
@@ -95,7 +121,7 @@ def main(argv=None) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(planned[path], encoding="utf-8")
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"AGENT-VALIDATION-BLOCKED: {exc}", file=sys.stderr)
         return 2
 
