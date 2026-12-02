@@ -143,6 +143,31 @@ def test_existing_anchored_ignore_is_preserved(producers, consumer):
     assert root_ignore.read_text() == content
 
 
+@pytest.mark.parametrize("nested", (False, True))
+def test_legacy_install_repairs_overridden_receipt_ignore(producers, consumer, nested):
+    source = producers["source"][0]
+    root_ignore = consumer / ".gitignore"
+    nested_ignore = consumer / ".ai/.gitignore"
+    root_ignore.write_text("node_modules/\n/.ai/agent-checks/\n")
+    (consumer / ".claude/skills").unlink()
+    (consumer / ".cursor/skills").unlink()
+    if nested:
+        ignore, negation = nested_ignore, "!/agent-checks/\n"
+    else:
+        nested_ignore.unlink()
+        ignore, negation = root_ignore, "!/.ai/agent-checks/\n"
+    previous = ignore.read_text() + negation
+    ignore.write_text(previous)
+    commit(consumer, "owner rules with a later negation")
+
+    install = invoke(source, consumer, layout=False)
+    assert install.returncode == 0, install.stderr
+    assert ignore.read_text().startswith(previous)
+    assert git(consumer, "check-ignore", ".ai/agent-checks/probe") == b".ai/agent-checks/probe"
+    check = invoke(source, consumer, "--check", layout=False)
+    assert check.returncode == 0, check.stdout + check.stderr
+
+
 def test_layout_owns_its_tracked_path(producers, consumer):
     layout_path = consumer / "docs/agent-validation.md"
     layout_path.parent.mkdir()
