@@ -604,13 +604,12 @@ def validate_provenance(value: dict, root: Path):
     relative_name(owner["path"])
     if not isinstance(record["aliases"], dict) or set(record["aliases"]) != set(ALIASES):
         raise ValueError("malformed alias provenance")
+    raw = b"../.github/skills"
+    # Ask Git for its blob identity and verify the alias contents with SHA-256.
+    oid = local_git(root, "hash-object", "--stdin", input_data=raw).decode().strip()
+    expected_alias = {"mode": "120000", "blob": oid, "target": raw.decode(), "sha256": digest(raw)}
     for alias, entry in record["aliases"].items():
-        raw = b"../.github/skills"
-        # Git owns its object-format compatibility; content integrity also
-        # binds SHA-256 below. Hash raw link bytes without filters or writes.
-        oid = local_git(root, "hash-object", "--no-filters", "--stdin",
-                        input_data=raw).decode().strip()
-        if entry != {"mode": "120000", "blob": oid, "target": raw.decode(), "sha256": digest(raw)}:
+        if entry != expected_alias:
             raise ValueError(f"malformed alias provenance: {alias}")
     expected = {name: {"canonical": str(destination(Path("/"), name, True)).removeprefix("/"),
                        "sha256": value["files"][name]} for name in FILES}
