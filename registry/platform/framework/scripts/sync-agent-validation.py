@@ -68,7 +68,14 @@ def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
     if ignore.is_symlink() or ignore.resolve() != ignore:
         raise ValueError("linked .gitignore")
     text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
-    if not {".ai/agent-checks/", "/.ai/agent-checks/"}.intersection(text.splitlines()):
+    ignore_lines = text.splitlines()
+    # Git's last-matching-rule wins; a later negation re-enables the directory
+    # even when an anchored ignore line precedes it, so the policy must not
+    # silently slip past this gate.
+    if (({".ai/agent-checks/", "/.ai/agent-checks/"} & set(ignore_lines))
+            and ({"!.ai/agent-checks/", "!/.ai/agent-checks/"} & set(ignore_lines))):
+        raise ValueError("anchored .ai/agent-checks/ ignore rule is negated by a later matching rule")
+    if not {".ai/agent-checks/", "/.ai/agent-checks/"}.intersection(ignore_lines):
         nested_ignore = root / ".ai/.gitignore"
         nested_rules = (nested_ignore.read_text(encoding="utf-8").splitlines()
                         if nested_ignore.resolve() == nested_ignore and nested_ignore.is_file() else [])

@@ -3,7 +3,7 @@
   "source": "ai-starter-pack",
   "files": {
     "scripts/agent-check.py": "bce11c1139c5aeaa1f300dc9d3df8e73b2a9393d85526689aef4ac545bf3dc61",
-    "scripts/sync-agent-validation.py": "78611188412f6230ca410a60f6f400b3185bfaa73ffe5e6745f3a5a2d26fe1e6",
+    "scripts/sync-agent-validation.py": "9a939b804c1ece07ca5308df3f31eca307fea04e6cfe17eacb6479946f463022",
     "scripts/install-agent-validation.py": "09be5f2f0bf9bc109a3fb505bb7707364cf46af6dd99e605c06e9ad159421010",
     "scripts/tests/test_agent_check.py": "05a69fd2d58a8eff058b2eee1937ff3aee940f58cd20d8c9c8b3c87475b48f56",
     "docs/agent-validation.md": "cf67d745cccb3425e9ec3321dbfd6e4060d2837691d3449893f7d8375ef44bdc",
