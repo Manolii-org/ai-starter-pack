@@ -668,9 +668,10 @@ claim is present. Never change provider just to resume a blocked native owner.
 
 `activation` remains the legacy execution-file signal, not successful handling. Additive
 `publication` and `published_sha` outputs report verified controller publication.
-The editor uses read-only code credentials; optional `GH_PAT` is available only
-to the trusted publisher. Without it, local repair can proceed and unpublished
-Git objects are retained for seven days, but publication remains unfinished.
+The editor uses read-only code credentials. Publication requires a token minted
+by the configured App, or `GH_PAT` when the App is unset. Without an eligible
+publication token, the publisher retains Git objects for seven days and reports
+`publication_credential_unavailable`.
 New-head CI/review/merge and the parent outcome require separate verification.
 See [custody and publication](../../docs/pr-autofix-loop-policy.md). The public
 caller delegates to `pr-autofix-execution-reusable.yml` at the same framework
@@ -683,8 +684,7 @@ An owner can set `GH_AUTOMATION_APP_ID` and supply the matching
 `GH_AUTOMATION_APP_PRIVATE_KEY` to opt in to a repository-scoped publisher.
 The publisher mints one installation token after its admission checks and
 requests only Contents write permission. A mint failure holds publication
-and keeps the candidate with its owner. With the App unset, the existing
-publication credential supplies the writer identity.
+and keeps the candidate with its owner. An App-only caller can omit `GH_PAT`.
 
 **Optional `workflow_run`:** The reusable supports `workflow_run` triggers to retry
 failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail).
@@ -759,9 +759,7 @@ inputs that the action ignored, so Autofix never ran — after upgrading it
 pushes `[autofix]` commits and spends tokens. A dispatched agent step that
 produces no `execution_file` fails the job; skips (loop-break, budget,
 `skip-ai-review`, bot actors other than the relay, actors without write
-access) stay green. `GH_PAT` is optional; without it the trusted publisher
-does not push, retains unpublished Git objects, and reports
-`publication_credential_unavailable`.
+access) stay green.
 
 **Model (lean by default).** The agent always runs with an explicit model:
 the reusable's `model` input, or the standalone's repository variable
