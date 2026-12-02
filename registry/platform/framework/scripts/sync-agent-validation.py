@@ -17,7 +17,8 @@ END = "<!-- agent-validation:end -->"
 def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
     policy = (policy if policy is not None else (root / "docs/agent-validation.md").read_text(encoding="utf-8")).strip()
     block = f"{BEGIN}\n\n{policy}\n\n{END}"
-    claude = Path("CLAUDE.md") if (root / "CLAUDE.md").is_file() else Path(".claude/CLAUDE.md")
+    root_claude = root / "CLAUDE.md"
+    claude = Path("CLAUDE.md") if root_claude.is_file() and not root_claude.is_symlink() else Path(".claude/CLAUDE.md")
     claude_paths = [claude]
     for rel in (Path("CLAUDE.md"), Path(".claude/CLAUDE.md")):
         path = root / rel
@@ -55,7 +56,7 @@ def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
             if rel.suffix == ".mdc" and not old:
                 old = "---\ndescription: Shared local validation and economical CI\nalwaysApply: true\n---\n"
             if old.startswith("---\n"):
-                boundary = old.find("\n---\n", 4)
+                boundary = old.find("\n---\n", 3)
                 if boundary < 0:
                     raise ValueError(f"unterminated frontmatter: {rel}")
                 boundary += 5
@@ -67,8 +68,12 @@ def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
     if ignore.is_symlink() or ignore.resolve() != ignore:
         raise ValueError("linked .gitignore")
     text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
-    if ".ai/agent-checks/" not in text.splitlines():
-        result[ignore] = text.rstrip() + "\n\n# Local agent validation receipts and dependency state\n.ai/agent-checks/\n"
+    if not {".ai/agent-checks/", "/.ai/agent-checks/"}.intersection(text.splitlines()):
+        nested_ignore = root / ".ai/.gitignore"
+        nested_rules = (nested_ignore.read_text(encoding="utf-8").splitlines()
+                        if nested_ignore.resolve() == nested_ignore and nested_ignore.is_file() else [])
+        if not {"agent-checks/", "/agent-checks/"}.intersection(nested_rules):
+            result[ignore] = text.rstrip() + "\n\n# Local agent validation receipts and dependency state\n.ai/agent-checks/\n"
     return result
 
 
