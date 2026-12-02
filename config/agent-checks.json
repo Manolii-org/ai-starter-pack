@@ -353,7 +353,7 @@
           "pytest",
           "-q",
           "tests/test_release_tag_namespaces.py",
-          "tests/test_hydrate_assessment.py::test_pack_ref_input_exists_and_defaults_to_major_alias",
+          "tests/test_hydrate_assessment.py::test_pack_ref_defaults_to_the_workflow_commit_when_hydration_is_needed",
           "tests/test_workflow_security.py::test_documented_callers_pin_pack_ref_to_the_uses_sha",
           "tests/test_renovate_config.py",
           "scripts/tests/test_lint_workflow_outcomes.py"
