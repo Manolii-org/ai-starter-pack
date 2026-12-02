@@ -276,6 +276,8 @@ def prepare_scheduled_login(policy: dict, home: Path, token: str, workload: str)
     admitted = False
     try:
         _, snapshot = _prepare_access_only(assignment, home, token, SCHEDULED_WORKLOAD_SECONDS[workload])
+        if _assignment(repository.lower(), workload, policy, workflow) != assignment:
+            raise ProfileError("profile_assignment_changed")
         admitted = True
         return snapshot
     finally:
