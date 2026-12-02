@@ -194,6 +194,16 @@ exactly like v1.25.0.
 
 ### Fixed
 
+- **Plugin hooks no longer write `.ai/` state into a multi-repo parent.** A
+  Claude Code session attached to several repos exports `CLAUDE_PROJECT_DIR`
+  as their parent (e.g. `/home/user`). The hook root probe accepted it because
+  it exists, and the `$HOME` guard never fired (web `HOME` is `/root`). The
+  probe now skips a directory that is not a git top level yet holds child
+  repos, falls through to a single `.ai/hook-root` sibling, and otherwise
+  refuses to run. A child counts only when git confirms it is a repository
+  (a stale `vendor/.git` does not make a parent) and hidden (`.x`, `..x`) children are
+  checked. Plain directories and repos with nested repos are unaffected
+  (`scripts/tests/test_plugin_hook_cwd_probe.py`, 19 cases).
 - **Autofix no longer fails on a proxy without `tier-2-agentic-pro`.**
   v1.25.0 made `tier-2-agentic-pro` the proxy default, but only proxies
   deployed from the v1.25.0 template serve that alias. With no model set,
