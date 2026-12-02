@@ -2641,6 +2641,151 @@ class AgentCheckTests(unittest.TestCase):
         stored = "".join(p.read_text() for p in state.rglob("*.json"))
         self.assertNotIn("MODE=", stored)
 
+    def test_declared_workspace_dotenv_appearance_invalidates_a_cached_pass(self):
+        with open(self.root / ".gitignore", "a") as stream:
+            stream.write(".env.local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore workspace dotenv")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        check = self.config["checks"][0]
+        check["dotenv_directories"] = ["apps/web"]
+        check["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; assert not Path('apps/web/.env.local').exists()"]]
+        self.save_config()
+        self.run_check()
+        self.run_check()
+        self.assertTrue(self.receipt()["cached"])
+
+        dotenv = workspace / ".env.local"
+        dotenv.write_text("SYNTHETIC_WORKSPACE_MODE=invalid\n")
+        self.run_check(expected=1)
+        self.assertFalse(self.receipt()["cached"])
+        state = self.root / ".ai/agent-checks"
+        stored = "".join(path.read_text() for path in state.rglob("*.json"))
+        self.assertNotIn("SYNTHETIC_WORKSPACE_MODE", stored)
+
+    def test_environment_can_declare_dotenv_directories(self):
+        runner = load("agent-check")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        (workspace / ".env.local").write_text("MODE=fixture\n")
+        plan = {"checks": [], "environments": [{"dotenv_directories": ["apps/web"]}]}
+        self.assertIn("apps/web/.env.local", runner.dotenv_identity(self.root, plan, b"k" * 32))
+
+    def test_declared_dotenv_directories_must_be_repository_relative(self):
+        runner = load("agent-check")
+        for invalid in ("apps/web", [str(self.root)], ["../outside"], ["apps/../web"]):
+            with self.subTest(invalid=invalid):
+                self.config["checks"][0]["dotenv_directories"] = invalid
+                self.save_config()
+                with self.assertRaisesRegex(ValueError, "dotenv_directories"):
+                    runner.config_for(self.root)
+
+    def test_environment_digest_binds_declared_workspace_dotenv(self):
+        runner = load("agent-check")
+        with open(self.root / ".gitignore", "a") as stream:
+            stream.write(".env.local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore workspace dotenv")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        (workspace / ".env.local").write_text("SYNTHETIC_DIGEST_MODE=initial\n")
+        environment = {"id": "first", "ready_paths": ["node_modules"],
+                       "dotenv_directories": ["apps/web"],
+                       "commands": [[sys.executable, "-c", "pass"]]}
+        environment_no_dotenv = {"id": "first", "ready_paths": ["node_modules"],
+                                 "commands": [[sys.executable, "-c", "pass"]]}
+        declared_before = runner.environment_digest(
+            self.root, environment, {"platform": "fixture"}, b"k" * 32, {})
+        legacy_before = runner.environment_digest(
+            self.root, environment_no_dotenv, {"platform": "fixture"}, b"k" * 32, {})
+        (workspace / ".env.local").write_text("SYNTHETIC_DIGEST_MODE=changed\n")
+        # A change in a declared workspace dotenv must invalidate the digest.
+        self.assertNotEqual(declared_before, runner.environment_digest(
+            self.root, environment, {"platform": "fixture"}, b"k" * 32, {}))
+        # Environments without dotenv_directories stay byte-stable across
+        # workspace edits so their saved receipts remain comparable.
+        self.assertEqual(legacy_before, runner.environment_digest(
+            self.root, environment_no_dotenv, {"platform": "fixture"}, b"k" * 32, {}))
+
+    def test_declared_workspace_dotenv_invalidates_a_reused_environment(self):
+        setup = ("from pathlib import Path; p=Path('node_modules'); p.mkdir(exist_ok=True); "
+                 "c=p/'installs'; c.write_text(c.read_text()+'1' if c.exists() else '1')")
+        with open(self.root / ".gitignore", "a") as stream:
+            stream.write(".env.local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore workspace dotenv")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        (workspace / ".env.local").write_text("SYNTHETIC_SETUP_MODE=initial\n")
+        self.config["environments"] = [{
+            "id": "dependencies", "ready_paths": ["node_modules"],
+            "dotenv_directories": ["apps/web"], "commands": [[sys.executable, "-c", setup]]}]
+        self.config["checks"][0]["environment"] = "dependencies"
+        self.save_config()
+        env = ascii_environment()
+        self.run_check("--provision", env=env)
+        self.run_check("--provision", env=env)
+        self.assertTrue(self.receipt()["cached"])
+        self.assertEqual((self.root / "node_modules/installs").read_text(), "1")
+        (workspace / ".env.local").write_text("SYNTHETIC_SETUP_MODE=changed\n")
+        self.run_check("--provision", env=env)
+        self.assertFalse(self.receipt()["cached"])
+        self.assertEqual((self.root / "node_modules/installs").read_text(), "11")
+        state = self.root / ".ai/agent-checks"
+        stored = "".join(path.read_text() for path in state.rglob("*.json"))
+        self.assertNotIn("SYNTHETIC_SETUP_MODE", stored)
+
+    def test_declared_workspace_dotenv_change_reprovisions_setup(self):
+        with open(self.root / ".gitignore", "a") as stream:
+            stream.write(".env.local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore setup dotenv")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        dotenv = workspace / ".env.local"
+        dotenv.write_text("MODE=first\n")
+        self.config["environments"] = [{
+            "id": "setup",
+            "dotenv_directories": ["apps/web"],
+            "ready_paths": ["node_modules/setup-output"],
+            "commands": [[sys.executable, "-c", "from pathlib import Path; "
+                "output = Path('node_modules/setup-output'); output.parent.mkdir(exist_ok=True); "
+                "output.write_bytes(Path('apps/web/.env.local').read_bytes())"]],
+        }]
+        check = self.config["checks"][0]
+        check["environment"] = "setup"
+        check["commands"] = [[sys.executable, "-c", "from pathlib import Path; "
+            "assert Path('node_modules/setup-output').read_bytes() == Path('apps/web/.env.local').read_bytes()"]]
+        self.save_config()
+        self.run_check("--provision")
+        self.run_check("--provision")
+        self.assertTrue(self.receipt()["cached"])
+
+        dotenv.write_text("MODE=second\n")
+        self.run_check("--provision")
+        self.assertFalse(self.receipt()["cached"])
+        self.assertEqual((self.root / "node_modules/setup-output").read_bytes(), dotenv.read_bytes())
+
+        runner = load("agent-check")
+        scan = runner.dotenv_identity
+
+        def change_after_setup(root, plan, key):
+            if plan["checks"]:
+                dotenv.write_text("MODE=third\n")
+            return scan(root, plan, key)
+
+        with mock.patch.object(runner, "dotenv_identity", side_effect=change_after_setup):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provision"]), 1)
+        results = {item["id"]: item["status"] for item in self.receipt()["results"]}
+        self.assertEqual(results["context-stability"], "failed")
+        self.assertNotIn("test", results)
+
     def test_unreadable_or_directory_dotenv_binds_state_without_blocking(self):
         runner = load("agent-check")
         plan = {"checks": [], "environments": []}
