@@ -97,7 +97,7 @@ def outputs(root: Path, policy: str | None = None) -> dict[Path, str]:
             ignore = nested_ignore
         rule = STATE_DIRECTORY if ignore.parent == root else "/agent-checks/"
         previous = ignore.read_bytes().decode("utf-8") if ignore.is_file() else ""
-        if (root / ".git").exists() or previous.splitlines()[-1:] != [rule]:
+        if previous.splitlines()[-1:] != [rule]:
             ending = "" if not previous or previous.endswith("\n") else "\n"
             result[ignore] = previous + ending + "\n# Local agent validation receipts and dependency state\n" + rule + "\n"
     return result

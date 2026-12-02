@@ -3187,6 +3187,26 @@ class SurfaceTests(unittest.TestCase):
             self.assertTrue(proposed[primary].startswith("---\n---\n\n" + module.BEGIN))
             self.assertIn("Owner text.", proposed[primary])
 
+    def test_sync_keeps_one_state_rule_when_a_local_exclude_ignores_the_parent(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                           env=load("agent-check").git_environment())
+            (root / ".git/info/exclude").write_text(".ai/\n")
+            (root / "docs").mkdir()
+            (root / "docs/agent-validation.md").write_text("Current policy\n")
+            args = ["--repo-root", str(root)]
+            self.assertFalse(module.owner_ignores_state(root))
+            self.assertEqual(module.main(args), 0)
+            ignore = root / ".gitignore"
+            original = ignore.read_text()
+            self.assertEqual(original.splitlines()[-1], module.STATE_DIRECTORY)
+            self.assertFalse(module.owner_ignores_state(root))
+            self.assertEqual(module.main(args + ["--check"]), 0)
+            self.assertEqual(module.main(args), 0)
+            self.assertEqual(ignore.read_text(), original)
+
     def test_other_claude_links_still_refuse_entire_write_batch(self):
         module = load("sync-agent-validation")
         for kind in ("other-local", "external", "linked-primary", "dangling", "linked-parent"):

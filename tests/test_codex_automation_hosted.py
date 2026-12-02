@@ -184,6 +184,28 @@ def test_scheduled_admission_removes_the_copy_on_refusal(monkeypatch, tmp_path, 
     assert not (home / "auth.json").exists()
 
 
+def test_scheduled_admission_rechecks_expiry_after_the_probe(monkeypatch, tmp_path, scheduled_workflow):
+    workload, value = scheduled_workflow
+    consent_expiry = value["consent"]["expires_at"]
+    now = consent_expiry - 1
+    monkeypatch.setattr(hosted.time, "time", lambda: now)
+    monkeypatch.setattr(hosted, "_request", FakeDoppler(login()))
+    home = tmp_path / "codex"
+
+    def probe(path, *, refresh):
+        nonlocal now
+        assert path == home and refresh is False
+        assert (path / "auth.json").is_file()
+        now = consent_expiry
+        return {}, {}
+
+    monkeypatch.setattr(profiles, "account_probe", probe)
+    monkeypatch.setattr(profiles, "capacity", lambda account, limits, assignment: {})
+    with pytest.raises(profiles.ProfileError, match="consent_unavailable"):
+        hosted.prepare_scheduled_login(value, home, "dp.st.fixture", workload)
+    assert not (home / "auth.json").exists()
+
+
 @pytest.fixture
 def two_accounts(monkeypatch, tmp_path, controller):
     value = backup_policy()
