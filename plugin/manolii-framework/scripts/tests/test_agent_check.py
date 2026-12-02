@@ -233,6 +233,8 @@ class AgentCheckTests(unittest.TestCase):
         self.git("config", "core.autocrlf", "true")
         self.assertNotIn("module", json.loads(self.run_check("--plan").stdout)["paths"])
         self.run_check()
+        self.assertFalse(self.receipt()["cache_reusable"])
+        self.assertNotIn("AGENT-CHECK-CACHED", self.run_check().stdout)
         replacement = self.git("rev-parse", "HEAD").decode().strip()
         self.git("update-index", "--cacheinfo", "160000," + replacement + ",module")
         self.assertIn("module", json.loads(self.run_check("--plan").stdout)["paths"])
@@ -423,8 +425,7 @@ class AgentCheckTests(unittest.TestCase):
     def test_git_reads_are_bounded_and_timeout_revokes_old_evidence(self):
         runner = load("agent-check")
         calls = []
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True,
-                              check=True).stdout
+        head = self.git("rev-parse", "HEAD")
         def bounded(command, **kwargs):
             calls.append(command)
             self.assertGreater(kwargs["timeout"], 0)
@@ -581,10 +582,45 @@ class AgentCheckTests(unittest.TestCase):
         self.assertIn("src/value.py", json.loads(self.run_check("--plan").stdout)["paths"])
         self.run_check(expected=1)
 
-    def test_ignored_executable_mode_is_not_an_extra_changed_path(self):
+    @unittest.skipIf(os.name == "nt", "requires observable Unix execute bits")
+    def test_git_ignored_executable_change_still_selects_its_owner(self):
         self.git("config", "core.fileMode", "false")
         (self.root / "src/value.py").chmod(0o755)
-        self.assertNotIn("src/value.py", json.loads(self.run_check("--plan").stdout)["paths"])
+        self.assertIn("src/value.py", json.loads(self.run_check("--plan").stdout)["paths"])
+
+    def test_linked_tracked_parent_is_refused(self):
+        src = self.root / "src"
+        src.rename(self.root / "local-source-copy")
+        src.symlink_to("local-source-copy", target_is_directory=True)
+        result = self.run_check("--plan", expected=2)
+        self.assertIn("linked tracked parent", result.stderr)
+
+    def test_late_plan_change_cannot_earn_a_candidate_receipt(self):
+        runner = load("agent-check")
+        original = runner.plan_for
+
+        def plan_then_edit(*args, **kwargs):
+            plan = original(*args, **kwargs)
+            self.change_source()
+            return plan
+
+        with mock.patch.object(runner, "plan_for", side_effect=plan_then_edit):
+            self.assertEqual(runner.main(["--repo-root", str(self.root)]), 1)
+        results = {row["id"]: row["status"] for row in self.receipt()["results"]}
+        self.assertEqual(results["input-stability"], "failed")
+        self.assertNotIn("test", results)
+
+    def test_bad_candidate_cache_is_replaced_by_fresh_checks(self):
+        self.change_source()
+        self.run_check()
+        cache = self.root / ".ai/agent-checks/cache" / f"{self.receipt()['digest']}.json"
+        for data in ("{", "[]"):
+            with self.subTest(data=data):
+                cache.write_text(data)
+                result = self.run_check()
+                self.assertIn("invalid candidate cache", result.stdout)
+                self.assertFalse(self.receipt()["cached"])
+                self.assertEqual(json.loads(cache.read_text())["outcome"], "passed")
 
     def test_legacy_crlf_checkout_and_canonical_lf_edit_are_distinct_inputs(self):
         self.config["checks"][0]["commands"] = [[sys.executable, "-c",
@@ -2674,6 +2710,40 @@ class AgentCheckTests(unittest.TestCase):
         plan = {"checks": [], "environments": [{"dotenv_directories": ["apps/web"]}]}
         self.assertIn("apps/web/.env.local", runner.dotenv_identity(self.root, plan, b"k" * 32))
 
+    def test_unknown_dotenv_keeps_other_setup_observations(self):
+        runner = load("agent-check")
+        workspace = self.root / "apps/web"
+        workspace.mkdir(parents=True)
+        known = workspace / ".env.a"
+        known.write_text("MODE=one\n")
+        (workspace / ".env.z").write_text("large" * 100)
+        environment = {"id": "setup", "dotenv_directories": ["apps/web"]}
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 32):
+            first = runner.environment_digest(self.root, environment, {}, b"k" * 32, {})
+            known.write_text("MODE=two\n")
+            second = runner.environment_digest(self.root, environment, {}, b"k" * 32, {})
+        self.assertFalse(first.reusable)
+        self.assertFalse(second.reusable)
+        self.assertNotEqual(first.digest, second.digest)
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd, "requires descriptor-relative opening")
+    def test_dotenv_refuses_a_mismatched_file_descriptor_before_payload_read(self):
+        runner = load("agent-check")
+        expected = self.root / ".env.local"
+        expected.write_text("MODE=fixture\n")
+        unrelated = self.root / "other-fixture.txt"
+        unrelated.write_text("Unrelated fixture\n")
+        descriptor = os.open(unrelated, os.O_RDONLY)
+        real_read = os.read
+
+        def verify_read(opened, limit):
+            self.assertNotEqual(opened, descriptor)
+            return real_read(opened, limit)
+
+        with mock.patch.object(runner, "open_resolved_dotenv_file", return_value=descriptor), \
+             mock.patch.object(runner.os, "read", side_effect=verify_read):
+            self.assertIsNone(runner.dotenv_bytes(expected))
+
     def test_declared_dotenv_directories_must_be_repository_relative(self):
         runner = load("agent-check")
         for invalid in ("apps/web", [str(self.root)], ["../outside"], ["apps/../web"]):
@@ -2796,7 +2866,7 @@ class AgentCheckTests(unittest.TestCase):
         self.assertNotEqual(first, runner.dotenv_identity(self.root, plan, b"k" * 32))
         secret = self.root / ".env.local"
         secret.write_text("X=1")
-        real_open = Path.open
+        real_open = runner.open_resolved_dotenv_file
         opened = []
 
         def deny_secret(path, *args, **kwargs):
@@ -2805,7 +2875,7 @@ class AgentCheckTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", autospec=True, side_effect=deny_secret):
+        with mock.patch.object(runner, "open_resolved_dotenv_file", side_effect=deny_secret):
             identity = runner.dotenv_identity(self.root, plan, b"k" * 32)
         self.assertTrue(opened, "the unreadable fallback was not exercised")
         self.assertIn(".env.local", identity)
@@ -2849,7 +2919,7 @@ class AgentCheckTests(unittest.TestCase):
         plan = {"checks": [], "environments": []}
         secret = self.root / ".env.local"
         secret.write_text("X=1")
-        real_open = Path.open
+        real_open = runner.open_resolved_dotenv_file
         opened = []
 
         def deny_secret(path, *args, **kwargs):
@@ -2858,7 +2928,7 @@ class AgentCheckTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", autospec=True, side_effect=deny_secret):
+        with mock.patch.object(runner, "open_resolved_dotenv_file", side_effect=deny_secret):
             first = runner.dotenv_identity(self.root, plan, b"k" * 32)
             replacement = self.root / ".env.local.new"
             replacement.write_text("X=2")
@@ -3102,6 +3172,20 @@ class SurfaceTests(unittest.TestCase):
             self.assertEqual(os.readlink(alias), "../CLAUDE.md")
             self.assertIn("Owner prose", primary.read_text())
             self.assertEqual(installer.main(["--repo-root", str(root), "--check"]), 0)
+
+    def test_reverse_claude_alias_keeps_empty_frontmatter(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            primary = root / ".claude/CLAUDE.md"
+            primary.parent.mkdir()
+            primary.write_text("---\n---\nOwner text.\n")
+            alias = root / "CLAUDE.md"
+            alias.symlink_to(".claude/CLAUDE.md")
+            proposed = module.outputs(root, "Current policy")
+            self.assertNotIn(alias, proposed)
+            self.assertTrue(proposed[primary].startswith("---\n---\n\n" + module.BEGIN))
+            self.assertIn("Owner text.", proposed[primary])
 
     def test_other_claude_links_still_refuse_entire_write_batch(self):
         module = load("sync-agent-validation")

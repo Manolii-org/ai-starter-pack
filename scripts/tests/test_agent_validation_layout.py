@@ -115,6 +115,103 @@ def imported(source):
     return module
 
 
+def test_local_git_reads_refuse_network_protocols(tmp_path, monkeypatch):
+    module = imported(ROOT)
+    calls = []
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "https")
+
+    def observe(command, **kwargs):
+        calls.append(command)
+        assert "protocol.allow=never" in command
+        assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+        assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
+        return b"fixture\n"
+
+    monkeypatch.setattr(module.subprocess, "check_output", observe)
+    assert module.local_git(tmp_path, "rev-parse", "HEAD") == b"fixture\n"
+    assert len(calls) == 1
+
+
+def test_existing_anchored_ignore_is_preserved(producers, consumer):
+    root_ignore = consumer / ".gitignore"
+    content = "node_modules/\n/.ai/agent-checks/\n"
+    root_ignore.write_text(content)
+    (consumer / ".ai/.gitignore").unlink()
+    commit(consumer, "existing root ignore")
+    result = invoke(producers["source"][0], consumer)
+    assert result.returncode == 0, result.stderr
+    assert root_ignore.read_text() == content
+
+
+@pytest.mark.parametrize("nested", (False, True))
+def test_legacy_install_repairs_overridden_receipt_ignore(producers, consumer, nested):
+    source = producers["source"][0]
+    root_ignore = consumer / ".gitignore"
+    nested_ignore = consumer / ".ai/.gitignore"
+    root_ignore.write_text("node_modules/\n/.ai/agent-checks/\n")
+    (consumer / ".claude/skills").unlink()
+    (consumer / ".cursor/skills").unlink()
+    if nested:
+        ignore, negation = nested_ignore, "!/agent-checks/\n"
+    else:
+        nested_ignore.unlink()
+        ignore, negation = root_ignore, "!/.ai/agent-checks/\n"
+    previous = ignore.read_text() + negation
+    ignore.write_text(previous)
+    commit(consumer, "owner rules with a later negation")
+
+    install = invoke(source, consumer, layout=False)
+    assert install.returncode == 0, install.stderr
+    assert ignore.read_text().startswith(previous)
+    assert git(consumer, "check-ignore", ".ai/agent-checks/probe") == b".ai/agent-checks/probe"
+    check = invoke(source, consumer, "--check", layout=False)
+    assert check.returncode == 0, check.stdout + check.stderr
+
+
+def test_layout_owns_its_tracked_path(producers, consumer):
+    layout_path = consumer / "docs/agent-validation.md"
+    layout_path.parent.mkdir()
+    (consumer / LAYOUT_NAME).rename(layout_path)
+    commit(consumer, "layout at a managed path")
+    before = snapshot(consumer)
+    result = invoke(producers["source"][0], consumer, "--layout", "docs/agent-validation.md", layout=False)
+    assert result.returncode == 2
+    assert "overlaps the tracked owner layout" in result.stderr
+    assert snapshot(consumer) == before
+
+
+def test_legacy_install_repairs_byte_identical_entrypoint_mode(producers, consumer):
+    source = producers["source"][0]
+    (consumer / ".claude/skills").unlink()
+    target = consumer / "scripts/agent-check.py"
+    target.parent.mkdir()
+    target.write_bytes((source / "scripts/agent-check.py").read_bytes())
+    target.chmod(0o644)
+    check = invoke(source, consumer, "--check", layout=False)
+    assert check.returncode == 1, check.stderr
+    assert "STALE scripts/agent-check.py" in check.stdout
+    install = invoke(source, consumer, layout=False)
+    assert install.returncode == 0, install.stderr
+    assert target.stat().st_mode & 0o777 == 0o755
+
+
+def test_legacy_install_rechecks_approved_branch_before_writes(producers, consumer, monkeypatch, capsys):
+    module = imported(producers["source"][0])
+    (consumer / ".claude/skills").unlink()
+    original = module.local_git
+
+    def observe(root, *args, **kwargs):
+        if root == consumer and args == ("branch", "--show-current"):
+            return b"other-branch\n"
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(module, "local_git", observe)
+    before = snapshot(consumer)
+    assert module.main(["--repo-root", str(consumer)]) == 2
+    assert "task branch changed during installation" in capsys.readouterr().err
+    assert snapshot(consumer) == before
+
+
 def test_module_loader_uses_snapshot_even_with_valid_disk_bytecode(tmp_path):
     module = imported(ROOT)
     path = tmp_path / "bundled.py"
@@ -1263,7 +1360,9 @@ def test_completed_rename_error_keeps_published_output_mode(
     assert not list(root.glob(".agent-validation-*"))
     assert plan.completed == []
     report = capsys.readouterr().err.split("AGENT-VALIDATION-RECOVERY: ", 1)[1]
-    assert json.loads(report)["reason"] == str(primary)
+    details = json.loads(report)
+    assert details["reason"] == str(primary)
+    assert details["in_flight"] == "owner.txt"
 
 
 @pytest.mark.parametrize("replacement", ["link", "regular"])
