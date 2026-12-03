@@ -1015,6 +1015,21 @@ class AgentCheckTests(unittest.TestCase):
         self.assertIn("staged paths differ from the working files", blocked.stderr)
         self.assertFalse((self.root / ".ai/agent-checks/receipt.json").exists())
 
+    def test_staged_file_to_directory_transition_matches_worktree(self):
+        original = self.root / "src/value.py"
+        previous = original.read_bytes()
+        original.unlink()
+        original.mkdir()
+        (original / "part.py").write_bytes(previous)
+        self.git("add", "-A", "src")
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+        self.assertEqual(plan["paths"], ["src/value.py", "src/value.py/part.py"])
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; assert Path('src/value.py/part.py').is_file()"]]
+        self.save_config()
+        self.run_check()
+
     def test_python3_launcher_change_cannot_reuse_same_version(self):
         if os.name == "nt":
             self.skipTest("fixture uses an executable script launcher")

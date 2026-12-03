@@ -1055,7 +1055,10 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
             index[os.fsdecode(raw_name)] = (mode, identity)
         for name in sorted(staged):
             if name not in index:
-                matches_working = not os.path.lexists(root / name)
+                path = root / name
+                # A directory can occupy a deleted file's name after a valid
+                # file-to-directory transition. A file or link still disagrees.
+                matches_working = not os.path.lexists(path) or (not path.is_symlink() and path.is_dir())
             else:
                 actual = working.get(name)
                 # An uninitialized Gitlink may have no working directory.
