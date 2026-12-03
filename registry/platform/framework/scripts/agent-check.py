@@ -670,10 +670,16 @@ def require_git_side_inputs(root: Path) -> None:
     for path in paths:
         selected = path if path.is_absolute() else root / path
         try:
+            resolved = _source_scope_resolved_path(selected)
             declared = (_source_scope_roots(selected.parent)[1]
-                        or _source_scope_roots(_source_scope_resolved_path(selected).parent)[1])
+                        or _source_scope_roots(resolved.parent)[1])
+            if not declared and resolved.exists():
+                declared = (source_scope_declared(selected.parent)
+                            or (resolved.parent != selected.parent and source_scope_declared(resolved.parent)))
         except FileNotFoundError:
             continue
+        except SourceScopeError:
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise _source_scope_failure(error) from None
         if declared:

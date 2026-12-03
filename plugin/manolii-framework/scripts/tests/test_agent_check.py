@@ -142,20 +142,28 @@ class AgentCheckTests(unittest.TestCase):
         self.assertTrue(self.receipt()["cached"])
 
     def test_side_input_link_respects_target_ownership(self):
-        with tempfile.TemporaryDirectory() as directory:
-            scratch = Path(directory)
-            owner = scratch / "owner"
-            declaration = owner / ".ai/source-scope-policy.json"
-            declaration.parent.mkdir(parents=True)
-            declaration.touch()
-            target = owner / "attributes"
-            target.touch()
-            linked = scratch / "attributes"
-            linked.symlink_to(target)
-            self.git("config", "core.attributesFile", str(linked))
-            runner = load("agent-check")
-            with self.assertRaisesRegex(runner.SourceScopeError, "Git side input lies in a declared owner"):
-                runner.require_git_side_inputs(self.root)
+        for committed_only in (False, True):
+            with self.subTest(committed_only=committed_only), tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                owner = scratch / "owner"
+                declaration = owner / ".ai/source-scope-policy.json"
+                declaration.parent.mkdir(parents=True)
+                declaration.touch()
+                target = owner / "attributes"
+                target.touch()
+                linked = scratch / "attributes"
+                linked.symlink_to(target)
+                self.git("config", "core.attributesFile", str(linked))
+                runner = load("agent-check")
+                if committed_only:
+                    for arguments in (("init", "-q"), ("add", "."),
+                                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                       "commit", "-qm", "fixture declaration")):
+                        subprocess.run(["git", *arguments], cwd=owner, env=runner.git_environment(),
+                                       check=True, capture_output=True)
+                    declaration.unlink()
+                with self.assertRaisesRegex(runner.SourceScopeError, "Git side input lies in a declared owner"):
+                    runner.require_git_side_inputs(self.root)
 
     def test_clean_filter_cannot_hide_a_failing_working_file(self):
         driver = self.root / ".git/clean-source"
