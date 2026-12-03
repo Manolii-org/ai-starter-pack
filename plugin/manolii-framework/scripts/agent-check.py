@@ -670,9 +670,16 @@ def require_git_side_inputs(root: Path) -> None:
     for path in paths:
         selected = path if path.is_absolute() else root / path
         try:
-            declared = _source_scope_roots(selected.parent)[1]
+            resolved = _source_scope_resolved_path(selected)
+            declared = (_source_scope_roots(selected.parent)[1]
+                        or _source_scope_roots(resolved.parent)[1])
+            if not declared and resolved.exists():
+                declared = (source_scope_declared(selected.parent)
+                            or (resolved.parent != selected.parent and source_scope_declared(resolved.parent)))
         except FileNotFoundError:
             continue
+        except SourceScopeError:
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise _source_scope_failure(error) from None
         if declared:
@@ -965,6 +972,8 @@ def config_for(root: Path) -> dict:
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
             if not isinstance(item.get("paths", ["*"]), list):
                 raise ValueError(f"{identifier}: paths must be an array")
+            if "cache" in item and (kind != "checks" or not isinstance(item["cache"], bool)):
+                raise ValueError(f"{identifier}: cache must be a boolean on a check")
             dotenv_dirs = item.get("dotenv_directories", [])
             if not isinstance(dotenv_dirs, list) or any(
                 not isinstance(directory, str) or Path(directory).is_absolute()
@@ -1750,7 +1759,10 @@ def main(argv=None) -> int:
             raise ValueError(f"ignore {STATE}/ in .gitignore before executing")
         key = private_cache_key(root)
         index_entries = git(root, "ls-files", "--stage", "-z").split(b"\0")
-        cache_reusable = not before["symlinks"] and not any(entry.startswith(b"160000 ") for entry in index_entries)
+        # Checks against live services must run even when local inputs match.
+        cache_reusable = (all(check.get("cache", True) for check in plan["checks"])
+                          and not before["symlinks"]
+                          and not any(entry.startswith(b"160000 ") for entry in index_entries))
         results = []
         provisioned = []
         reused_environments = []
@@ -1927,10 +1939,11 @@ def main(argv=None) -> int:
                     (state / "environments" / f"environment-{sha(encoded(identifier))}.json").unlink(missing_ok=True)
             current_ready_identities = {
                 item["id"]: ready_identity(root, item, key=key) for item in plan["environments"]}
+            incomplete = {item["id"] for item in plan["environments"] if missing_ready_paths(root, item)}
             dependency_statuses = []
             for identifier, previous in ready_identities.items():
                 current = current_ready_identities[identifier]
-                comparison = readiness_status(previous, current)
+                comparison = "failed" if identifier in incomplete else readiness_status(previous, current)
                 dependency_statuses.append(comparison)
                 if comparison != "passed" or current is None:
                     # No setup receipt may outlive a changed or unqualified

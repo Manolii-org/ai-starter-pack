@@ -119,6 +119,52 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check()
         self.assertTrue(self.receipt()["cached"])
 
+    def test_noncacheable_check_reobserves_live_state(self):
+        probe = self.root / ".ai/agent-checks/live-state"
+        probe.parent.mkdir(parents=True)
+        probe.write_text("available")
+        self.config["checks"][0].update(cache=False, commands=[[sys.executable, "-c",
+            "from pathlib import Path; assert Path('.ai/agent-checks/live-state').read_text() == 'available'"]])
+        self.save_config()
+        self.run_check()
+        self.assertFalse(self.receipt()["cache_reusable"])
+        probe.write_text("unavailable")
+        result = self.run_check(expected=1)
+        self.assertIn("AGENT-CHECK test:", result.stdout)
+        self.assertFalse(self.receipt()["cached"])
+
+    def test_unselected_noncacheable_check_does_not_block_other_cache_hits(self):
+        self.config["checks"].append({"id": "live", "paths": ["remote/*"], "cache": False,
+                                      "commands": [[sys.executable, "-c", "raise AssertionError()"]]})
+        self.save_config()
+        self.run_check()
+        self.run_check()
+        self.assertTrue(self.receipt()["cached"])
+
+    def test_side_input_link_respects_target_ownership(self):
+        for committed_only in (False, True):
+            with self.subTest(committed_only=committed_only), tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                owner = scratch / "owner"
+                declaration = owner / ".ai/source-scope-policy.json"
+                declaration.parent.mkdir(parents=True)
+                declaration.touch()
+                target = owner / "attributes"
+                target.touch()
+                linked = scratch / "attributes"
+                linked.symlink_to(target)
+                self.git("config", "core.attributesFile", str(linked))
+                runner = load("agent-check")
+                if committed_only:
+                    for arguments in (("init", "-q"), ("add", "."),
+                                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                       "commit", "-qm", "fixture declaration")):
+                        subprocess.run(["git", *arguments], cwd=owner, env=runner.git_environment(),
+                                       check=True, capture_output=True)
+                    declaration.unlink()
+                with self.assertRaisesRegex(runner.SourceScopeError, "Git side input lies in a declared owner"):
+                    runner.require_git_side_inputs(self.root)
+
     def test_clean_filter_cannot_hide_a_failing_working_file(self):
         driver = self.root / ".git/clean-source"
         driver.write_text("#!" + sys.executable + "\nimport sys\nbody=sys.stdin.read()\n"
@@ -2180,6 +2226,19 @@ class AgentCheckTests(unittest.TestCase):
                 self.assertFalse(self.receipt()["cache_reusable"])
         self.assertEqual((self.root / "node_modules/installs").read_text(), "11")
 
+    def test_missing_ready_path_fails_even_when_identity_is_unknown(self):
+        runner = load("agent-check")
+        self._dependency_environment()
+        self.config["environments"][0]["ready_paths"].append("node_modules/tool/bin.js")
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; Path('node_modules/tool/bin.js').unlink()"]]
+        self.save_config()
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 0):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provision"]), 1)
+        results = {row["id"]: row["status"] for row in self.receipt()["results"]}
+        self.assertEqual(results["dependency-stability"], "failed")
+        self.assertFalse(list((self.root / ".ai/agent-checks/environments").glob("*.json")))
+
     def test_known_dependency_change_is_not_hidden_by_another_unknown_postscan(self):
         runner = load("agent-check")
         self._interacting_dependency_environments()
@@ -3110,6 +3169,7 @@ class SurfaceTests(unittest.TestCase):
     def test_installer_rejects_malformed_checks_and_paths_without_writes_or_traceback(self):
         cases = [None, {}, "checks", [None], ["check"], [{"paths": None}],
                  [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}],
+                 [{"commands": [["example"]], "cache": "false"}],
                  [{"id": "test"}], *[[{"id": "test", "commands": value}]
                                      for value in ([], "check", [[""]], [[]], ["check"])]]
         for checks in cases:

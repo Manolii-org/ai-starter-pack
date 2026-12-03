@@ -763,6 +763,8 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
                    for check in config["checks"])):
         raise ValueError("owner recipe checks must be objects with paths arrays of strings")
     for check in config["checks"]:
+        if "cache" in check and not isinstance(check["cache"], bool):
+            raise ValueError("owner recipe cache must be a boolean on a check")
         commands = check.get("commands")
         if not isinstance(commands, list) or not commands or any(
             not isinstance(command, list) or not command
