@@ -76,6 +76,13 @@
 
 ### Changed
 
+- Assessment hydration, UI smoke, E2E failure classification and integration
+  admission default their pack checkout to the exact reusable workflow commit.
+  Explicit refs still work. A missing revision skips the optional E2E
+  classifier and fails the jobs that require a pack checkout. Jev shadow
+  receipts still require an explicit release tag. Published tags remain
+  immutable and existing aliases retain their current commit.
+
 - Playwright and reusable secret-scan default to Node 24. `ci-reusable` already
   defaulted to 24. Explicit `node_version` overrides remain supported, including
   Node 22 while it is maintained. This default change requires the v2 release

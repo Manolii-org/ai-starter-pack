@@ -126,11 +126,10 @@ on:
       pack_ref:
         type: string
         required: false
-        default: v1
+        default: ''
         description: >-
-          Ref of Manolii-org/ai-starter-pack to load the failure classifier
-          from. Callers on an immutable pin should pass the same tag — the
-          pack cannot discover its own ref.
+          Override the pack revision that provides the failure classifier.
+          Defaults to the commit of this reusable workflow.
       classify_results:
         type: string
         required: false
@@ -328,13 +327,27 @@ jobs:
 
       # Advisory: never changes the job conclusion (continue-on-error + the
       # action itself exits 0). A pack_ref without the action just skips it.
-      - name: Checkout pack failure classifier
+      - name: Resolve pack revision
+        id: pack
         if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
+        run: |
+          if [[ -z "$PACK_REF" || "$PACK_REF" == *[[:space:]]* ]]; then
+            echo "::warning::Playwright failure classification skipped because the pack revision could not be resolved."
+            exit 1
+          fi
+          printf 'ref=%s\n' "$PACK_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pack failure classifier
+        if: ${{ always() && steps.pack.outcome == 'success' }}
         continue-on-error: true
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           repository: Manolii-org/ai-starter-pack
-          ref: ${{ inputs.pack_ref }}
+          ref: ${{ steps.pack.outputs.ref }}
           path: .manolii-pack-classifier
           persist-credentials: false
           sparse-checkout: |
@@ -360,7 +373,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Classify Playwright failures
-        if: ${{ always() }}
+        if: ${{ always() && steps.pack.outcome == 'success' }}
         id: classify
         continue-on-error: true
         uses: ./.manolii-pack-classifier/.github/actions/classify-playwright-failures

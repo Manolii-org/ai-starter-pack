@@ -24,8 +24,8 @@ on:
         required: true
       pack_ref:
         type: string
-        default: v1
-        description: Full release commit SHA matching the uses pin; v1 is retained only for legacy reader compatibility.
+        default: ''
+        description: Pack ref for the admission engine. Defaults to this reusable workflow's exact commit.
       evidence_bundle_json:
         type: string
         default: '[]'
@@ -65,11 +65,23 @@ jobs:
           ref: ${{ inputs.head_sha }}
           persist-credentials: false
 
+      - name: Resolve pack revision
+        id: pack
+        shell: bash
+        env:
+          PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
+        run: |
+          if [[ -z "$PACK_REF" || "$PACK_REF" == *[[:space:]]* ]]; then
+            echo "::error::Could not resolve a valid pack commit. Pass pack_ref as a commit SHA or release tag."
+            exit 1
+          fi
+          printf 'ref=%s\n' "$PACK_REF" >> "$GITHUB_OUTPUT"
+
       - name: Hydrate admission engine from the pinned pack
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: Manolii-org/ai-starter-pack
-          ref: ${{ inputs.pack_ref }}
+          ref: ${{ steps.pack.outputs.ref }}
           path: .integration-admission-pack
           sparse-checkout: scripts/ci/integration_admission.py
           sparse-checkout-cone-mode: false

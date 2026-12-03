@@ -330,11 +330,14 @@ def _reusables_with_mutable_pack_ref_default() -> set[str]:
 
 
 def test_documented_callers_pin_pack_ref_to_the_uses_sha():
-    """A SHA-pinned `uses:` still runs mutable pack code when `pack_ref` is left
-    at its `v1` default, so every documented caller must set both to one SHA."""
+    """Documented examples must keep an explicit pack ref on the uses commit."""
     import re as _re
     mutable = _reusables_with_mutable_pack_ref_default()
-    assert {"pr-assessment-reusable", "ui-smoke-reusable"} <= mutable
+    anchored = {
+        "pr-assessment-reusable", "ui-smoke-reusable",
+        "e2e-playwright-reusable", "integration-admission-reusable",
+    }
+    assert anchored.isdisjoint(mutable)
     doc = (ROOT / ".github/workflows/REUSABLE-WORKFLOWS.md").read_text()
     blocks = _re.findall(r"```ya?ml\n(.*?)```", doc, flags=_re.S)
     checked = 0
@@ -343,7 +346,7 @@ def test_documented_callers_pin_pack_ref_to_the_uses_sha():
                 r"uses: [Mm]anolii-org/ai-starter-pack/\.github/workflows/"
                 r"([a-z0-9-]+)\.yml@([0-9a-f]{40})", block):
             name, sha = m.groups()
-            if name not in mutable:
+            if name not in anchored | mutable:
                 continue
             checked += 1
             assert _re.search(rf"pack_ref:\s*['\"]?{sha}\b", block), (

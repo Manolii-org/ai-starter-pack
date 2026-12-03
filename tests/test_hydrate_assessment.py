@@ -112,7 +112,7 @@ def test_runner_jobs_hydrate(job: str) -> None:
         step = next(s for s in steps if s.get("name") == name)
         assert step["env"]["ASSESSMENT_EVENT"] == "${{ github.event_name }}"
         if name == "Hydrate assessment runtime":
-            assert step["env"]["PACK_REF"] == "${{ inputs.pack_ref }}"
+            assert step["env"]["PACK_REF"] == "${{ steps.pack.outputs.ref }}"
 
 
 def test_sast_job_is_not_hydrated() -> None:
@@ -163,12 +163,16 @@ def test_pack_checkout_is_conditional() -> None:
     assert checkout.get("if") == "steps.hydrate_probe.outputs.needed == 'true'"
 
 
-def test_pack_ref_input_exists_and_defaults_to_major_alias() -> None:
+def test_pack_ref_defaults_to_the_workflow_commit_when_hydration_is_needed() -> None:
     inputs = _workflow()[True]["workflow_call"]["inputs"]
-    assert "pack_ref" in inputs
-    # Preserve the existing reader default; release publication no longer
-    # changes it. New/adopted callers supply the same full SHA as their uses pin.
-    assert inputs["pack_ref"]["default"] == "v1"
+    assert inputs["pack_ref"]["default"] == ""
+    for job in RUNNER_JOBS:
+        steps = _workflow()["jobs"][job]["steps"]
+        resolve = next(step for step in steps if step.get("id") == "pack")
+        checkout = next(step for step in steps if step.get("name") == "Check out pack for hydration")
+        assert resolve["if"] == checkout["if"] == "steps.hydrate_probe.outputs.needed == 'true'"
+        assert resolve["env"]["PACK_REF"] == "${{ inputs.pack_ref || job.workflow_sha }}"
+        assert checkout["with"]["ref"] == "${{ steps.pack.outputs.ref }}"
     release = yaml.safe_load((REPO_ROOT / ".github/workflows/release-tag.yml").read_text())
     assert [step["name"] for step in release["jobs"]["tag"]["steps"]] == [
         "Validate tag format", "Create tag ref"

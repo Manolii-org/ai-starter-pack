@@ -66,10 +66,10 @@ on:
       pack_ref:
         type: string
         required: false
-        default: v1
+        default: ''
         description: >-
-          Ref of Manolii-org/ai-starter-pack to load ui-smoke.mjs from.
-          Callers on an immutable pin should pass the same tag.
+          Override the pack revision that provides ui-smoke.mjs. Default:
+          the commit of this reusable workflow.
       playwright_version:
         type: string
         required: false
@@ -136,11 +136,23 @@ jobs:
           sparse-checkout: ${{ inputs.config_path }}
           sparse-checkout-cone-mode: false
 
+      - name: Resolve pack revision
+        id: pack
+        shell: bash
+        env:
+          PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
+        run: |
+          if [[ -z "$PACK_REF" || "$PACK_REF" == *[[:space:]]* ]]; then
+            echo "::error::Could not resolve a valid pack commit. Pass pack_ref as a commit SHA or release tag."
+            exit 1
+          fi
+          printf 'ref=%s\n' "$PACK_REF" >> "$GITHUB_OUTPUT"
+
       - name: Checkout pack ui-smoke
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           repository: Manolii-org/ai-starter-pack
-          ref: ${{ inputs.pack_ref }}
+          ref: ${{ steps.pack.outputs.ref }}
           path: .manolii-pack-qa
           persist-credentials: false
           sparse-checkout: scripts/qa/ui-smoke.mjs
