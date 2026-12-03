@@ -670,7 +670,8 @@ def require_git_side_inputs(root: Path) -> None:
     for path in paths:
         selected = path if path.is_absolute() else root / path
         try:
-            declared = _source_scope_roots(selected.parent)[1]
+            declared = (_source_scope_roots(selected.parent)[1]
+                        or _source_scope_roots(_source_scope_resolved_path(selected).parent)[1])
         except FileNotFoundError:
             continue
         except (OSError, ValueError, RuntimeError) as error:
@@ -1932,10 +1933,11 @@ def main(argv=None) -> int:
                     (state / "environments" / f"environment-{sha(encoded(identifier))}.json").unlink(missing_ok=True)
             current_ready_identities = {
                 item["id"]: ready_identity(root, item, key=key) for item in plan["environments"]}
+            incomplete = {item["id"] for item in plan["environments"] if missing_ready_paths(root, item)}
             dependency_statuses = []
             for identifier, previous in ready_identities.items():
                 current = current_ready_identities[identifier]
-                comparison = readiness_status(previous, current)
+                comparison = "failed" if identifier in incomplete else readiness_status(previous, current)
                 dependency_statuses.append(comparison)
                 if comparison != "passed" or current is None:
                     # No setup receipt may outlive a changed or unqualified

@@ -141,6 +141,22 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check()
         self.assertTrue(self.receipt()["cached"])
 
+    def test_side_input_link_respects_target_ownership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            owner = scratch / "owner"
+            declaration = owner / ".ai/source-scope-policy.json"
+            declaration.parent.mkdir(parents=True)
+            declaration.touch()
+            target = owner / "attributes"
+            target.touch()
+            linked = scratch / "attributes"
+            linked.symlink_to(target)
+            self.git("config", "core.attributesFile", str(linked))
+            runner = load("agent-check")
+            with self.assertRaisesRegex(runner.SourceScopeError, "Git side input lies in a declared owner"):
+                runner.require_git_side_inputs(self.root)
+
     def test_clean_filter_cannot_hide_a_failing_working_file(self):
         driver = self.root / ".git/clean-source"
         driver.write_text("#!" + sys.executable + "\nimport sys\nbody=sys.stdin.read()\n"
@@ -2201,6 +2217,19 @@ class AgentCheckTests(unittest.TestCase):
                 self.assertFalse(self.receipt()["cached"])
                 self.assertFalse(self.receipt()["cache_reusable"])
         self.assertEqual((self.root / "node_modules/installs").read_text(), "11")
+
+    def test_missing_ready_path_fails_even_when_identity_is_unknown(self):
+        runner = load("agent-check")
+        self._dependency_environment()
+        self.config["environments"][0]["ready_paths"].append("node_modules/tool/bin.js")
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; Path('node_modules/tool/bin.js').unlink()"]]
+        self.save_config()
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 0):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provision"]), 1)
+        results = {row["id"]: row["status"] for row in self.receipt()["results"]}
+        self.assertEqual(results["dependency-stability"], "failed")
+        self.assertFalse(list((self.root / ".ai/agent-checks/environments").glob("*.json")))
 
     def test_known_dependency_change_is_not_hidden_by_another_unknown_postscan(self):
         runner = load("agent-check")
