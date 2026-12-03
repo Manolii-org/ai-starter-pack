@@ -119,6 +119,28 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check()
         self.assertTrue(self.receipt()["cached"])
 
+    def test_noncacheable_check_reobserves_live_state(self):
+        probe = self.root / ".ai/agent-checks/live-state"
+        probe.parent.mkdir(parents=True)
+        probe.write_text("available")
+        self.config["checks"][0].update(cache=False, commands=[[sys.executable, "-c",
+            "from pathlib import Path; assert Path('.ai/agent-checks/live-state').read_text() == 'available'"]])
+        self.save_config()
+        self.run_check()
+        self.assertFalse(self.receipt()["cache_reusable"])
+        probe.write_text("unavailable")
+        result = self.run_check(expected=1)
+        self.assertIn("AGENT-CHECK test:", result.stdout)
+        self.assertFalse(self.receipt()["cached"])
+
+    def test_unselected_noncacheable_check_does_not_block_other_cache_hits(self):
+        self.config["checks"].append({"id": "live", "paths": ["remote/*"], "cache": False,
+                                      "commands": [[sys.executable, "-c", "raise AssertionError()"]]})
+        self.save_config()
+        self.run_check()
+        self.run_check()
+        self.assertTrue(self.receipt()["cached"])
+
     def test_clean_filter_cannot_hide_a_failing_working_file(self):
         driver = self.root / ".git/clean-source"
         driver.write_text("#!" + sys.executable + "\nimport sys\nbody=sys.stdin.read()\n"
@@ -3110,6 +3132,7 @@ class SurfaceTests(unittest.TestCase):
     def test_installer_rejects_malformed_checks_and_paths_without_writes_or_traceback(self):
         cases = [None, {}, "checks", [None], ["check"], [{"paths": None}],
                  [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}],
+                 [{"commands": [["example"]], "cache": "false"}],
                  [{"id": "test"}], *[[{"id": "test", "commands": value}]
                                      for value in ([], "check", [[""]], [[]], ["check"])]]
         for checks in cases:

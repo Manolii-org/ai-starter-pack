@@ -965,6 +965,8 @@ def config_for(root: Path) -> dict:
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
             if not isinstance(item.get("paths", ["*"]), list):
                 raise ValueError(f"{identifier}: paths must be an array")
+            if "cache" in item and (kind != "checks" or not isinstance(item["cache"], bool)):
+                raise ValueError(f"{identifier}: cache must be a boolean on a check")
             dotenv_dirs = item.get("dotenv_directories", [])
             if not isinstance(dotenv_dirs, list) or any(
                 not isinstance(directory, str) or Path(directory).is_absolute()
@@ -1750,7 +1752,10 @@ def main(argv=None) -> int:
             raise ValueError(f"ignore {STATE}/ in .gitignore before executing")
         key = private_cache_key(root)
         index_entries = git(root, "ls-files", "--stage", "-z").split(b"\0")
-        cache_reusable = not before["symlinks"] and not any(entry.startswith(b"160000 ") for entry in index_entries)
+        # Checks against live services must run even when local inputs match.
+        cache_reusable = (all(check.get("cache", True) for check in plan["checks"])
+                          and not before["symlinks"]
+                          and not any(entry.startswith(b"160000 ") for entry in index_entries))
         results = []
         provisioned = []
         reused_environments = []
