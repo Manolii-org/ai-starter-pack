@@ -8,6 +8,7 @@ just like package.json; never run a fork's configuration with privileged env.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import fnmatch
 import hashlib
 import hmac
@@ -21,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import NamedTuple
 
@@ -875,9 +877,16 @@ def raw_tracked_inputs(root: Path) -> dict:
         if path.is_symlink():
             mode, content = "120000", os.fsencode(os.readlink(path))
         elif path.is_file():
-            mode = "100755" if path.stat().st_mode & 0o100 else "100644"
+            named = path.lstat()
             require_routed_read(root, path)
-            content = path.read_bytes()
+            with os.fdopen(open_qualified_file(physical_root / name), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or directory_state(opened) != directory_state(named):
+                    raise ValueError(f"tracked input changed before read: {name}")
+                content = stream.read()
+                if directory_state(os.fstat(stream.fileno())) != directory_state(named):
+                    raise ValueError(f"tracked input changed during read: {name}")
+            mode = "100755" if opened.st_mode & 0o100 else "100644"
         else:
             # Git creates empty directories for uninitialized submodules. They
             # contain no working bytes; bind their stage-zero gitlink instead.
@@ -1542,14 +1551,14 @@ def file_digest(path: Path) -> str:
         return unreadable_state(path).hex()
 
 
-class UnqualifiedDotenvRead(ValueError):
-    """A dotenv payload could not be bound to its qualified file."""
+class UnqualifiedFileRead(ValueError):
+    """A payload could not be bound to its qualified file."""
 
 
-def open_resolved_dotenv_file(path: Path) -> int:
+def open_qualified_file(path: Path) -> int:
     if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
             or os.open not in os.supports_dir_fd):
-        raise UnqualifiedDotenvRead("no qualified dotenv descriptor reader")
+        raise UnqualifiedFileRead("no qualified file descriptor reader")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, flags)
     try:
@@ -1582,9 +1591,9 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
             require_content_path_scope(resolved)
             details = resolved.lstat()
         except (FileNotFoundError, RuntimeError):
-            raise UnqualifiedDotenvRead("dotenv route changed during qualification") from None
+            raise UnqualifiedFileRead("dotenv route changed during qualification") from None
         if not stat.S_ISREG(details.st_mode):
-            raise UnqualifiedDotenvRead("dotenv input is no longer a regular file")
+            raise UnqualifiedFileRead("dotenv input is no longer a regular file")
         if details.st_size > budget[1]:
             raise OverflowError("dotenv identity byte limit")
 
@@ -1601,23 +1610,23 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
 
         digest = hashlib.sha256()
         try:
-            descriptor = open_resolved_dotenv_file(resolved)
+            descriptor = open_qualified_file(resolved)
             try:
                 if observation(os.fstat(descriptor)) != expected or not route_matches():
-                    raise UnqualifiedDotenvRead("dotenv route changed before reading")
+                    raise UnqualifiedFileRead("dotenv route changed before reading")
                 while block := os.read(descriptor, min(1 << 20, budget[1] + 1)):
                     budget[1] -= len(block)
                     if budget[1] < 0:
                         raise OverflowError("dotenv identity byte limit")
                     digest.update(block)
                 if observation(os.fstat(descriptor)) != expected or not route_matches():
-                    raise UnqualifiedDotenvRead("dotenv route changed while reading")
+                    raise UnqualifiedFileRead("dotenv route changed while reading")
             finally:
                 os.close(descriptor)
             return digest.hexdigest()
         except OSError:
             if not route_matches():
-                raise UnqualifiedDotenvRead("dotenv route changed during descriptor access") from None
+                raise UnqualifiedFileRead("dotenv route changed during descriptor access") from None
             return unreadable_state(file).hex()
 
     try:
@@ -1668,7 +1677,7 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
                 else:
                     rows.append([relative, "other"])
         return b"directory\0" + encoded(sorted(rows))
-    except (OverflowError, UnqualifiedDotenvRead):
+    except (OverflowError, UnqualifiedFileRead):
         return None
     except OSError:
         return unreadable_state(path)
@@ -1677,9 +1686,17 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
 def write_json(path: Path, value: dict) -> None:
     require_content_path_scope(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_bytes(encoded(value) + b"\n")
-    temporary.replace(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".agent-check-", suffix=".tmp", dir=path.parent,
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(encoded(value) + b"\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def main(argv=None) -> int:

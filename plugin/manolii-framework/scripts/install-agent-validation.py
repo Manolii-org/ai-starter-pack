@@ -703,9 +703,17 @@ def build_plan(args):
     if explicit and not DIRFD_ATOMIC:
         raise ValueError("explicit layout requires no-follow directory-descriptor replacement support")
     requested_root = args.repo_root.absolute()
-    # Public reviewed runner code is read here, never an owner data file.
-    # Refuse before layout, recipes, owner prose or output materialization.
-    scope_runner = load_module("agent_check_scope", SOURCE / "scripts/agent-check.py")
+    # Use immutable source bytes in the explicit layout before reading owner
+    # data. A separately modified working copy can never run as the scope guard.
+    runner_path = SOURCE / "scripts/agent-check.py"
+    scope_data = None
+    if explicit and SOURCE != requested_root.resolve():
+        top = Path(local_git(SOURCE, "rev-parse", "--show-toplevel").decode("utf-8").strip())
+        commit = local_git(SOURCE, "rev-parse", "HEAD").decode("utf-8").strip()
+        relative = runner_path.relative_to(top).as_posix()
+        scope_data = local_git(top, "show", f"{commit}:{relative}")
+        tracked(top, relative, scope_data, ("100644", "100755"))
+    scope_runner = load_module("agent_check_scope", runner_path, scope_data)
     scope_runner.require_source_scope(requested_root)
     # Preserve the explicit layout's final-root alias rejection while allowing
     # ordinary ambient prefixes such as macOS /tmp. Never resolve away lexical
@@ -898,6 +906,16 @@ def main(argv=None) -> int:
                 print(f"RECOVERY {plan.journal.relative_to(plan.root)}")
             return int(args.check and bool(stale))
         plan.revalidate()
+
+        def owner_head():
+            try:
+                return local_git(plan.root, "rev-parse", "--verify", "--quiet", "HEAD").strip()
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != 1:
+                    raise
+                return b""  # Git reports an unborn branch as an unresolved HEAD.
+
+        approved_head = owner_head()
         approved_branch = require_task_branch(
             plan.root, config, owned, args.recipes is not None,
             plan.outputs[destination(plan.root, "scripts/agent-check.py", args.layout is not None)])
@@ -906,6 +924,8 @@ def main(argv=None) -> int:
             current = local_git(plan.root, "branch", "--show-current").decode("utf-8").strip()
             if current != approved_branch:
                 raise ValueError("task branch changed during installation")
+            if owner_head() != approved_head:
+                raise ValueError("task HEAD changed during installation")
 
         plan.validators.append(approved_branch_unchanged)
         if stale:
