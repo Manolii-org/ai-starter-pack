@@ -756,11 +756,8 @@ def inside(root: Path, value: str) -> Path:
 
 def require_unfiltered_tracked_inputs(root: Path, *, text_checkout_lf: bool = False) -> set[str]:
     """Reject Git metadata that can conceal raw working-file changes."""
-    require_source_scope(root)
-    require_git_side_inputs(root)
-    names = subprocess.run(["git", "ls-files", "-z"], cwd=root,
-                           env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
-    attributes = subprocess.run(["git", "check-attr", "--all", "-z", "--stdin"],
+    names = git(root, "ls-files", "-z")
+    attributes = subprocess.run(["git", "-c", "core.fsmonitor=false", "check-attr", "--all", "-z", "--stdin"],
                                 input=names, cwd=root, env=git_environment(),
                                 capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout.split(b"\0")
     if attributes[-1:] == [b""]:
@@ -770,8 +767,7 @@ def require_unfiltered_tracked_inputs(root: Path, *, text_checkout_lf: bool = Fa
     if any(attributes[i + 1] == b"filter" for i in range(0, len(attributes), 3)):
         raise ValueError("Git filter attributes are unsupported for local validation; "
                          "filtered working files need a raw-input validation adapter")
-    flagged = subprocess.run(["git", "ls-files", "-v", "-z"], cwd=root,
-                             env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
+    flagged = git(root, "ls-files", "-v", "-z")
     for entry in flagged.split(b"\0"):
         if not entry:
             continue
