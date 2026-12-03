@@ -253,6 +253,33 @@ def test_explicit_layout_loads_scope_runner_from_commit(producers, consumer, mon
     assert "source differs from its immutable commit: scripts/agent-check.py" in capsys.readouterr().err
 
 
+def test_explicit_layout_refuses_a_source_commit_changed_after_scope_probe(
+        producers, consumer, tmp_path, monkeypatch, capsys):
+    source = tmp_path / "separate-producer"
+    shutil.copytree(producers["source"][0], source)
+    module = imported(source)
+    original = module.load_module
+
+    def switch_after_probe(name, path, data=None):
+        loaded = original(name, path, data)
+        if name == "agent_check_scope":
+            probe = loaded.require_source_scope
+
+            def observe_then_switch(root):
+                probe(root)
+                (source / "docs/agent-validation.md").write_text("Another documented revision.\n")
+                commit(source, "Advance producer during scope probe")
+
+            loaded.require_source_scope = observe_then_switch
+        return loaded
+
+    monkeypatch.setattr(module, "load_module", switch_after_probe)
+    before = snapshot(consumer)
+    assert module.main(["--repo-root", str(consumer), "--layout", LAYOUT_NAME, "--check"]) == 2
+    assert "source commit changed after the scope probe" in capsys.readouterr().err
+    assert snapshot(consumer) == before
+
+
 def test_module_loader_uses_snapshot_even_with_valid_disk_bytecode(tmp_path):
     module = imported(ROOT)
     path = tmp_path / "bundled.py"

@@ -545,8 +545,10 @@ class AgentCheckTests(unittest.TestCase):
         plan = {"checks": [], "environments": []}
         large = self.root / ".env.large"
         large.write_bytes(b"synthetic-over-limit")
-        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 2), mock.patch.object(Path, "open", side_effect=AssertionError("oversized payload read")):
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 2), \
+                mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
             self.assertIsNone(runner.dotenv_identity(self.root, plan, b"k" * 32)[".env.large"])
+            opened.assert_not_called()
         self.change_source()
         with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 2), mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(runner.main(["--repo-root", str(self.root)]), 0)
@@ -562,18 +564,22 @@ class AgentCheckTests(unittest.TestCase):
         directory.mkdir()
         for name in ("one", "two", "three"):
             (directory / name).write_text("synthetic")
-        with mock.patch.object(runner, "READY_IDENTITY_MAX_ENTRIES", 2), mock.patch.object(Path, "open", side_effect=AssertionError("unbounded tree payload read")):
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_ENTRIES", 2), \
+                mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
             self.assertIn(None, runner.dotenv_identity(self.root, plan, b"k" * 32).values())
             self.assertIsNone(runner.dotenv_bytes(directory))
+            opened.assert_not_called()
         for path in directory.iterdir():
             path.unlink()
         directory.rmdir()
         (self.root / ".env.a").write_text("12")
         (self.root / ".env.b").write_text("34")
-        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 3):
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 3), \
+                mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
             result = runner.dotenv_identity(self.root, plan, b"k" * 32)
         self.assertIsInstance(result[".env.a"], str)
         self.assertIsNone(result[".env.b"])
+        opened.assert_called_once_with(self.root / ".env.a")
 
     def test_clean_crlf_checkout_does_not_select_unchanged_checks(self):
         path = self.clean_conversion_fixture("text eol=crlf")
@@ -1795,10 +1801,10 @@ class AgentCheckTests(unittest.TestCase):
                 else:
                     real_write = runner.write_json
 
-                    def fail_cache_write(path, value):
+                    def fail_cache_write(path, value, **kwargs):
                         if path.parent.name == "cache":
                             raise OSError("fixture cache write failure")
-                        real_write(path, value)
+                        return real_write(path, value, **kwargs)
 
                     with mock.patch.object(runner, "write_json", side_effect=fail_cache_write):
                         self.assertEqual(runner.main(["--repo-root", str(self.root), "--no-cache"]), 2)
@@ -1866,10 +1872,11 @@ class AgentCheckTests(unittest.TestCase):
                 mutate()
             return value
 
-        def write(path, value):
-            real_write(path, value)
+        def write(path, value, **kwargs):
+            published = real_write(path, value, **kwargs)
             if not reused and path.parent.name == "environments" and not changed:
                 mutate()
+            return published
 
         with mock.patch.object(runner, "ready_identity", side_effect=ready), \
                 mock.patch.object(runner, "write_json", side_effect=write):
@@ -2120,6 +2127,35 @@ class AgentCheckTests(unittest.TestCase):
                 self.assertFalse(any((self.root / ".ai/agent-checks/cache").glob("*.json")))
                 self.assertNotIn("AGENT-CHECK-CACHED", output.getvalue())
                 self.assert_failure_summary(SimpleNamespace(stdout=output.getvalue()))
+
+    def test_dependency_change_while_staging_candidate_cannot_publish_pass(self):
+        runner = load("agent-check")
+        self._dependency_environment()
+        self.change_source()
+        args = ["--repo-root", str(self.root), "--provision"]
+        real_temporary = runner.tempfile.NamedTemporaryFile
+        state = self.root / runner.STATE
+        for flags in ([], ["--no-cache"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(runner.main(args), 0)
+                changed = False
+
+                def stage(*pos, **kwargs):
+                    nonlocal changed
+                    stream = real_temporary(*pos, **kwargs)
+                    if kwargs.get("dir") == state and not changed:
+                        changed = True
+                        (self.root / "node_modules/tool/bin.js").write_text("ko")
+                    return stream
+
+                with mock.patch.object(runner.tempfile, "NamedTemporaryFile", side_effect=stage):
+                    self.assertEqual(runner.main([*args, *flags]), 1)
+                self.assertTrue(changed)
+                receipt = self.receipt()
+                self.assertEqual(receipt["outcome"], "failed")
+                self.assertFalse(receipt["cached"])
+                self.assertIn("dependency-stability", {row["id"] for row in receipt["results"]})
+                self.assertFalse(list((state / "cache").glob("*.json")))
 
     def test_unknown_postscan_after_fresh_check_cannot_save_pass(self):
         runner = load("agent-check")

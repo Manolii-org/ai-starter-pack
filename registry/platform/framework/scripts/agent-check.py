@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 SCHEMA = "agent-check/v1"
 STATE = ".ai/agent-checks"
@@ -1696,7 +1696,7 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
         return unreadable_state(path)
 
 
-def write_json(path: Path, value: dict) -> None:
+def write_json(path: Path, value: dict, *, before_publish: Callable[[], bool] | None = None) -> bool:
     require_content_path_scope(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -1705,7 +1705,10 @@ def write_json(path: Path, value: dict) -> None:
                                          delete=False) as stream:
             temporary = Path(stream.name)
             stream.write(encoded(value) + b"\n")
+        if before_publish is not None and not before_publish():
+            return False
         temporary.replace(path)
+        return True
     finally:
         if temporary is not None:
             with suppress(OSError):
@@ -1752,6 +1755,7 @@ def main(argv=None) -> int:
         if args.plan:
             print(json.dumps({**plan, "tool_versions": tools}, indent=2))
             return 0
+        assert receipt_path is not None
         # Receipts must be ignored even before first use; never commit local
         # evidence or accidentally add it to its own cache fingerprint.
         if subprocess.run(["git", "check-ignore", "-q", f"{STATE}/receipt.json"],
@@ -1913,6 +1917,16 @@ def main(argv=None) -> int:
                 if context.partition("@")[0] == name and not version.startswith(prefix):
                     results.append({"id": f"toolchain-{context}", "status": "unavailable",
                                     "reason": f"requires {prefix}; provision the CI toolchain before validation"})
+        def record_stability(identifier: str, status: str, reason: str, changed: list[str]) -> None:
+            previous = next((r for r in results if r["id"] == identifier), None)
+            if status != "passed" and (previous is None or
+                                       (status == "failed" and previous["status"] == "unavailable")):
+                if previous is None:
+                    results.append({"id": identifier, "status": status, "reason": reason})
+                else:
+                    previous.update(status=status, reason=reason)
+                report_context_change(identifier, changed)
+
         def require_stable_inputs() -> None:
             nonlocal cache_reusable
             # These are repeated observations, not an atomic filesystem snapshot.
@@ -1937,6 +1951,14 @@ def main(argv=None) -> int:
                 changed_context.append("setup-inputs")
                 for identifier in changed_setup:
                     (state / "environments" / f"environment-{sha(encoded(identifier))}.json").unlink(missing_ok=True)
+            source_stable = snapshot(root) == before
+            record_stability("input-stability", "passed" if source_stable else "failed",
+                             "inputs changed during validation; inspect diff and rerun", ["source-inputs"])
+            record_stability("context-stability", "passed" if context_stable else "failed",
+                             "dotenv or tool context changed during validation; inspect setup and rerun", changed_context)
+
+        def dependencies_stable() -> bool:
+            nonlocal cache_reusable
             current_ready_identities = {
                 item["id"]: ready_identity(root, item, key=key) for item in plan["environments"]}
             incomplete = {item["id"] for item in plan["environments"] if missing_ready_paths(root, item)}
@@ -1955,31 +1977,15 @@ def main(argv=None) -> int:
                                  "unavailable" if "unavailable" in dependency_statuses else "passed")
             if "unavailable" in dependency_statuses:
                 cache_reusable = False
-            # The probes above can take time or run an external tool. Recheck
-            # the source and staged snapshot after them, close to publication.
-            source_stable = snapshot(root) == before
-            checks = [
-                ("input-stability", "passed" if source_stable else "failed",
-                 "inputs changed during validation; inspect diff and rerun", ["source-inputs"]),
-                ("context-stability", "passed" if context_stable else "failed",
-                 "dotenv or tool context changed during validation; inspect setup and rerun", changed_context),
-                ("dependency-stability", dependency_status,
-                 "dependency readiness comparison unavailable during validation; inspect setup and rerun"
-                 if dependency_status == "unavailable" else
-                 "dependency inputs changed during validation; inspect setup and rerun",
-                 ["dependency-readiness-unavailable" if dependency_status == "unavailable" else "dependency-readiness"]),
-            ]
-            for identifier, status, reason, changed in checks:
-                previous_result = next((r for r in results if r["id"] == identifier), None)
-                if status != "passed" and (previous_result is None or
-                                           (status == "failed" and previous_result["status"] == "unavailable")):
-                    if previous_result is None:
-                        results.append({"id": identifier, "status": status, "reason": reason})
-                    else:
-                        previous_result.update(status=status, reason=reason)
-                    report_context_change(identifier, changed)
+            unavailable = dependency_status == "unavailable"
+            record_stability("dependency-stability", dependency_status,
+                             "dependency readiness comparison unavailable during validation; inspect setup and rerun"
+                             if unavailable else "dependency inputs changed during validation; inspect setup and rerun",
+                             ["dependency-readiness-unavailable" if unavailable else "dependency-readiness"])
+            return dependency_status == "passed"
 
         require_stable_inputs()
+        dependencies_stable()
         if cache_reusable and all(r["status"] == "passed" for r in results) and cache.is_file() and not args.no_cache:
             require_evidence_route(root, cache)
             try:
@@ -1992,19 +1998,28 @@ def main(argv=None) -> int:
                 require_stable_inputs()
                 if all(r["status"] == "passed" for r in results):
                     previous = {**previous, "provider": args.provider, "cached": True}
-                    write_json(state / "receipt.json", previous)
-                    print(f"AGENT-CHECK-CACHED {candidate_digest[:12]}")
-                    return 0
+                    if write_json(receipt_path, previous, before_publish=dependencies_stable):
+                        print(f"AGENT-CHECK-CACHED {candidate_digest[:12]}")
+                        return 0
         if all(r["status"] == "passed" for r in results):
             results.extend(execute(root, check, inherited) for check in plan["checks"])
         require_stable_inputs()
-        outcome = "passed" if all(r["status"] == "passed" for r in results) else "failed"
         receipt = {"schema": SCHEMA, "digest": candidate_digest, "provider": args.provider, "cached": False,
                    "cache_reusable": cache_reusable,
-                   "created_at": time.time(), "outcome": outcome, "snapshot": before,
+                   "created_at": time.time(), "outcome": "passed", "snapshot": before,
                    "base": plan["base"], "tool_versions": tools, "results": results,
                    "review_paths": plan["review_paths"], "merge_authority": False}
-        write_json(state / "receipt.json", receipt)
+        # Compare ready paths after the source scan and after staging the
+        # receipt, immediately before replacing the public path.
+        if all(r["status"] == "passed" for r in results):
+            published = write_json(receipt_path, receipt, before_publish=dependencies_stable)
+        else:
+            dependencies_stable()
+            published = False
+        outcome = "passed" if published else "failed"
+        if not published:
+            receipt.update(outcome=outcome, cache_reusable=cache_reusable)
+            write_json(receipt_path, receipt)
         if outcome == "passed" and cache_reusable:
             write_json(cache, receipt)
         elif outcome == "failed":
