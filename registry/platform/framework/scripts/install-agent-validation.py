@@ -631,7 +631,7 @@ def validate_provenance(value: dict, root: Path):
         raise ValueError("malformed logical/canonical provenance")
 
 
-def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous) -> dict:
+def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous, *, scope_commit: str | None) -> dict:
     if SOURCE == plan.root:
         if previous is None or "layout" not in previous or previous["files"] != hashes:
             raise ValueError("installed source requires matching immutable origin provenance")
@@ -640,6 +640,8 @@ def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous) -> di
     commit = local_git(SOURCE, "rev-parse", "HEAD").decode().strip()
     if not re.fullmatch(GIT_OBJECT_ID, commit):
         raise ValueError("source must identify an immutable Git commit")
+    if commit != scope_commit:
+        raise ValueError("source commit changed after the scope probe")
     identities = {}
     for logical, path in paths.items():
         plan.regular_path(path)
@@ -707,11 +709,12 @@ def build_plan(args):
     # data. A separately modified working copy can never run as the scope guard.
     runner_path = SOURCE / "scripts/agent-check.py"
     scope_data = None
+    scope_commit = None
     if explicit and SOURCE != requested_root.resolve():
         top = Path(local_git(SOURCE, "rev-parse", "--show-toplevel").decode("utf-8").strip())
-        commit = local_git(SOURCE, "rev-parse", "HEAD").decode("utf-8").strip()
+        scope_commit = local_git(SOURCE, "rev-parse", "HEAD").decode("utf-8").strip()
         relative = runner_path.relative_to(top).as_posix()
-        scope_data = local_git(top, "show", f"{commit}:{relative}")
+        scope_data = local_git(top, "show", f"{scope_commit}:{relative}")
         tracked(top, relative, scope_data, ("100644", "100755"))
     scope_runner = load_module("agent_check_scope", runner_path, scope_data)
     scope_runner.require_source_scope(requested_root)
@@ -727,7 +730,8 @@ def build_plan(args):
     plan = OutputPlan(root, explicit)
     complete = False
     try:
-        result = _build_plan(args, plan, requested_root=requested_root, recipe_path=recipe_path)
+        result = _build_plan(args, plan, requested_root=requested_root, recipe_path=recipe_path,
+                             scope_commit=scope_commit)
         complete = True
         return result
     finally:
@@ -735,7 +739,7 @@ def build_plan(args):
             plan.close()
 
 
-def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path):
+def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path, scope_commit: str | None):
     explicit, root = plan.layout, plan.root
     context: dict = {}
     if explicit:
@@ -805,7 +809,7 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     provenance = {"schema": "agent-validation-source/v1", "source": "ai-starter-pack",
                   "files": hashes, "recipes": "repository-owned"}
     if explicit:
-        context["source"] = source_identity(plan, sources, hashes, previous)
+        context["source"] = source_identity(plan, sources, hashes, previous, scope_commit=scope_commit)
         context["destinations"] = {name: {"canonical": destination(root, name, True).relative_to(root).as_posix(),
                                           "sha256": value} for name, value in hashes.items()}
         provenance["layout"] = context
