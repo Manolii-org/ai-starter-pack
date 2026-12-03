@@ -17,6 +17,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -589,6 +590,16 @@ TOOLS = {
     "bwrap": ["/usr/bin/bwrap", "--version"],
     "cc": ["/usr/bin/cc", "--version"],
     "python": [sys.executable, "--version"],
+    "python3": ["python3", "-c", """
+import hashlib, json, os, sys
+from pathlib import Path
+path = Path(sys.executable).resolve(strict=True)
+identity = hashlib.sha256(os.fsencode(path) + b"\\0")
+with path.open("rb") as stream:
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        identity.update(chunk)
+print(json.dumps([sys.version.split()[0], identity.hexdigest()]))
+"""],
     "node": ["node", "--version"],
     "npm": ["npm", "--version"],
     "pnpm": ["pnpm", "--version"],
@@ -912,6 +923,7 @@ def snapshot(root: Path) -> dict:
         "head": git(root, "rev-parse", "HEAD").decode().strip(),
         "tree": git(root, "rev-parse", "HEAD^{tree}").decode().strip(),
         "diff": sha(git(root, "diff", "--binary", "HEAD")),
+        "index": sha(git(root, "ls-files", "--stage", "-z")),
         "tracked_raw": raw_tracked_inputs(root),
         "untracked": untracked,
         "symlinks": symlinks,
@@ -1015,17 +1027,45 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
     base_sha = git(root, "merge-base", ref, "HEAD").decode().strip()
     changed: set[str] = set()
     for command in (("diff", "--no-renames", "--name-only", "-z", base_sha),
+                    ("diff", "--cached", "--no-renames", "--name-only", "-z", base_sha),
                     ("ls-files", "--others", "--exclude-standard", "-z")):
         changed.update(os.fsdecode(p) for p in git(root, *command).split(b"\0") if p)
     baseline = {}
     for entry in git(root, "ls-tree", "-r", "--full-tree", "-z", base_sha).split(b"\0"):
         if entry:
-            metadata, name = entry.split(b"\t", 1)
+            metadata, raw_name = entry.split(b"\t", 1)
             mode, _, identity = metadata.decode().split()
-            baseline[os.fsdecode(name)] = (mode, identity)
-    changed.update(name for name, value in raw_tracked_inputs(root).items()
+            baseline[os.fsdecode(raw_name)] = (mode, identity)
+    working = raw_tracked_inputs(root)
+    changed.update(name for name, value in working.items()
                    if (value != baseline.get(name) or name in conversion_paths or global_conversion)
                    and not working_tree_matches_base(root, name, value, baseline.get(name)))
+    staged = {os.fsdecode(name) for name in git(
+        root, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split(b"\0") if name}
+    mismatches = []
+    if staged:
+        index = {}
+        for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+            if not entry:
+                continue
+            metadata, raw_name = entry.split(b"\t", 1)
+            mode, identity, stage = metadata.decode("ascii").split()
+            if stage != "0":
+                raise ValueError("resolve unmerged Git index entries before validating")
+            index[os.fsdecode(raw_name)] = (mode, identity)
+        for name in sorted(staged):
+            if name not in index:
+                matches_working = not os.path.lexists(root / name)
+            else:
+                actual = working.get(name)
+                # An uninitialized Gitlink may have no working directory.
+                # Preserve the existing rule to bind its index and avoid reuse.
+                matches_working = actual is not None and (
+                    (index[name][0] == "160000" and actual[0] == "missing")
+                    or (actual == index[name] and name not in conversion_paths and not global_conversion)
+                    or working_tree_matches_base(root, name, actual, index[name]))
+            if not matches_working:
+                mismatches.append(name)
     paths = sorted(changed)
     # Owners explicitly declare global inputs in each recipe. Framework-only
     # changes must not implicitly install/build every application in the repo.
@@ -1044,6 +1084,7 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
         checks.append(check)
     needed = {c.get("environment") for c in checks}
     return {"base": base_sha, "paths": paths, "checks": checks,
+            "staged_worktree_mismatches": mismatches,
             "environments": [e for e in config.get("environments", []) if e["id"] in needed],
             "review_paths": [p for p in paths if matches([p], config.get("review_paths", []))],
             "tool_requirements": config.get("tool_requirements", {})}
@@ -1079,10 +1120,26 @@ def versions(root: Path, plan: dict, inherited: dict | None = None) -> dict:
         key = tool_context_key(name, cwd, env_json)
         env = execution_environment({"env": declared_env}, inherited)
         try:
-            proc = subprocess.run(TOOLS[name], cwd=inside(root, cwd), env=env,
+            directory = inside(root, cwd)
+            proc = subprocess.run(TOOLS[name], cwd=directory, env=env,
                                   capture_output=True, text=True, timeout=15)
             result[key] = (proc.stdout or proc.stderr).strip() if proc.returncode == 0 else "unavailable"
-        except (OSError, subprocess.TimeoutExpired):
+            if name == "python3" and proc.returncode == 0:
+                version, interpreter_digest = json.loads(proc.stdout)
+                search_path = os.pathsep.join(str(directory / entry) for entry in os.get_exec_path(env))
+                launcher = shutil.which("python3", path=search_path)
+                if not launcher or not isinstance(version, str) or not isinstance(interpreter_digest, str) \
+                        or not re.fullmatch(r"[0-9a-f]{64}", interpreter_digest):
+                    raise ValueError("Python executable unavailable")
+                path = Path(launcher).resolve(strict=True)
+                if not path.is_file():
+                    raise ValueError("Python launcher is not a regular file")
+                identity = hashlib.sha256(os.fsencode(path) + b"\0")
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        identity.update(chunk)
+                result[key] = f"Python {version} ({identity.hexdigest()}, {interpreter_digest})"
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
             result[key] = "unavailable"
     return result
 
@@ -1652,6 +1709,9 @@ def main(argv=None) -> int:
             before = snapshot(root)
         config = config_for(root)
         plan = plan_for(root, config, args.base)
+        if not args.plan and plan["staged_worktree_mismatches"]:
+            raise ValueError("staged paths differ from the working files the checks would read: "
+                             + json.dumps(plan["staged_worktree_mismatches"]))
         if args.plan and args.select_only:
             print(json.dumps(plan, indent=2))
             return 0
@@ -1821,7 +1881,6 @@ def main(argv=None) -> int:
             nonlocal cache_reusable
             # These are repeated observations, not an atomic filesystem snapshot.
             # Recheck after reading a cache entry as well as after fresh checks.
-            source_stable = snapshot(root) == before
             current_dotenv = dotenv_identity(root, plan, key)
             if any(value is None for value in current_dotenv.values()):
                 cache_reusable = False
@@ -1859,6 +1918,9 @@ def main(argv=None) -> int:
                                  "unavailable" if "unavailable" in dependency_statuses else "passed")
             if "unavailable" in dependency_statuses:
                 cache_reusable = False
+            # The probes above can take time or run an external tool. Recheck
+            # the source and staged snapshot after them, close to publication.
+            source_stable = snapshot(root) == before
             checks = [
                 ("input-stability", "passed" if source_stable else "failed",
                  "inputs changed during validation; inspect diff and rerun", ["source-inputs"]),

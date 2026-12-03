@@ -423,23 +423,37 @@ class OutputPlan:
         self.revalidate()
         self.mkdirs(path.parent)
         handle, name = tempfile.mkstemp(prefix=".agent-validation-", dir=path.parent)
-        temporary: str | None = name
+        # Keep the original descriptor available through replacement. If the
+        # path is lost or replaced, never unlink it or mask the primary error.
+        # Windows needs its file handle closed before os.replace.
+        retain_descriptor = hasattr(os, "fchmod")
+        published = False
         try:
-            with os.fdopen(handle, "wb") as stream:
+            with os.fdopen(os.dup(handle) if retain_descriptor else handle, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.chmod(name, mode)
             self.revalidate()
+            if retain_descriptor:
+                os.fchmod(handle, mode)
+            else:
+                os.chmod(name, mode)
             os.replace(name, path)
-            temporary = None
+            published = True
             current = state(path)
             if current is None or current[0] != "file" or current[-1] != data:
                 raise ValueError(f"replacement outcome changed; reconcile: {path}")
             self.watched[path] = current
+        except Exception:
+            if retain_descriptor and not published:
+                try:
+                    os.fchmod(handle, 0o600)
+                except OSError:
+                    pass
+            raise
         finally:
-            if temporary is not None:
-                os.unlink(temporary)
+            if retain_descriptor:
+                os.close(handle)
 
     def output_mode(self, path: Path) -> int:
         if path.parent.name == "scripts" and path.suffix == ".py":
@@ -740,6 +754,14 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
                    or any(not isinstance(path, str) for path in check.get("paths", ["*"]))
                    for check in config["checks"])):
         raise ValueError("owner recipe checks must be objects with paths arrays of strings")
+    for check in config["checks"]:
+        commands = check.get("commands")
+        if not isinstance(commands, list) or not commands or any(
+            not isinstance(command, list) or not command
+            or any(not isinstance(arg, str) or not arg for arg in command)
+            for command in commands
+        ):
+            raise ValueError("owner recipe commands must be nonempty argv arrays")
     receipt_path = plan.regular_path(safe(root, PROVENANCE))
     previous = None
     if explicit and receipt_path.exists():
