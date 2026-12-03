@@ -193,6 +193,16 @@ class AgentCheckTests(unittest.TestCase):
         self.assertNotIn("AGENT-CHECK-CACHED", result.stdout)
         self.assertFalse(self.receipt()["cached"])
 
+    def test_evidence_snapshot_does_not_call_filesystem_watcher(self):
+        marker = self.root / ".git/fsmonitor-invoked"
+        hook = self.root / ".git/fsmonitor-hook"
+        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nprintf 'fixture-clock\\0'\n")
+        hook.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(hook))
+        self.git("config", "core.fsmonitorHookVersion", "2")
+        load("agent-check").snapshot(self.root)
+        self.assertFalse(marker.exists())
+
     def test_relaxed_stat_hints_cannot_hide_same_size_failing_bytes(self):
         self.git("config", "core.trustctime", "false")
         self.git("config", "core.checkStat", "minimal")
@@ -383,9 +393,10 @@ class AgentCheckTests(unittest.TestCase):
                 raise AssertionError("unsupported directory open")
             return original(path, flags, *args, **kwargs)
         with mock.patch.object(runner.os, "supports_fd", set()), \
-             mock.patch.object(runner.os, "open", side_effect=no_directory_open):
-            with self.assertRaisesRegex(ValueError, "raw-input validation adapter"):
-                runner.raw_tracked_inputs(self.root)
+             mock.patch.object(runner.os, "open", side_effect=no_directory_open) as opened, \
+             mock.patch.object(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {opened}), \
+             self.assertRaisesRegex(ValueError, "raw-input validation adapter"):
+            runner.raw_tracked_inputs(self.root)
 
     def test_gitlink_descriptor_is_closed_on_success_and_git_timeout(self):
         head = self.git("rev-parse", "HEAD").decode().strip()
@@ -594,6 +605,25 @@ class AgentCheckTests(unittest.TestCase):
         src.symlink_to("local-source-copy", target_is_directory=True)
         result = self.run_check("--plan", expected=2)
         self.assertIn("linked tracked parent", result.stderr)
+
+    def test_tracked_files_are_read_through_a_qualified_descriptor(self):
+        runner = load("agent-check")
+        with mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
+            tracked = runner.raw_tracked_inputs(self.root)
+        self.assertIn("src/value.py", tracked)
+        opened.assert_any_call(self.root / "src/value.py")
+
+    def test_receipt_replacement_keeps_private_mode_and_cleans_up(self):
+        runner = load("agent-check")
+        receipt = self.root / ".ai/agent-checks/receipt.json"
+        runner.write_json(receipt, {"status": "passed"})
+        if os.name == "posix":
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        with mock.patch.object(Path, "replace", side_effect=OSError("replacement refused")):
+            with self.assertRaisesRegex(OSError, "replacement refused"):
+                runner.write_json(receipt, {"status": "failed"})
+        self.assertEqual(json.loads(receipt.read_text()), {"status": "passed"})
+        self.assertEqual(list(receipt.parent.iterdir()), [receipt])
 
     def test_late_plan_change_cannot_earn_a_candidate_receipt(self):
         runner = load("agent-check")
@@ -2810,7 +2840,7 @@ class AgentCheckTests(unittest.TestCase):
             self.assertNotEqual(opened, descriptor)
             return real_read(opened, limit)
 
-        with mock.patch.object(runner, "open_resolved_dotenv_file", return_value=descriptor), \
+        with mock.patch.object(runner, "open_qualified_file", return_value=descriptor), \
              mock.patch.object(runner.os, "read", side_effect=verify_read):
             self.assertIsNone(runner.dotenv_bytes(expected))
 
@@ -2936,7 +2966,7 @@ class AgentCheckTests(unittest.TestCase):
         self.assertNotEqual(first, runner.dotenv_identity(self.root, plan, b"k" * 32))
         secret = self.root / ".env.local"
         secret.write_text("X=1")
-        real_open = runner.open_resolved_dotenv_file
+        real_open = runner.open_qualified_file
         opened = []
 
         def deny_secret(path, *args, **kwargs):
@@ -2945,7 +2975,7 @@ class AgentCheckTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(runner, "open_resolved_dotenv_file", side_effect=deny_secret):
+        with mock.patch.object(runner, "open_qualified_file", side_effect=deny_secret):
             identity = runner.dotenv_identity(self.root, plan, b"k" * 32)
         self.assertTrue(opened, "the unreadable fallback was not exercised")
         self.assertIn(".env.local", identity)
@@ -2989,7 +3019,7 @@ class AgentCheckTests(unittest.TestCase):
         plan = {"checks": [], "environments": []}
         secret = self.root / ".env.local"
         secret.write_text("X=1")
-        real_open = runner.open_resolved_dotenv_file
+        real_open = runner.open_qualified_file
         opened = []
 
         def deny_secret(path, *args, **kwargs):
@@ -2998,7 +3028,7 @@ class AgentCheckTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(runner, "open_resolved_dotenv_file", side_effect=deny_secret):
+        with mock.patch.object(runner, "open_qualified_file", side_effect=deny_secret):
             first = runner.dotenv_identity(self.root, plan, b"k" * 32)
             replacement = self.root / ".env.local.new"
             replacement.write_text("X=2")

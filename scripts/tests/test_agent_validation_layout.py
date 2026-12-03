@@ -212,6 +212,47 @@ def test_legacy_install_rechecks_approved_branch_before_writes(producers, consum
     assert snapshot(consumer) == before
 
 
+def test_legacy_install_rechecks_approved_head_before_writes(producers, consumer, monkeypatch, capsys):
+    module = imported(producers["source"][0])
+    (consumer / ".claude/skills").unlink()
+    original = module.require_task_branch
+
+    def advance_head(*args):
+        branch = original(*args)
+        git(consumer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "Advance owner head")
+        return branch
+
+    monkeypatch.setattr(module, "require_task_branch", advance_head)
+    before = {path: state for path, state in snapshot(consumer).items() if not path.startswith(".git/")}
+    assert module.main(["--repo-root", str(consumer)]) == 2
+    assert "task HEAD changed during installation" in capsys.readouterr().err
+    assert {path: state for path, state in snapshot(consumer).items() if not path.startswith(".git/")} == before
+
+
+def test_explicit_layout_loads_scope_runner_from_commit(producers, consumer, monkeypatch, capsys):
+    source, _ = producers["source"]
+    module = imported(source)
+    path = source / "scripts/agent-check.py"
+    committed = path.read_bytes()
+    path.write_bytes(committed + b"\n# Local draft annotation\n")
+    original = module.load_module
+    observed = []
+
+    def observe(name, path, data=None):
+        if name == "agent_check_scope":
+            observed.append(data)
+        return original(name, path, data)
+
+    monkeypatch.setattr(module, "load_module", observe)
+    try:
+        assert module.main(["--repo-root", str(consumer), "--layout", LAYOUT_NAME, "--check"]) == 2
+    finally:
+        path.write_bytes(committed)
+    assert observed == [committed]
+    assert "source differs from its immutable commit: scripts/agent-check.py" in capsys.readouterr().err
+
+
 def test_module_loader_uses_snapshot_even_with_valid_disk_bytecode(tmp_path):
     module = imported(ROOT)
     path = tmp_path / "bundled.py"
@@ -911,7 +952,8 @@ def test_gitless_initial_source_is_not_given_an_invented_origin(producers, consu
     assert snapshot(consumer) == before
 
 
-def test_regular_default_retains_portable_replacement(producers, consumer, monkeypatch):
+@pytest.mark.parametrize("windows", [False, True])
+def test_regular_default_retains_portable_replacement(producers, consumer, monkeypatch, windows):
     module = imported(producers["source"][0])
     monkeypatch.setattr(module, "DIRFD_ATOMIC", False)
     before = snapshot(consumer)
@@ -921,6 +963,12 @@ def test_regular_default_retains_portable_replacement(producers, consumer, monke
         path = consumer / rel
         path.unlink()
         path.mkdir()
+    if windows:
+        def unexpected_fchmod(*args):
+            pytest.fail("Windows must close the original descriptor before replacement")
+
+        monkeypatch.setattr(module.sys, "platform", "win32")
+        monkeypatch.setattr(module.os, "fchmod", unexpected_fchmod, raising=False)
     assert module.main(["--repo-root", str(consumer)]) == 0
     assert module.main(["--repo-root", str(consumer), "--check"]) == 0
     assert not (consumer / RECOVERY).exists()
