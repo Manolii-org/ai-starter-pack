@@ -72,6 +72,23 @@ def continuation_consumer(consumer):
     return root, source
 
 
+def test_template_manifest_installs_native_continuity_without_optional_surfaces(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    root = tmp_path / "consumer"
+    root.mkdir()
+    shutil.copyfile(REPO / "ai-manifest.yaml", root / "ai-manifest.yaml")
+    consumer = root, REPO
+    result = run(consumer, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    lock = json.loads((root / native.LOCK).read_text())
+    assert lock["surfaces"] == ["claude-code", "codex"]
+    assert (root / ".agents/skills/autonomy-follow-through/SKILL.md").is_file()
+    assert (root / ".agents/skills/release-verification/SKILL.md").is_file()
+    assert not (root / ".cursor").exists()
+    assert not (root / ".devin").exists()
+    assert run(consumer, "--check").returncode == 0
+
+
 @pytest.mark.parametrize("entrypoint", [
     "scripts/ai-resolve.py",
     "plugin/manolii-framework/scripts/ai-resolve.py",
