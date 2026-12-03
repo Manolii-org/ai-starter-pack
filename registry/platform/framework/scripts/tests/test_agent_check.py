@@ -1004,6 +1004,56 @@ class AgentCheckTests(unittest.TestCase):
         self.assertEqual(plan["paths"], ["lock.json", "src/new.py", "src/value.py"])
         self.assertEqual(len(plan["checks"]), 1)
 
+    def test_staged_edit_hidden_by_worktree_still_selects_and_blocks(self):
+        self.change_source()
+        self.git("add", "src/value.py")
+        (self.root / "src/value.py").write_bytes(self.git("show", "HEAD:src/value.py"))
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], ["src/value.py"])
+        self.assertEqual([check["id"] for check in plan["checks"]], ["test"])
+        blocked = self.run_check(expected=2)
+        self.assertIn("staged paths differ from the working files", blocked.stderr)
+        self.assertFalse((self.root / ".ai/agent-checks/receipt.json").exists())
+
+    def test_staged_file_to_directory_transition_matches_worktree(self):
+        original = self.root / "src/value.py"
+        previous = original.read_bytes()
+        original.unlink()
+        original.mkdir()
+        (original / "part.py").write_bytes(previous)
+        self.git("add", "-A", "src")
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+        self.assertEqual(plan["paths"], ["src/value.py", "src/value.py/part.py"])
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; assert Path('src/value.py/part.py').is_file()"]]
+        self.save_config()
+        self.run_check()
+
+    def test_python3_launcher_change_cannot_reuse_same_version(self):
+        if os.name == "nt":
+            self.skipTest("fixture uses an executable script launcher")
+        bins = self.root / ".ai/agent-checks/bin"
+        bins.mkdir(parents=True)
+        python = bins / "python3"
+        launcher = (f"#!{sys.executable}\nimport os, sys\n"
+                    f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n")
+        python.write_text(launcher + "# initial launcher\n")
+        python.chmod(0o755)
+        self.change_source()
+        self.config["checks"][0]["tools"] = ["python3"]
+        self.save_config()
+        env = load("agent-check").git_environment()
+        env["PATH"] = str(bins) + os.pathsep + env["PATH"]
+        self.run_check(env=env)
+        original = self.receipt()["tool_versions"]["python3"]
+        self.run_check(env=env)
+        self.assertTrue(self.receipt()["cached"])
+        python.write_text(launcher + "# replacement launcher\n")
+        self.run_check(env=env)
+        self.assertFalse(self.receipt()["cached"])
+        self.assertNotEqual(self.receipt()["tool_versions"]["python3"], original)
+
     def test_rename_out_of_scope_still_checks_removed_source(self):
         self.git("mv", "src/value.py", "archived.txt")
         plan = json.loads(self.run_check("--plan").stdout)
@@ -2214,6 +2264,26 @@ class AgentCheckTests(unittest.TestCase):
         self.assertFalse(self.receipt()["cached"])
         self.assertTrue(any(item["id"] == "context-stability" for item in self.receipt()["results"]))
 
+    def test_source_change_during_final_probe_cannot_publish_pass(self):
+        runner = load("agent-check")
+        marker = self.root / ".ai/agent-checks/recipe-ran"
+        self.change_source()
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).touch()"]]
+        self.save_config()
+        real_versions = runner.versions
+
+        def probe(*args, **kwargs):
+            versions = real_versions(*args, **kwargs)
+            if marker.is_file():
+                (self.root / "src/value.py").write_text("value = 8\n")
+            return versions
+
+        with mock.patch.object(runner, "versions", side_effect=probe):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provider", "codex"]), 1)
+        self.assertTrue(any(item["id"] == "input-stability" for item in self.receipt()["results"]))
+        self.assertFalse(any((self.root / ".ai/agent-checks/cache").glob("*.json")))
+
     def test_dotenv_mutation_during_fresh_checks_cannot_save_pass(self):
         runner = load("agent-check")
         (self.root / ".gitignore").write_text(".ai/agent-checks/\nnode_modules/\n.env\n")
@@ -3009,7 +3079,9 @@ class AgentCheckTests(unittest.TestCase):
 class SurfaceTests(unittest.TestCase):
     def test_installer_rejects_malformed_checks_and_paths_without_writes_or_traceback(self):
         cases = [None, {}, "checks", [None], ["check"], [{"paths": None}],
-                 [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}]]
+                 [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}],
+                 [{"id": "test"}], *[[{"id": "test", "commands": value}]
+                                     for value in ([], "check", [[""]], [[]], ["check"])]]
         for checks in cases:
             with self.subTest(checks=checks), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -3025,6 +3097,25 @@ class SurfaceTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(recipe.read_bytes(), before)
                 self.assertFalse((root / "scripts").exists())
+
+    def test_portable_replacement_preserves_primary_error_when_temp_name_disappears(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = installer.OutputPlan(root)
+            self.addCleanup(plan.close)
+            destination = root / "example.py"
+            plan.add(destination, b"example", "fixture")
+
+            def fail_replace(source, target):
+                self.assertEqual(target, destination)
+                Path(source).unlink()
+                raise PermissionError("fixture replacement refused")
+
+            with mock.patch.object(installer.os, "replace", side_effect=fail_replace):
+                with self.assertRaisesRegex(PermissionError, "fixture replacement refused"):
+                    plan.portable_replace(destination, b"example", 0o644)
+            self.assertFalse(destination.exists())
 
     def test_pack_generated_runners_and_contracts_select_existing_validation(self):
         installed = SCRIPTS.parent
