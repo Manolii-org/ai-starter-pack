@@ -118,7 +118,7 @@ def _run(probe: str, cwd: Path, env_extra: dict[str, str | None]) -> str:
         else:
             env[k] = v
     r = subprocess.run(
-        ["sh", "-c", f"{probe} && pwd -P"],
+        ["sh", "-c", f"if {probe}; then pwd -P; fi"],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30,
     )
     if r.returncode != 0:
@@ -461,8 +461,9 @@ def check_generated_hooks_all_use_the_probe() -> None:
     if not commands:
         fail("artifact-empty", "hooks.json declares no command hooks — did the build change shape?")
         return
+    prefix = f"if {probe}; then ( "
     for c in commands:
-        if not c.startswith(probe):
+        if not c.startswith(prefix):
             fail(
                 "artifact-stale",
                 "a hooks.json command does not begin with the current CWD_PROBE — rebuild "
@@ -470,13 +471,41 @@ def check_generated_hooks_all_use_the_probe() -> None:
             )
             return
         # The payload must be grouped, or `&&` binds only to its first segment.
-        if not c[len(probe):].lstrip().startswith("&& ("):
+        if " ); else ( " not in c[len(prefix):] or not c.endswith(" ); fi"):
             fail(
                 "artifact-ungrouped",
                 "a hooks.json command does not wrap its payload in `( … )`, so "
                 f"semicolon-separated parts run even when the probe's cd fails. Got: {c[:160]!r}",
             )
             return
+
+
+def check_ambiguous_parent_keeps_global_pretool_guards() -> None:
+    plugin = REPO / "plugin/manolii-framework"
+    artifact = plugin / "hooks/hooks.json"
+    if not artifact.exists():
+        return
+    hooks = json.loads(artifact.read_text(encoding="utf-8"))["hooks"]
+    command = hooks["PreToolUse"][0]["hooks"][0]["command"]
+    cases = [
+        ({"tool_name": "Bash", "tool_input": {"command": "echo $FIXTURE_TOKEN"}}, "[TOKEN-LEAK]"),
+        ({"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose", "prompt": "fixture"}},
+         "[SCOPE-BUDGET]"),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        _init_repo(root / "a")
+        _init_repo(root / "b")
+        env = {**os.environ, **GIT_ISOLATED, "CLAUDE_PROJECT_DIR": str(root), "CLAUDE_PLUGIN_ROOT": str(plugin)}
+        for payload, expected in cases:
+            result = subprocess.run(["sh", "-c", command], cwd=root, env=env,
+                                    input=json.dumps({**payload, "cwd": str(root)}), capture_output=True,
+                                    text=True, timeout=30)
+            decision = json.loads(result.stdout or "{}")
+            if result.returncode != 0 or decision.get("decision") != "block" or expected not in decision.get("reason", ""):
+                fail("ambiguous-pretool", f"expected an active global {expected} guard")
+        if (root / ".ai").exists():
+            fail("ambiguous-pretool", "global guards created repository state in the parent")
 
 
 def main() -> int:
@@ -501,6 +530,7 @@ def main() -> int:
         check_payload_is_grouped_so_a_failed_cd_runs_nothing,
         check_exports_resolved_root_for_entrypoints,
         check_generated_hooks_all_use_the_probe,
+        check_ambiguous_parent_keeps_global_pretool_guards,
     ):
         try:
             fn()
@@ -512,7 +542,7 @@ def main() -> int:
         for f in failures:
             print(f"  ✗ {f}")
         return 1
-    print("✔ plugin hook cwd probe: 19 cases pass (resolves, exports, never runs in a non-repo $HOME or a multi-repo parent)")
+    print("✔ plugin hook cwd probe: 20 cases pass")
     return 0
 
 
