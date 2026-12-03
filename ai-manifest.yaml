@@ -23,5 +23,8 @@ requires:
 
 feature_flags:
   native_guidance_continuation: true
+  native_guidance_operational_skills: true
 
-surfaces: [claude-code, codex, cursor, devin]
+# New installations load native continuity by default. Existing consumers own
+# their manifest and can explicitly add cursor or devin for local integration.
+surfaces: [claude-code, codex]

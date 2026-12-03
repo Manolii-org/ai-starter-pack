@@ -219,6 +219,11 @@ evidence of native policy installation.
   repository policy carrier and on-demand procedures. General non-Claude
   component rendering remains advisory; this adapter does not claim parity for
   hooks, settings or the rest of the plugin.
+  New manifests select Claude Code and Codex. The resolver installs continuity
+  and release-verification skills in Codex's repository skill directory.
+  Owners can add Cursor or Devin to their own manifest for that integration.
+  Copier preserves existing manifests and the resolver preserves managed files
+  until their owner explicitly reconciles them.
 - **OpenHands:** native policy rendering is not implemented; do not infer
   delivery from the schema accepting this surface.
 
