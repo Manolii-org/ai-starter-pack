@@ -29,6 +29,7 @@ from typing import NamedTuple
 SCHEMA = "agent-check/v1"
 STATE = ".ai/agent-checks"
 GIT_TIMEOUT = 30
+EVIDENCE_GIT = ("git", "-c", "core.fsmonitor=false")
 # Owner check/environment names cannot shadow framework stability failures.
 INTERNAL_STABILITY_IDS = {"input-stability", "context-stability", "dependency-stability"}
 
@@ -687,7 +688,7 @@ def git(root: Path, *args: str) -> bytes:
         args = (args[0], "--no-ext-diff", "--no-textconv", "--no-color", *args[1:])
     # Evidence collection must not launch a working-tree watcher after the
     # dependency observations or let a watcher's stat hints hide inputs.
-    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root,
+    result = subprocess.run([*EVIDENCE_GIT, *args], cwd=root,
                             env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True)
     return result.stdout
 
@@ -756,8 +757,11 @@ def inside(root: Path, value: str) -> Path:
 
 def require_unfiltered_tracked_inputs(root: Path, *, text_checkout_lf: bool = False) -> set[str]:
     """Reject Git metadata that can conceal raw working-file changes."""
-    names = git(root, "ls-files", "-z")
-    attributes = subprocess.run(["git", "-c", "core.fsmonitor=false", "check-attr", "--all", "-z", "--stdin"],
+    require_source_scope(root)
+    require_git_side_inputs(root)
+    names = subprocess.run([*EVIDENCE_GIT, "ls-files", "-z"], cwd=root,
+                           env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
+    attributes = subprocess.run([*EVIDENCE_GIT, "check-attr", "--all", "-z", "--stdin"],
                                 input=names, cwd=root, env=git_environment(),
                                 capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout.split(b"\0")
     if attributes[-1:] == [b""]:
@@ -767,7 +771,8 @@ def require_unfiltered_tracked_inputs(root: Path, *, text_checkout_lf: bool = Fa
     if any(attributes[i + 1] == b"filter" for i in range(0, len(attributes), 3)):
         raise ValueError("Git filter attributes are unsupported for local validation; "
                          "filtered working files need a raw-input validation adapter")
-    flagged = git(root, "ls-files", "-v", "-z")
+    flagged = subprocess.run([*EVIDENCE_GIT, "ls-files", "-v", "-z"], cwd=root,
+                             env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
     for entry in flagged.split(b"\0"):
         if not entry:
             continue
