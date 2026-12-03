@@ -952,7 +952,8 @@ def test_gitless_initial_source_is_not_given_an_invented_origin(producers, consu
     assert snapshot(consumer) == before
 
 
-def test_regular_default_retains_portable_replacement(producers, consumer, monkeypatch):
+@pytest.mark.parametrize("windows", [False, True])
+def test_regular_default_retains_portable_replacement(producers, consumer, monkeypatch, windows):
     module = imported(producers["source"][0])
     monkeypatch.setattr(module, "DIRFD_ATOMIC", False)
     before = snapshot(consumer)
@@ -962,6 +963,12 @@ def test_regular_default_retains_portable_replacement(producers, consumer, monke
         path = consumer / rel
         path.unlink()
         path.mkdir()
+    if windows:
+        def unexpected_fchmod(*args):
+            pytest.fail("Windows must close the original descriptor before replacement")
+
+        monkeypatch.setattr(module.sys, "platform", "win32")
+        monkeypatch.setattr(module.os, "fchmod", unexpected_fchmod, raising=False)
     assert module.main(["--repo-root", str(consumer)]) == 0
     assert module.main(["--repo-root", str(consumer), "--check"]) == 0
     assert not (consumer / RECOVERY).exists()

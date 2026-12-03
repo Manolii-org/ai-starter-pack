@@ -685,7 +685,10 @@ def git(root: Path, *args: str) -> bytes:
     if args and args[0] == "diff":
         # Evidence must describe bytes, independently of display-only drivers.
         args = (args[0], "--no-ext-diff", "--no-textconv", "--no-color", *args[1:])
-    result = subprocess.run(["git", *args], cwd=root, env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True)
+    # Evidence collection must not launch a working-tree watcher after the
+    # dependency observations or let a watcher's stat hints hide inputs.
+    result = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root,
+                            env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True)
     return result.stdout
 
 

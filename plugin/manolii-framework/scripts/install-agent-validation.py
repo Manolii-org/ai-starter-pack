@@ -426,7 +426,7 @@ class OutputPlan:
         # Keep the original descriptor available through replacement. If the
         # path is lost or replaced, never unlink it or mask the primary error.
         # Windows needs its file handle closed before os.replace.
-        retain_descriptor = hasattr(os, "fchmod")
+        retain_descriptor = sys.platform != "win32" and hasattr(os, "fchmod")
         published = False
         try:
             with os.fdopen(os.dup(handle) if retain_descriptor else handle, "wb") as stream:

@@ -193,6 +193,16 @@ class AgentCheckTests(unittest.TestCase):
         self.assertNotIn("AGENT-CHECK-CACHED", result.stdout)
         self.assertFalse(self.receipt()["cached"])
 
+    def test_evidence_snapshot_does_not_call_filesystem_watcher(self):
+        marker = self.root / ".git/fsmonitor-invoked"
+        hook = self.root / ".git/fsmonitor-hook"
+        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nprintf 'fixture-clock\\0'\n")
+        hook.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(hook))
+        self.git("config", "core.fsmonitorHookVersion", "2")
+        load("agent-check").snapshot(self.root)
+        self.assertFalse(marker.exists())
+
     def test_relaxed_stat_hints_cannot_hide_same_size_failing_bytes(self):
         self.git("config", "core.trustctime", "false")
         self.git("config", "core.checkStat", "minimal")
@@ -383,9 +393,10 @@ class AgentCheckTests(unittest.TestCase):
                 raise AssertionError("unsupported directory open")
             return original(path, flags, *args, **kwargs)
         with mock.patch.object(runner.os, "supports_fd", set()), \
-             mock.patch.object(runner.os, "open", side_effect=no_directory_open):
-            with self.assertRaisesRegex(ValueError, "raw-input validation adapter"):
-                runner.raw_tracked_inputs(self.root)
+             mock.patch.object(runner.os, "open", side_effect=no_directory_open) as opened, \
+             mock.patch.object(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {opened}), \
+             self.assertRaisesRegex(ValueError, "raw-input validation adapter"):
+            runner.raw_tracked_inputs(self.root)
 
     def test_gitlink_descriptor_is_closed_on_success_and_git_timeout(self):
         head = self.git("rev-parse", "HEAD").decode().strip()
