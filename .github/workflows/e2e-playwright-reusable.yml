@@ -380,9 +380,11 @@ jobs:
         shell: bash
         env:
           CLASSIFY_RESULTS_IN: ${{ inputs.classify_results }}
+          JOURNEY_REPORT: ${{ steps.journey_report.outputs.path }}
         run: |
           {
             echo 'results<<EOF'
+            if [[ -n "$JOURNEY_REPORT" ]]; then printf '%s\n' "$JOURNEY_REPORT"; fi
             while IFS= read -r raw; do
               [ -n "$raw" ] || continue
               case "$raw" in /*) echo "$raw" ;; *) echo "$WORKDIR/$raw" ;; esac

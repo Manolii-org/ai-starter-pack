@@ -1,9 +1,11 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,13 +22,13 @@ def attempt(*statuses, project="chromium", expected="passed", result="expected")
     }
 
 
-def run_check(tmp_path, rows, *, mode="required", journeys=None):
+def run_check(tmp_path, rows, *, mode="required", journeys=None, file="smoke.spec.ts"):
     report = tmp_path / "report.json"
     if rows is not None:
         report.write_text(json.dumps({
             "stats": {"expected": 99},
             "suites": [{"suites": [{"specs": [{
-                "file": "smoke.spec.ts", "title": "Save setting", "tests": rows,
+                "file": file, "title": "Save setting", "tests": rows,
             }]}]}],
         }))
     return subprocess.run(
@@ -68,3 +70,28 @@ def test_missing_current_report_does_not_use_another_file(tmp_path):
     assert run_check(tmp_path, [attempt("passed")]).returncode == 0
     (tmp_path / "report.json").rename(tmp_path / "previous.json")
     assert run_check(tmp_path, None).returncode == 1
+
+
+def test_setup_file_in_selected_project_does_not_count(tmp_path):
+    result = run_check(
+        tmp_path, [attempt("passed")], journeys=[{"project": "chromium"}], file="auth.setup.ts",
+    )
+    assert result.returncode == 1
+    assert "missing" in result.stdout
+
+
+def test_private_report_reaches_existing_classifier(tmp_path):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/e2e-playwright-reusable.yml").read_text())
+    step = next(row for row in workflow["jobs"]["e2e"]["steps"] if row.get("id") == "classify_inputs")
+    output = tmp_path / "github-output"
+    report = str(tmp_path / "private" / "results.json")
+    assert step["env"]["JOURNEY_REPORT"] == "${{ steps.journey_report.outputs.path }}"
+    subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        env={
+            "PATH": os.environ["PATH"], "WORKDIR": "app", "GITHUB_OUTPUT": str(output),
+            "JOURNEY_REPORT": report, "CLASSIFY_RESULTS_IN": "test-results/",
+        },
+        check=True,
+    )
+    assert output.read_text().splitlines() == ["results<<EOF", report, "app/test-results/", "EOF"]

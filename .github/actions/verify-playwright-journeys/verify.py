@@ -6,7 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "lib"))
+from failure_class import is_setup_location
 
 
 def read_requirements(raw: str) -> list[dict[str, str]]:
@@ -29,7 +33,8 @@ def iter_tests(suites):
     for suite in suites:
         for spec in suite.get("specs", []):
             for test in spec["tests"]:
-                yield spec, test
+                if not is_setup_location(project=test["projectName"], file=spec["file"]):
+                    yield spec, test
         yield from iter_tests(suite.get("suites", []))
 
 
