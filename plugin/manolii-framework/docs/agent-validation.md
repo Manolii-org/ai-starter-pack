@@ -70,6 +70,18 @@ bounded repeated observations, not an atomic filesystem snapshot: concurrent
 writes that occur after an observation or fully reverse between observations
 cannot be ruled out. Observable changes fail closed.
 
+Execution and explicit-layout installation take an advisory lock on the local
+checkout directory. An overlapping invocation holds before it can replace or
+remove another run's receipt. Separate worktrees continue independently.
+Planning remains read-only. Cached and fresh passes both require any local
+recovery journal to be complete when the receipt is published.
+
+The explicit-layout installer and validator share a 32 MiB recovery journal
+limit. The installer checks the largest possible journal before replacing any
+managed files. Keep an older oversized journal private and have the checkout
+owner verify its status and installed file state before archiving a completed
+record. Keep prepared records in place until the owner reconciles the install.
+
 Install only on an isolated task branch. The installer preserves the owner's
 integration `base` and optional `protected_branches`, including the current
 recipe when a replacement is supplied. Policy sync keeps every previously

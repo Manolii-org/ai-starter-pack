@@ -8,7 +8,8 @@ just like package.json; never run a fork's configuration with privileged env.
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 import fnmatch
 import hashlib
 import hmac
@@ -28,6 +29,8 @@ from typing import Callable, NamedTuple
 
 SCHEMA = "agent-check/v1"
 STATE = ".ai/agent-checks"
+LAYOUT_RECOVERY = f"{STATE}/layout-recovery.json"
+MAX_LAYOUT_RECOVERY_BYTES = 32 * 1024 * 1024
 GIT_TIMEOUT = 30
 EVIDENCE_GIT = ("git", "-c", "core.fsmonitor=false")
 # Owner check/environment names cannot shadow framework stability failures.
@@ -1569,19 +1572,101 @@ class UnqualifiedFileRead(ValueError):
 
 
 def open_qualified_file(path: Path) -> int:
+    return open_qualified_path(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+
+
+def open_qualified_path(path: Path, mode: int) -> int:
     if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
             or os.open not in os.supports_dir_fd):
         raise UnqualifiedFileRead("no qualified file descriptor reader")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    search_mode = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+    flags = search_mode | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, flags)
     try:
         for part in path.parts[1:-1]:
             child = os.open(part, flags, dir_fd=parent)
             os.close(parent)
             parent = child
-        return os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
+        return os.open(path.name, mode | os.O_NOFOLLOW, dir_fd=parent)
     finally:
         os.close(parent)
+
+
+class CheckoutValidation(NamedTuple):
+    require_owner: Callable[[], None]
+    revoke_receipt: Callable[[], None]
+
+
+@contextmanager
+def checkout_validation_lock(root: Path) -> Iterator[CheckoutValidation]:
+    """Give one validator or installer exclusive ownership in this worktree."""
+    try:
+        import fcntl
+    except ImportError:
+        raise ValueError("checkout validation requires advisory file locking") from None
+
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = open_qualified_path(root, directory_flags)
+    try:
+        details = os.fstat(descriptor)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another validation or installation owns this checkout") from None
+
+        def require_owner() -> None:
+            if not os.path.samestat(root.lstat(), details):
+                raise ValueError("checkout validation lock was replaced")
+
+        def revoke_receipt() -> None:
+            require_owner()
+            with suppress(FileNotFoundError):
+                parent = open_qualified_path(root / STATE, directory_flags)
+                try:
+                    os.unlink("receipt.json", dir_fd=parent)
+                finally:
+                    os.close(parent)
+
+        require_owner()
+        yield CheckoutValidation(require_owner, revoke_receipt)
+    finally:
+        os.close(descriptor)
+
+
+def require_completed_layout_install(root: Path) -> None:
+    """Read private recovery evidence without following links or logging it."""
+    path = root / LAYOUT_RECOVERY
+    try:
+        descriptor = open_qualified_file(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ValueError("invalid layout recovery journal path") from None
+    with os.fdopen(descriptor, "rb") as stream:
+        details = os.fstat(stream.fileno())
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+            raise ValueError("invalid layout recovery journal")
+        raw = stream.read(MAX_LAYOUT_RECOVERY_BYTES + 1) if details.st_size <= MAX_LAYOUT_RECOVERY_BYTES else None
+    if raw is None or len(raw) > MAX_LAYOUT_RECOVERY_BYTES:
+        raise ValueError("layout recovery journal exceeds 32 MiB and requires reconciliation")
+
+    def unique_mapping(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate recovery journal field")
+        return record
+
+    try:
+        record = json.loads(raw, object_pairs_hook=unique_mapping)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid layout recovery journal") from None
+    if (not isinstance(record, dict) or set(record) != {"schema", "status", "before", "completed"}
+            or record["schema"] != "agent-validation-recovery/v1"
+            or record["status"] not in ("prepared", "complete")
+            or not isinstance(record["before"], dict) or not isinstance(record["completed"], list)):
+        raise ValueError("invalid layout recovery journal")
+    if record["status"] == "prepared":
+        raise ValueError("layout installation recovery is incomplete")
 
 
 def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None:
@@ -1730,6 +1815,8 @@ def main(argv=None) -> int:
     requested_root = args.repo_root.absolute()
     inherited = git_environment()
     receipt_path = None
+    validation_lock = ExitStack()
+    checkout: CheckoutValidation | None = None
     try:
         require_source_scope(requested_root)
         try:
@@ -1738,10 +1825,12 @@ def main(argv=None) -> int:
             raise _source_scope_failure(error) from None
         if not args.plan:
             state = inside(root, STATE)
+            checkout = validation_lock.enter_context(checkout_validation_lock(root))
             receipt_path = state / "receipt.json"
             # Revoke old evidence before config, Git or setup can block this
             # execution. Planning remains a read-only operation.
-            receipt_path.unlink(missing_ok=True)
+            checkout.revoke_receipt()
+            require_completed_layout_install(root)
             before = snapshot(root)
         config = config_for(root)
         plan = plan_for(root, config, args.base)
@@ -1756,6 +1845,8 @@ def main(argv=None) -> int:
             print(json.dumps({**plan, "tool_versions": tools}, indent=2))
             return 0
         assert receipt_path is not None
+        assert checkout is not None
+        require_lock_owner = checkout.require_owner
         # Receipts must be ignored even before first use; never commit local
         # evidence or accidentally add it to its own cache fingerprint.
         if subprocess.run(["git", "check-ignore", "-q", f"{STATE}/receipt.json"],
@@ -1984,6 +2075,12 @@ def main(argv=None) -> int:
                              ["dependency-readiness-unavailable" if unavailable else "dependency-readiness"])
             return dependency_status == "passed"
 
+        def ready_to_publish() -> bool:
+            stable = dependencies_stable()
+            require_lock_owner()
+            require_completed_layout_install(root)
+            return stable
+
         require_stable_inputs()
         dependencies_stable()
         if cache_reusable and all(r["status"] == "passed" for r in results) and cache.is_file() and not args.no_cache:
@@ -1998,7 +2095,7 @@ def main(argv=None) -> int:
                 require_stable_inputs()
                 if all(r["status"] == "passed" for r in results):
                     previous = {**previous, "provider": args.provider, "cached": True}
-                    if write_json(receipt_path, previous, before_publish=dependencies_stable):
+                    if write_json(receipt_path, previous, before_publish=ready_to_publish):
                         print(f"AGENT-CHECK-CACHED {candidate_digest[:12]}")
                         return 0
         if all(r["status"] == "passed" for r in results):
@@ -2012,12 +2109,14 @@ def main(argv=None) -> int:
         # Compare ready paths after the source scan and after staging the
         # receipt, immediately before replacing the public path.
         if all(r["status"] == "passed" for r in results):
-            published = write_json(receipt_path, receipt, before_publish=dependencies_stable)
+            published = write_json(receipt_path, receipt, before_publish=ready_to_publish)
         else:
             dependencies_stable()
             published = False
         outcome = "passed" if published else "failed"
         if not published:
+            require_lock_owner()
+            require_completed_layout_install(root)
             receipt.update(outcome=outcome, cache_reusable=cache_reusable)
             write_json(receipt_path, receipt)
         if outcome == "passed" and cache_reusable:
@@ -2043,13 +2142,15 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return SOURCE_SCOPE_EXIT
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        if receipt_path is not None:
+        if receipt_path is not None and checkout is not None:
             try:
-                receipt_path.unlink(missing_ok=True)
-            except OSError as cleanup_error:
+                checkout.revoke_receipt()
+            except (OSError, ValueError) as cleanup_error:
                 print(f"AGENT-CHECK-BLOCKED: cannot revoke receipt: {cleanup_error}", file=sys.stderr)
         print(f"AGENT-CHECK-BLOCKED: {exc}", file=sys.stderr)
         return 2
+    finally:
+        validation_lock.close()
 
 
 if __name__ == "__main__":
