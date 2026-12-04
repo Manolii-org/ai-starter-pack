@@ -16,7 +16,7 @@ jobs:
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       !contains(github.event.pull_request.labels.*.name, 'skip-ai-review')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 3
     steps:
       - name: Write inert exact-revision request
