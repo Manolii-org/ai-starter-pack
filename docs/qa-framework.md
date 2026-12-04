@@ -179,6 +179,14 @@ Playwright specs and which integrates with Vercel previews) is an
 alternative for L5. It is a vendor and cost decision for the owner; the
 scheduled reusable needs no new vendor.
 
+**Verify required journeys.** In the existing Playwright job, add a JSON
+reporter alongside the existing reporters and set `journey_evidence_mode`
+to `advisory`. Declare a selector for each must-pass test in
+`expected_journeys`. Pin `pack_ref` to the same SHA as the reusable workflow.
+A missing, skipped or expected-failure test cannot satisfy its selector.
+A pass on retry is reported separately. Try a deliberate skipped journey in
+native CI before switching that caller to `required`.
+
 **Writing new e2e specs.** Playwright Test Agents (`npx playwright init-agents`,
 v1.56+) can draft a plan and specs for a new journey. Review generated specs
 like any code. Keep the healer local: self-healing selectors in CI can hide
