@@ -82,10 +82,13 @@ normal protected PR merge. These holds suppress duplicate editors on the same
 head. This metadata observation is not an atomic policy lock; the owning writer
 and native controls must continue enforcing protections if policy changes.
 
-Reusable callers keep the existing optional `GH_PAT` secret. The standalone
-caller keeps `MN_GH_AUTOMATION_TOKEN`. These must be owning-entity, CI-triggering
-publication credentials; there is no built-in-token publication fallback.
-Missing publication access does not prevent independent local implementation.
+When `GH_AUTOMATION_APP_ID` is configured, the admitted publisher uses
+`GH_AUTOMATION_APP_PRIVATE_KEY` to mint a short-lived installation token for the
+repository with Contents write permission. A failed mint holds publication.
+With the App unset, reusable callers use their optional `GH_PAT` and the
+standalone caller uses `MN_GH_AUTOMATION_TOKEN`. Publication requires an
+owning-entity credential that triggers CI. Local implementation can proceed
+while publication is held.
 Unpublished implementation is retained as a seven-day recovery artifact containing
 a Git bundle and bounded metadata, without execution logs or authentication files.
 The unprivileged editor captures committed candidate data before publication.

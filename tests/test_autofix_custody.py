@@ -323,9 +323,14 @@ def test_actual_editor_cannot_publish_and_controller_is_custody_gated(variant):
         assert "steps.custody.outputs.skip == 'true'" in activation
         assert "steps.custody_dispatch.outputs.skip == 'true'" in activation
     assert 'do not push' in editor['with']['prompt']
-    assert publisher['env']['PUBLISH_TOKEN'] in {'${{ secrets.GH_PAT }}','${{ secrets.MN_GH_AUTOMATION_TOKEN }}'}
+    existing_writer = 'GH_PAT' if variant == 'reusable' else 'MN_GH_AUTOMATION_TOKEN'
+    assert publisher['env']['PUBLISH_TOKEN'] == (
+        '${{ steps.github-app.outputs.token || '
+        f"(vars.GH_AUTOMATION_APP_ID == '' && secrets.{existing_writer}) || '' }}}}"
+    )
     for other in job['steps']:
         assert not any('secrets.GH_PAT' in str(v) or 'secrets.MN_GH_AUTOMATION_TOKEN' in str(v)
+                       or 'secrets.GH_AUTOMATION_APP_PRIVATE_KEY' in str(v)
                        for v in other.get('env',{}).values())
 
 

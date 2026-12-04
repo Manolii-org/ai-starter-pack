@@ -59,6 +59,9 @@ on:
       LITELLM_MASTER_KEY:
         required: false
         description: Required when provider_mode=proxy.
+      GH_AUTOMATION_APP_PRIVATE_KEY:
+        required: false
+        description: Private key for the explicitly configured publication App.
       GH_PAT:
         required: false
         description: CI-triggering publication credential; absent permits local repair but holds publication.
@@ -597,6 +600,18 @@ jobs:
       with:
         name: autofix-candidate-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/autofix-candidate-data
+    - name: Mint the repository publication token
+      id: github-app
+      if: vars.GH_AUTOMATION_APP_ID != '' && github.event.repository.name != '' && format('{0}/{1}', github.repository_owner, github.event.repository.name)
+        == github.repository && steps.lock.outputs.go == 'true' && steps.custody_publish.outputs.skip == 'false'
+      continue-on-error: true
+      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+      with:
+        app-id: ${{ vars.GH_AUTOMATION_APP_ID }}
+        private-key: ${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+        permission-contents: write
     - name: Publish and verify the repair
       id: publish
       env:
@@ -605,7 +620,7 @@ jobs:
         EXPECTED_HEAD: ${{ inputs.head_sha }}
         HEAD_REF: ${{ inputs.head_ref }}
         READ_TOKEN: ${{ github.token }}
-        PUBLISH_TOKEN: ${{ secrets.MN_GH_AUTOMATION_TOKEN }}
+        PUBLISH_TOKEN: ${{ steps.github-app.outputs.token || (vars.GH_AUTOMATION_APP_ID == '' && secrets.MN_GH_AUTOMATION_TOKEN) || '' }}
         PUBLICATION_ADMITTED: ${{ steps.lock.outputs.go == 'true' && steps.custody_publish.outputs.skip == 'false' }}
         AUTOFIX_PACKET_DIR: ${{ runner.temp }}/autofix-candidate-data
       run: |
@@ -2233,6 +2248,19 @@ jobs:
       with:
         name: autofix-candidate-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ runner.temp }}/autofix-candidate-data
+    - name: Mint the repository publication token
+      id: github-app
+      if: vars.GH_AUTOMATION_APP_ID != '' && github.event.repository.name != '' && format('{0}/{1}', github.repository_owner, github.event.repository.name)
+        == github.repository && steps.ref.outputs.skip == 'false' && steps.pr.outputs.skip == 'false' && steps.budget.outputs.skip == 'false'
+        && steps.custody_publish.outputs.skip == 'false'
+      continue-on-error: true
+      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+      with:
+        app-id: ${{ vars.GH_AUTOMATION_APP_ID }}
+        private-key: ${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+        permission-contents: write
     - name: Publish and verify the repair
       id: publish
       env:
@@ -2241,7 +2269,7 @@ jobs:
         EXPECTED_HEAD: ${{ steps.ref.outputs.head_sha }}
         HEAD_REF: ${{ steps.ref.outputs.head_ref }}
         READ_TOKEN: ${{ github.token }}
-        PUBLISH_TOKEN: ${{ secrets.GH_PAT }}
+        PUBLISH_TOKEN: ${{ steps.github-app.outputs.token || (vars.GH_AUTOMATION_APP_ID == '' && secrets.GH_PAT) || '' }}
         PUBLICATION_ADMITTED: ${{ steps.ref.outputs.skip == 'false' && steps.pr.outputs.skip == 'false' && steps.budget.outputs.skip == 'false'
           && steps.custody_publish.outputs.skip == 'false' }}
         AUTOFIX_PACKET_DIR: ${{ runner.temp }}/autofix-candidate-data

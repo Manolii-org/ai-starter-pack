@@ -197,8 +197,8 @@ table.
 | **migration-run-gate-reusable** | `db_image` (req), `db_ports_json` (req), `db_env_json` (req), `db_options=''`, `migrations_env_json` (req), `workdir=.`, `adapter=alembic`, `python_version=3.12`, `runs_on=ubuntu-latest`, `install_command` (req), `setup_command=''`, `run_prefix=''`, `downgrade_steps=1`, `alembic_check=false: boolean`, `url_env_var=ALEMBIC_DATABASE_URL` | none | none |
 | **outcome-check-reusable** | `outcome` (req), `operation` (req), `summary` (req), `head_sha=''` | none | none |
 | **pr-assessment-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `pack_ref=v1`, `trusted_sync_author_id=215220684: number`, `jev_judge_shadow=off`, `jev_entity=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `JEV_TYPESAFE_API_KEY` | none |
-| **pr-autofix-execution-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''`, `variant` (req), `skip=''`, `pr_number=''`, `head_ref=''`, `head_sha=''`, `trigger_workflow=''`, `trigger_run_url=''`, `allowed_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_PAT`, `MN_GH_AUTOMATION_TOKEN`, `LLM_API_KEY` | `activation`, `publication`, `published_sha` |
-| **pr-autofix-loop-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_PAT` | `published_sha`, `publication`, `activation` |
+| **pr-autofix-execution-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''`, `variant` (req), `skip=''`, `pr_number=''`, `head_ref=''`, `head_sha=''`, `trigger_workflow=''`, `trigger_run_url=''`, `allowed_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_AUTOMATION_APP_PRIVATE_KEY`, `GH_PAT`, `MN_GH_AUTOMATION_TOKEN`, `LLM_API_KEY` | `activation`, `publication`, `published_sha` |
+| **pr-autofix-loop-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_AUTOMATION_APP_PRIVATE_KEY`, `GH_PAT` | `published_sha`, `publication`, `activation` |
 | **pre-production-tier-reusable** | `gates` (req), `budget_minutes=45: number`, `job_timeout_minutes=60: number`, `runs_on=ubuntu-latest`, `max_parallel=4: number`, `environment=''`, `checkout_fetch_depth=0: number`, `open_issue_on_failure=false: boolean` | `GATE_SECRETS` | `verdict`, `breakdown` |
 | **restore-drill-reusable** | `resource_group` (req), `sql_server` (req), `source_database` (req), `sanity_queries=SELECT COUNT(*) AS table_count FROM INFORMATION_SCHEMA.TABLES`, `db_auth=sql-auth`, `sqlcmd_version=1.9.0`, `sqlcmd_sha256=b896bac71cf6ad8feca125bb42be61999116d8566a078ed475893372ccf8c0f2`, `timeout_minutes=45: number`, `runs_on=ubuntu-latest` | `DRILL_SQL_USER`, `DRILL_SQL_PASSWORD`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | none |
 | **secret-scan-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `python_version=3.12`, `require_gitleaks_license=false: boolean`, `npm_audit_omit_dev=false: boolean`, `gitleaks_version=8.30.0`, `fail_on_inert=false: boolean`, `engine=gitleaks`, `trufflehog_version=3.95.5`, `trufflehog_sha256=8d151a19465973bec226be5992a2a11b053f4ab92c77861f642089892ae9aa58`, `trufflehog_only_verified=true: boolean`, `osv_scanner=off` | `GITLEAKS_LICENSE` | `npm_audit_activation`, `pip_audit_activation` |
@@ -668,9 +668,10 @@ claim is present. Never change provider just to resume a blocked native owner.
 
 `activation` remains the legacy execution-file signal, not successful handling. Additive
 `publication` and `published_sha` outputs report verified controller publication.
-The editor uses read-only code credentials; optional `GH_PAT` is available only
-to the trusted publisher. Without it, local repair can proceed and unpublished
-Git objects are retained for seven days, but publication remains unfinished.
+The editor uses read-only code credentials. Publication requires a token minted
+by the configured App, or `GH_PAT` when the App is unset. Without an eligible
+publication token, the publisher retains Git objects for seven days and reports
+`publication_credential_unavailable`.
 New-head CI/review/merge and the parent outcome require separate verification.
 See [custody and publication](../../docs/pr-autofix-loop-policy.md). The public
 caller delegates to `pr-autofix-execution-reusable.yml` at the same framework
@@ -678,6 +679,12 @@ commit. Copy installations must adopt both workflow files atomically. The existi
 caller lock covers editing and isolated publication; the additive nested job
 names require review if consumer policies bind individual check names. The
 internal workflow is an implementation detail; retain the public caller API.
+
+An owner can set `GH_AUTOMATION_APP_ID` and supply the matching
+`GH_AUTOMATION_APP_PRIVATE_KEY` to opt in to a repository-scoped publisher.
+The publisher mints one installation token after its admission checks and
+requests only Contents write permission. A mint failure holds publication
+and keeps the candidate with its owner. An App-only caller can omit `GH_PAT`.
 
 **Optional `workflow_run`:** The reusable supports `workflow_run` triggers to retry
 failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail).
@@ -752,9 +759,7 @@ inputs that the action ignored, so Autofix never ran — after upgrading it
 pushes `[autofix]` commits and spends tokens. A dispatched agent step that
 produces no `execution_file` fails the job; skips (loop-break, budget,
 `skip-ai-review`, bot actors other than the relay, actors without write
-access) stay green. `GH_PAT` is optional; without it the trusted publisher
-does not push, retains unpublished Git objects, and reports
-`publication_credential_unavailable`.
+access) stay green.
 
 **Model (lean by default).** The agent always runs with an explicit model:
 the reusable's `model` input, or the standalone's repository variable
