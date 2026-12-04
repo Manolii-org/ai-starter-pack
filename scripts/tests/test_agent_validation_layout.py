@@ -367,6 +367,27 @@ def test_absolute_layout_under_ambient_alias_uses_selected_owner(producers, cons
     assert alias.is_symlink()
 
 
+def test_explicit_install_defers_to_receipt_owner_then_revokes_old_evidence(producers, consumer):
+    source, _ = producers["source"]
+    module = imported(source)
+    runner = module.load_module("receipt_fixture_runner", source / "scripts/agent-check.py")
+    receipt = consumer / runner.STATE / "receipt.json"
+    receipt.parent.mkdir()
+    receipt.write_text('{"outcome":"passed"}')
+    before = snapshot(consumer)
+
+    with runner.checkout_validation_lock(consumer):
+        blocked = invoke(source, consumer)
+        assert blocked.returncode == 2, blocked.stderr
+        assert "another validation or installation owns this checkout" in blocked.stderr
+    assert snapshot(consumer) == before
+
+    applied = invoke(source, consumer)
+    assert applied.returncode == 0, applied.stderr
+    assert not receipt.exists()
+    assert json.loads((consumer / RECOVERY).read_text())["status"] == "complete"
+
+
 @pytest.mark.parametrize("kind", ["source", "plugin", "registry"])
 def test_apply_check_dry_run_idempotence_and_installed_entrypoint(producers, consumer, kind):
     """Producer and installed entrypoints retain the same six-byte bundle and origin."""

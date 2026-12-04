@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import fnmatch
 import hashlib
 import io
@@ -177,7 +178,7 @@ def watch_installed_mode(plan, logical: str, path: Path):
     plan.validators.append(unchanged)
 
 
-def state(path: Path):
+def state(path: Path, *, max_bytes: int | None = None):
     """Identity and content, without following a final symlink."""
     try:
         info = path.lstat()
@@ -191,7 +192,12 @@ def state(path: Path):
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"non-regular installation path: {path}")
     with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
-        data = stream.read()
+        after = os.fstat(stream.fileno())
+        if max_bytes is not None and after.st_size > max_bytes:
+            raise ValueError("layout recovery journal exceeds the validation limit and requires reconciliation")
+        data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError("layout recovery journal exceeds the validation limit and requires reconciliation")
         after = os.fstat(stream.fileno())
     if (after.st_dev, after.st_ino, after.st_mode, after.st_mtime_ns, after.st_ctime_ns) != (
             *identity, info.st_mtime_ns, info.st_ctime_ns):
@@ -266,15 +272,26 @@ class OutputPlan:
         self.validators: list[Callable[[], None]] = []
         self.completed: list[str] = []
         self.journal: Path | None = None
+        self.recovery_limit: int | None = None
+        self.resources = ExitStack()
+        self.revoke_validation_receipt: Callable[[], None] | None = None
         mask = os.umask(0)
         os.umask(mask)
         self.new_mode = 0o666 & ~mask
         self._link_handles: dict[Path, io.FileIO] = {}
 
     def close(self):
-        while self._link_handles:
-            _, handle = self._link_handles.popitem()
-            handle.close()
+        try:
+            while self._link_handles:
+                _, handle = self._link_handles.popitem()
+                handle.close()
+        finally:
+            self.resources.close()
+
+    def observed(self, path: Path):
+        if path == self.journal:
+            return state(path, max_bytes=self.recovery_limit)
+        return state(path)
 
     def pin_link(self, path: Path, current):
         """Pin supported links; default inputs otherwise use repeated snapshots."""
@@ -319,7 +336,7 @@ class OutputPlan:
                 handle.close()
 
     def watch(self, path: Path):
-        current = state(path)
+        current = self.observed(path)
         if current is not None and current[0] == "link":
             self.pin_link(path, current)
         if path in self.watched and self.watched[path] != current:
@@ -359,7 +376,7 @@ class OutputPlan:
             validate()
         for path, expected in self.watched.items():
             require_exact_case(path, self.root)
-            current = state(path)
+            current = self.observed(path)
             if current is not None and current[0] == "link":
                 self.pin_link(path, current)
             if current != expected:
@@ -367,7 +384,7 @@ class OutputPlan:
 
     def mkdirs(self, parent: Path):
         for path in [*reversed(parent.parents), parent]:
-            current = state(path)
+            current = self.observed(path)
             if current != self.watched[path]:
                 raise ValueError(f"parent changed before creation: {path}")
             if current is None:
@@ -401,7 +418,7 @@ class OutputPlan:
             os.replace(temporary, path.name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
             temporary = None
             os.fsync(descriptor)
-            current = state(path)
+            current = self.observed(path)
             if current is None or current[0] != "file" or current[-1] != data:
                 raise ValueError(f"replacement outcome changed; reconcile: {path}")
             self.watched[path] = current
@@ -440,7 +457,7 @@ class OutputPlan:
                 os.chmod(name, mode)
             os.replace(name, path)
             published = True
-            current = state(path)
+            current = self.observed(path)
             if current is None or current[0] != "file" or current[-1] != data:
                 raise ValueError(f"replacement outcome changed; reconcile: {path}")
             self.watched[path] = current
@@ -463,13 +480,24 @@ class OutputPlan:
 
     def apply(self, stale: list[Path]):
         self.revalidate()
-        recovery = {"schema": "agent-validation-recovery/v1", "status": "prepared",
-                    "completed": [], "before": {str(path.relative_to(self.root)): {
-                        "mode": stat.S_IMODE(self.watched[path][1][2]) if self.watched[path] else None,
-                        "base64": base64.b64encode(self.watched[path][-1]).decode()
-                        if self.watched[path] and self.watched[path][0] == "file" else None,
-                        "wanted_sha256": digest(self.outputs[path])} for path in stale}}
+        recovery: dict[str, Any] = {}
         if self.journal:
+            limit = self.recovery_limit
+            assert limit is not None
+            before_bytes = sum(len(self.watched[path][-1]) for path in stale if self.watched[path])
+            if before_bytes * 4 // 3 > limit:
+                raise ValueError("installation would exceed the layout recovery journal limit")
+            recovery = {"schema": "agent-validation-recovery/v1", "status": "prepared",
+                        "completed": [], "before": {str(path.relative_to(self.root)): {
+                            "mode": stat.S_IMODE(self.watched[path][1][2]) if self.watched[path] else None,
+                            "base64": base64.b64encode(self.watched[path][-1]).decode()
+                            if self.watched[path] and self.watched[path][0] == "file" else None,
+                            "wanted_sha256": digest(self.outputs[path])} for path in stale}}
+            longest = {**recovery, "completed": [str(path.relative_to(self.root)) for path in stale]}
+            if len(encoded(longest)) > limit:
+                raise ValueError("installation would exceed the layout recovery journal limit")
+            assert self.revoke_validation_receipt is not None
+            self.revoke_validation_receipt()
             self.replace(self.journal, encoded(recovery), 0o600)
         in_flight = None
         try:
@@ -478,11 +506,11 @@ class OutputPlan:
                 self.replace(path, self.outputs[path], self.output_mode(path))
                 self.completed.append(in_flight)
                 in_flight = None
-                recovery["completed"] = list(self.completed)
                 if self.journal:
+                    recovery["completed"] = list(self.completed)
                     self.replace(self.journal, encoded(recovery), 0o600)
-            recovery["status"] = "complete"
             if self.journal:
+                recovery["status"] = "complete"
                 self.replace(self.journal, encoded(recovery), 0o600)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             # Keep prepared/per-file evidence; never auto-restore over a writer.
@@ -731,7 +759,7 @@ def build_plan(args):
     complete = False
     try:
         result = _build_plan(args, plan, requested_root=requested_root, recipe_path=recipe_path,
-                             scope_commit=scope_commit)
+                             scope_commit=scope_commit, scope_runner=scope_runner)
         complete = True
         return result
     finally:
@@ -739,7 +767,8 @@ def build_plan(args):
             plan.close()
 
 
-def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path, scope_commit: str | None):
+def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path, scope_commit: str | None,
+                scope_runner):
     explicit, root = plan.layout, plan.root
     context: dict = {}
     if explicit:
@@ -823,8 +852,18 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
         plan.regular_path(path.parent, directory=True)
         plan.watch(path)
     if explicit:
-        plan.journal = plan.regular_path(safe(root, RECOVERY))
         require_private_recovery(plan)
+        if not (args.check or args.dry_run):
+            checkout = plan.resources.enter_context(scope_runner.checkout_validation_lock(root))
+            plan.validators.append(checkout.require_owner)
+            plan.revoke_validation_receipt = checkout.revoke_receipt
+        try:
+            scope_runner.require_completed_layout_install(root)
+        except ValueError as exc:
+            raise ValueError(f"incomplete/malformed recovery evidence; reconcile without replay ({exc})") from None
+        plan.recovery_limit = scope_runner.MAX_LAYOUT_RECOVERY_BYTES
+        plan.journal = safe(root, RECOVERY)
+        plan.regular_path(plan.journal)
     plan.revalidate()
     module = load_module("sync_agent_validation", sources["scripts/sync-agent-validation.py"],
                          plan.watched[sources["scripts/sync-agent-validation.py"]][-1])
@@ -836,13 +875,6 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
         plan.add(path, text.encode(), "instructions")
     if explicit and root / context["layout_file"]["path"] in plan.outputs:
         raise ValueError("bundle output overlaps the tracked owner layout")
-    journal_path = plan.journal
-    if journal_path is not None and journal_path.exists():
-        journal = strict_json(plan.read(journal_path))
-        if (not isinstance(journal, dict) or set(journal) != {"schema", "status", "before", "completed"}
-                or journal["schema"] != "agent-validation-recovery/v1" or journal["status"] != "complete"
-                or not isinstance(journal["before"], dict) or not isinstance(journal["completed"], list)):
-            raise ValueError("incomplete/malformed recovery evidence; reconcile without replay")
     plan.revalidate()
     return plan, config, owned
 

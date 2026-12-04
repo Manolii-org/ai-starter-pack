@@ -1810,6 +1810,69 @@ class AgentCheckTests(unittest.TestCase):
                         self.assertEqual(runner.main(["--repo-root", str(self.root), "--no-cache"]), 2)
                 self.assertFalse(receipt.exists(), "blocked execution retained an older PASS receipt")
 
+    def test_overlapping_run_cannot_revoke_or_publish_during_fresh_or_cached_validation(self):
+        self.change_source()
+        self.run_check()
+        runner = load("agent-check")
+        real_write = runner.write_json
+        for option, cached in (("--no-cache", False), (None, True)):
+            with self.subTest(cached=cached):
+                publications = []
+
+                def competing_run(path, value, **kwargs):
+                    if path.name == "receipt.json":
+                        blocked = self.run_check(expected=2)
+                        self.assertIn("another validation or installation owns this checkout", blocked.stderr)
+                        self.assertFalse(path.exists())
+                        publications.append(value["cached"])
+                    return real_write(path, value, **kwargs)
+
+                args = ["--repo-root", str(self.root), *([option] if option else [])]
+                with mock.patch.object(runner, "write_json", side_effect=competing_run):
+                    self.assertEqual(runner.main(args), 0)
+                self.assertEqual(publications, [cached])
+                self.assertIs(self.receipt()["cached"], cached)
+
+    def test_prepared_recovery_holds_before_fresh_and_cached_receipt_publication(self):
+        self.change_source()
+        runner = load("agent-check")
+        receipt = self.root / runner.STATE / "receipt.json"
+        journal = self.root / runner.LAYOUT_RECOVERY
+        prepared = {"schema": "agent-validation-recovery/v1", "status": "prepared",
+                    "before": {}, "completed": []}
+        real_write = runner.write_json
+
+        def prepare_at_publish(path, value, **kwargs):
+            if path == receipt:
+                journal.write_text(json.dumps(prepared))
+            return real_write(path, value, **kwargs)
+
+        for option in ("--no-cache", None):
+            with self.subTest(option=option):
+                self.run_check()
+                args = ["--repo-root", str(self.root), *([option] if option else [])]
+                with mock.patch.object(runner, "write_json", side_effect=prepare_at_publish):
+                    self.assertEqual(runner.main(args), 2)
+                self.assertFalse(receipt.exists())
+                held = self.run_check(expected=2)
+                self.assertIn("layout installation recovery is incomplete", held.stderr)
+                self.assertEqual(json.loads(journal.read_text()), prepared)
+                journal.write_text(json.dumps({**prepared, "status": "complete"}))
+                self.run_check()
+                journal.unlink()
+
+    def test_oversized_recovery_journal_revokes_receipt_and_retains_evidence(self):
+        self.run_check()
+        runner = load("agent-check")
+        journal = self.root / runner.LAYOUT_RECOVERY
+        size = runner.MAX_LAYOUT_RECOVERY_BYTES + 1
+        with journal.open("wb") as stream:
+            stream.truncate(size)
+        held = self.run_check(expected=2)
+        self.assertIn("layout recovery journal exceeds 32 MiB", held.stderr)
+        self.assertFalse((self.root / runner.STATE / "receipt.json").exists())
+        self.assertEqual(journal.stat().st_size, size)
+
     def test_ci_toolchain_mismatch_is_incomplete_validation(self):
         self.config["tool_requirements"] = {"python": "Python 0."}
         self.save_config()
@@ -3202,6 +3265,27 @@ class AgentCheckTests(unittest.TestCase):
         self.assertFalse(self.receipt()["cached"])
 
 class SurfaceTests(unittest.TestCase):
+    def test_installation_limit_holds_before_replacing_managed_outputs_or_receipt(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = installer.OutputPlan(root, layout=True)
+            self.addCleanup(plan.close)
+            plan.journal = root / installer.RECOVERY
+            plan.recovery_limit = 256
+            plan.revoke_validation_receipt = mock.Mock()
+            target = root / "owner-notes.md"
+            original = b"existing notes\n" * 20
+            target.write_bytes(original)
+            plan.regular_path(plan.journal)
+            plan.add(target, b"new notes", "fixture")
+
+            with self.assertRaisesRegex(ValueError, "would exceed the layout recovery journal limit"):
+                plan.apply([target])
+            self.assertEqual(target.read_bytes(), original)
+            self.assertFalse(plan.journal.exists())
+            plan.revoke_validation_receipt.assert_not_called()
+
     def test_installer_rejects_malformed_checks_and_paths_without_writes_or_traceback(self):
         cases = [None, {}, "checks", [None], ["check"], [{"paths": None}],
                  [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}],
