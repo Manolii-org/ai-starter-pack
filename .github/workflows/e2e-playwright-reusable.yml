@@ -128,7 +128,7 @@ on:
         required: false
         default: v1
         description: >-
-          Ref of Manolii-org/ai-starter-pack to load the auxiliary actions
+          Ref of Manolii-org/ai-starter-pack to load the auxiliary scripts
           from. Callers on an immutable pin should pass the same SHA.
       classify_results:
         type: string
@@ -405,11 +405,14 @@ jobs:
         id: verify_journeys
         if: ${{ !cancelled() && inputs.journey_evidence_mode != 'off' }}
         continue-on-error: ${{ inputs.journey_evidence_mode == 'advisory' }}
-        uses: ./.manolii-pack-classifier/.github/actions/verify-playwright-journeys
-        with:
-          mode: ${{ inputs.journey_evidence_mode }}
-          journeys: ${{ inputs.expected_journeys }}
-          reports: ${{ steps.journey_report.outputs.path }}
+        shell: bash
+        env:
+          JOURNEY_MODE: ${{ inputs.journey_evidence_mode }}
+          JOURNEY_SELECTORS: ${{ inputs.expected_journeys }}
+          JOURNEY_REPORT: ${{ steps.journey_report.outputs.path }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/.manolii-pack-classifier/.github/actions/verify-playwright-journeys/verify.py" \
+            --mode "$JOURNEY_MODE" --journeys "$JOURNEY_SELECTORS" --report "$JOURNEY_REPORT"
 
       - name: Remove private Playwright JSON report
         if: ${{ always() && steps.journey_report.outputs.path != '' }}
