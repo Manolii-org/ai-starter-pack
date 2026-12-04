@@ -330,6 +330,7 @@ def assemble_hooks_and_scripts(rendered: Path, out: Path) -> dict:
     # Policy travels with the runner for plugin-only sessions too; check
     # recipes remain repository-owned and are never silently installed.
     (out / "docs").mkdir(exist_ok=True)
+    shutil.copy2(rendered / "docs/agent-release-experience.md", out / "docs/agent-release-experience.md")
     shutil.copy2(rendered / "docs/agent-validation.md", out / "docs/agent-validation.md")
     shutil.copy2(rendered / "docs/source-scope-boundary.md", out / "docs/source-scope-boundary.md")
     rsrc = rendered / "scripts"
