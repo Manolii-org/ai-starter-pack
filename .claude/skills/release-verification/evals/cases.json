@@ -8,9 +8,7 @@
       "Keep release acceptance open when deployment is unverified"
     ],
     "category": "edge_case",
-    "tags": [
-      "deployment"
-    ]
+    "tags": ["deployment"]
   },
   {
     "id": "release-no-change-plan-with-live-acceptance-hold",
@@ -21,10 +19,7 @@
       "Preserve the approval and hold the dependent transition"
     ],
     "category": "edge_case",
-    "tags": [
-      "deployment",
-      "compatibility"
-    ]
+    "tags": ["deployment", "compatibility"]
   },
   {
     "id": "release-testflight-upload-without-distribution",
@@ -32,12 +27,9 @@
     "expectedBehaviors": [
       "Bind the source and artifact to the correct app and App Store Connect build",
       "Check processing and exact build assignment to the intended group before retrying",
-      "Hold signed-device acceptance until supported by evidence"
+      "Hold signed-device acceptance until the installed app and build are verified on an eligible device"
     ],
     "category": "edge_case",
-    "tags": [
-      "deployment",
-      "mobile"
-    ]
+    "tags": ["deployment", "mobile"]
   }
 ]

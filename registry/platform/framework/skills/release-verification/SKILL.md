@@ -4,7 +4,7 @@ version: 1.1.0
 scope: platform
 author: AI Starter Pack contributors
 license: Apache-2.0
-description: Verify actual deployment and product acceptance after a merge, promotion or cutover, including skipped deploy jobs and iOS TestFlight uploads.
+description: Verify actual deployment and product acceptance after a merge, promotion or cutover. Use for skipped deploy jobs, TestFlight processing and tester-group availability, or iOS device acceptance.
 type: skill
 safety_tier: green
 requires_mcp: []
@@ -24,8 +24,8 @@ Use the owning release runbook to identify the target environment, expected cand
 ## iOS beta distribution
 
 - Start with the owning app, bundle ID, environment and signing profile. Bind the source SHA and CI artifact or EAS build ID to the app version and build number. Check the signed release candidate's environment and entitlements where the acceptance path depends on them.
-- Read back the matching build in App Store Connect. Record upload and processing separately, then check the intended internal group's build assignment and tester eligibility. An upload receipt, a successful submit job and a similarly numbered build in another app can each leave the target build unavailable. Reconcile existing build records before retrying or uploading again.
-- Verify installation on an eligible device when required. Exercise the changed signed-in and signed-out journeys with the approved test identity. Label simulator, browser fallback and signed-device evidence with their actual platform and build. Check Universal Links, notification routing or other native entry points on a signed device when they are in scope.
+- Read back the matching build in App Store Connect using the owning team's approved access. Record upload and processing separately, then confirm assignment to the intended internal group and account eligibility. Check the build's distribution status and any remaining processing or compliance action before retrying. Reuse an existing processed build when the approved action is distribution.
+- Verify installation and changed journeys on an eligible device when required. Identify the installed app version and build on the device and bind evidence to the relevant device, OS and journey. Label simulator, browser fallback and signed-device evidence with their actual platform and build. If the device or approved test account is unavailable, record the missing evidence and hold device acceptance. Check Universal Links, notification routing or other native entry points on a signed device when they are in scope.
 - Record App Store Connect build ID or version and build number, target group, processing and distribution status, device acceptance evidence and any remaining gate. Keep external beta, App Review and production release in their owning approval lanes.
 
-Provider references: [Apple build uploads](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds), [Apple internal testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers) and [Expo TestFlight submission](https://docs.expo.dev/submit/testflight/).
+[Apple build uploads](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds), [Apple build statuses](https://developer.apple.com/help/app-store-connect/reference/app-uploads/app-build-statuses), [Apple internal testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers) and [Expo TestFlight submission](https://docs.expo.dev/submit/testflight/).
