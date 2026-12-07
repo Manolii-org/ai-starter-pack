@@ -2,7 +2,7 @@
   "files": {
     ".claude/skills/adaptable-development/SKILL.md": {
       "kind": "file",
-      "sha256": "86f31e6b7915c0d7b72af5b7d1c6a219f89ceaaafebfe7dac4d6787b6d4b85d2"
+      "sha256": "18e8d0e61ff9f9f692fe6fb3942ca363e0bf1ca3e5dc3331e8e11b4491642f85"
     },
     ".claude/skills/adaptable-development/evals/cases.json": {
       "kind": "file",
@@ -10,11 +10,11 @@
     },
     ".claude/skills/autonomy-follow-through/SKILL.md": {
       "kind": "file",
-      "sha256": "b3cdc8db9250d30547d1686752814ba6ad86a9af78144c441208205dce72dab1"
+      "sha256": "48985d905ee7245a7d048234343c2b2d3f868950c9b706d17254d53f14979df6"
     },
     ".claude/skills/autonomy-follow-through/evals/cases.json": {
       "kind": "file",
-      "sha256": "507212440353a09d2d3f97addd350cf47d87ac1de4c26b35ef8617cd6549e89e"
+      "sha256": "51d40f4a8e83c38457696e234c2e2bad7bc6cfcc23a5c27b767a17f7ce6cc922"
     },
     ".claude/skills/autonomy-follow-through/review-evidence.md": {
       "kind": "file",
@@ -22,11 +22,11 @@
     },
     ".claude/skills/compatibility-improvement/SKILL.md": {
       "kind": "file",
-      "sha256": "97cfb6992c25b7534c02b80249976ec9dd355d5b57987ee7d44676ecd8b3476b"
+      "sha256": "fbb020aac9157354639dce8d9a557a088fc8caf827484d20815f19acd84bd837"
     },
     ".claude/skills/compatibility-improvement/evals/cases.json": {
       "kind": "file",
-      "sha256": "192bce7e5b35d7581f14bb9b7ebb61d42a08e85420a65b523a2d78bffa646cc2"
+      "sha256": "f4b5e1d0a6bfac2a68bef35d32e2995297402fc46ddf9db041c1e4eef1d758a3"
     },
     ".claude/skills/design-feature-adoption/SKILL.md": {
       "kind": "file",
@@ -38,11 +38,11 @@
     },
     ".cursor/rules/adaptable-development.mdc": {
       "kind": "file",
-      "sha256": "ca8db5501d6b92879c8f6bf5baf25dc62f3b103375908d113e0c875e64c314be"
+      "sha256": "18ec2ed8bb0a9d946827a8497f5453a5e25d30ebc78285529893ac9ecf7232ec"
     },
     "AGENTS.md": {
       "kind": "block",
-      "sha256": "9602b533aa45a0bc6a44121e66bf5c4d105857d0e81ff63ab2d3aaad58e56082"
+      "sha256": "52563f2b1e115122a4c90e9484133cdbcab653cbd2b07a96e4eae0f098678f47"
     },
     "CLAUDE.md": {
       "kind": "block",
@@ -50,11 +50,11 @@
     }
   },
   "plugin": "platform/framework",
-  "policy_version": "1.0.2",
-  "ref": "2.0.0",
-  "resolved_version": "2.0.0",
+  "policy_version": "1.0.3",
+  "ref": "2.1.0",
+  "resolved_version": "2.1.0",
   "schema": "native-guidance/v1",
-  "source_sha256": "86f31e6b7915c0d7b72af5b7d1c6a219f89ceaaafebfe7dac4d6787b6d4b85d2",
+  "source_sha256": "18e8d0e61ff9f9f692fe6fb3942ca363e0bf1ca3e5dc3331e8e11b4491642f85",
   "surfaces": [
     "claude-code",
     "codex",

@@ -95,7 +95,7 @@ This block is generated from `docs/agent-validation.md` by
 <!-- agent-validation:end -->
 
 <!-- ai-starter-pack:development-policy:begin -->
-<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.2; sha256 86f31e6b7915c0d7b72af5b7d1c6a219f89ceaaafebfe7dac4d6787b6d4b85d2. -->
+<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.3; sha256 18e8d0e61ff9f9f692fe6fb3942ca363e0bf1ca3e5dc3331e8e11b4491642f85. -->
 
 # Adaptable development and design fidelity
 
@@ -113,7 +113,7 @@ Prefer small, understandable boundaries. Introduce packages, generic engines or 
 
 For design handoffs, new features and substantial redesigns, first read `.claude/skills/design-feature-adoption/SKILL.md`: reconcile current approved intent, map requirements to the real application, identify shared versus variable behaviour, and verify visual fidelity and complete functionality.
 
-For existing-app refactoring, first read `.claude/skills/compatibility-improvement/SKILL.md`: establish the current baseline, map affected consumers, make small reversible changes and prove preservation of relevant journeys, outputs and in-flight work.
+For existing-app refactoring or staged cutovers, including retiring old paths, first read `.claude/skills/compatibility-improvement/SKILL.md`. Establish the baseline, map affected consumers and verify that journeys, outputs and in-flight work remain compatible.
 
 For material changes to shared boundaries, exercise one representative variation with proportionate existing tooling. Briefly record customisation locations, evidence, limitations and deferred work. Proceed through the authorised stage using the repository's current release rules.
 
