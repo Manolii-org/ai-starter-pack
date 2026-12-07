@@ -601,14 +601,21 @@ def test_bounded_mirror_generation_preserves_unrelated_content(consumer):
     unrelated.write_text("Mirror-owned existing content")
     changed = source / "registry/platform/framework/skills/design-feature-adoption/SKILL.md"
     changed.write_text("Old policy")
+    writer = source / "registry/platform/framework/scripts/lib/native_guidance.py"
+    writer.parent.mkdir(parents=True)
+    writer.write_text("Old writer")
     command = [sys.executable, str(REPO / "scripts/build-registry.py"), "--policy-only",
                "--registry-root", str(source / "registry")]
     preview = subprocess.run(command + ["--check"], capture_output=True)
     assert preview.returncode == 1
     assert changed.read_text() == "Old policy"
+    assert writer.read_text() == "Old writer"
     assert subprocess.run(command, capture_output=True).returncode == 0
     assert unrelated.read_text() == "Mirror-owned existing content"
+    assert writer.read_bytes() == (REPO / "scripts/lib/native_guidance.py").read_bytes()
     assert subprocess.run(command + ["--check"], capture_output=True).returncode == 0
+    writer.write_text("Old writer")
+    assert subprocess.run(command + ["--check"], capture_output=True).returncode == 1
 
 
 def test_native_pin_stays_at_verified_commit_after_checkout(consumer, monkeypatch):

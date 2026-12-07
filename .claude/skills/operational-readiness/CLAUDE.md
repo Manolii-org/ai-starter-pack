@@ -144,8 +144,10 @@ Use this procedure for an explicit cost or value audit.
 
 Return one audit summary with the owner and period, usage and billable units,
 net spend and currency, attempted, observed and accepted outcome counts, and
-coverage gaps. Include cost per accepted outcome when spend is verified and
-the accepted count is positive. Link the meter, invoice and receipt evidence.
+coverage gaps. With verified spend and a positive accepted count, report cost
+per accepted outcome when acceptance coverage is complete. For partial coverage,
+label any ratio cost per confirmed outcome and report the unknown count or scope.
+Link the meter, invoice and receipt evidence.
 
 For a month with a missing usage export and zero reported spend, report incomplete cost coverage and leave cost per accepted outcome unknown until both inputs are verified.
 

@@ -95,7 +95,7 @@ This block is generated from `docs/agent-validation.md` by
 <!-- agent-validation:end -->
 
 <!-- ai-starter-pack:development-policy:begin -->
-<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.3; sha256 18e8d0e61ff9f9f692fe6fb3942ca363e0bf1ca3e5dc3331e8e11b4491642f85. -->
+<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.3; sha256 f48398988f0db87dcb90b9b2a586cea11e13b941748ca83541e0fc903f28e7c1. -->
 
 # Adaptable development and design fidelity
 
@@ -111,9 +111,9 @@ Preserve stable identifiers, existing defaults, configuration precedence, stored
 
 Prefer small, understandable boundaries. Introduce packages, generic engines or infrastructure when concrete reuse and lifecycle needs justify them.
 
-For design handoffs, new features and substantial redesigns, first read `.claude/skills/design-feature-adoption/SKILL.md`: reconcile current approved intent, map requirements to the real application, identify shared versus variable behaviour, and verify visual fidelity and complete functionality.
+For design handoffs, new features and substantial redesigns, read the installed `design-feature-adoption` skill first. Reconcile approved intent, map real dependencies, identify shared versus variable behaviour, and verify visual fidelity and functionality.
 
-For existing-app refactoring or staged cutovers, including retiring old paths, first read `.claude/skills/compatibility-improvement/SKILL.md`. Establish the baseline, map affected consumers and verify that journeys, outputs and in-flight work remain compatible.
+For existing-app refactoring or staged cutovers, including retiring old paths, read the installed `compatibility-improvement` skill first. Establish the baseline, map affected consumers and verify that journeys, outputs and in-flight work remain compatible.
 
 For material changes to shared boundaries, exercise one representative variation with proportionate existing tooling. Briefly record customisation locations, evidence, limitations and deferred work. Proceed through the authorised stage using the repository's current release rules.
 

@@ -1,7 +1,7 @@
 # Shared adaptable-development policy delivery
 
 The standing policy is authored once in
-`.claude/skills/adaptable-development/SKILL.md` (version `1.0.3`, 349 body words).
+`.claude/skills/adaptable-development/SKILL.md` (version `1.0.3`, 350 body words).
 Detailed procedures use the existing skills system:
 `design-feature-adoption` and `compatibility-improvement`. Root triggers select
 them before implementation; unrelated trivial tasks remain proportionate.
@@ -106,14 +106,16 @@ scope contracts. Never hand-edit generated plugin/registry skills.
 
 For an established private mirror that must keep its other platform versions,
 preview the bounded generation with `scripts/build-registry.py --policy-only
---registry-root <mirror>/registry --check`, then omit `--check` to regenerate only
-the six public skill/eval assets. The same exclusive editing window applies:
+--registry-root <mirror>/registry --check`, then omit `--check` to regenerate
+the six public skill/eval assets and their native guidance writer. The same
+exclusive editing window applies:
 keep the registry root and all its ancestors stable, and pause external writers
 through preview/apply/check. A startup symlink check does not protect against
 arbitrary concurrent ancestor replacement. Inspect the diff and run the mirror's
 existing lint/PR gates. This does not refresh unrelated components, private
-plugins, workflow pins or model routing. Use the resolver from the reviewed
-pack revision when the consumer's vendored resolver predates native delivery.
+plugins, workflow pins or model routing. Use the resolver and adjacent writer
+from the same reviewed pack revision for preview, apply and check. This pairs
+the updated cutover and retirement triggers with their generated Cursor rule.
 
 Rollback by reverting the consumer's owning policy-install/update commit via
 its normal PR path, including the native lock and managed blocks/files. Keep

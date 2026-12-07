@@ -2,7 +2,7 @@
   "files": {
     ".claude/skills/adaptable-development/SKILL.md": {
       "kind": "file",
-      "sha256": "18e8d0e61ff9f9f692fe6fb3942ca363e0bf1ca3e5dc3331e8e11b4491642f85"
+      "sha256": "f48398988f0db87dcb90b9b2a586cea11e13b941748ca83541e0fc903f28e7c1"
     },
     ".claude/skills/adaptable-development/evals/cases.json": {
       "kind": "file",
@@ -42,7 +42,7 @@
     },
     "AGENTS.md": {
       "kind": "block",
-      "sha256": "52563f2b1e115122a4c90e9484133cdbcab653cbd2b07a96e4eae0f098678f47"
+      "sha256": "04ad5d4dd2aac3da86710e04054a1e0542d2347bdafca1d2ab18585899df1079"
     },
     "CLAUDE.md": {
       "kind": "block",
@@ -54,7 +54,7 @@
   "ref": "2.1.0",
   "resolved_version": "2.1.0",
   "schema": "native-guidance/v1",
-  "source_sha256": "18e8d0e61ff9f9f692fe6fb3942ca363e0bf1ca3e5dc3331e8e11b4491642f85",
+  "source_sha256": "f48398988f0db87dcb90b9b2a586cea11e13b941748ca83541e0fc903f28e7c1",
   "surfaces": [
     "claude-code",
     "codex",
