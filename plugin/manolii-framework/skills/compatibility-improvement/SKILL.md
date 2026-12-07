@@ -1,10 +1,10 @@
 ---
 name: compatibility-improvement
-version: 1.0.1
+version: 1.1.0
 scope: platform
 author: AI Starter Pack contributors
 license: Apache-2.0
-description: Read before structural improvement or refactoring of an existing application; preserve consumers, defaults, stored state and in-flight activity.
+description: Preserve consumers, defaults, stored state and in-flight activity during structural improvement, refactoring, or a staged cutover across repositories or runtimes.
 type: skill
 safety_tier: green
 requires_mcp: []
@@ -14,7 +14,7 @@ tags: [engineering, design, testing]
 
 # Existing-application improvement
 
-Use before existing-app refactoring or structural improvement. Keep trivial unrelated edits proportionate. Apply the design-feature-adoption procedure as well when approved visuals or intentional features change.
+Use before existing-app refactoring, structural improvement, or a staged cutover that includes retiring an old path. Keep trivial unrelated edits proportionate. Apply the design-feature-adoption procedure as well when approved visuals or intentional features change.
 
 1. Establish the actual behaviour and architecture baseline: critical journeys, observable outputs, errors/fallbacks, performance where affected, test health, running versions and known failures. Record reproducible checks before editing. Inspect existing work/open PRs and ownership.
 2. Map affected consumers and boundaries: imports/callers, APIs/events, stable names and identifiers, data contracts, defaults and configuration precedence, product/tenant/owner scopes, persisted and long-lived state, queues/jobs, sessions, integrations and in-flight operations. Find consumers outside the immediate repository where relevant.
@@ -25,3 +25,11 @@ Use before existing-app refactoring or structural improvement. Keep trivial unre
 7. Follow the repository's authorised integration/promotion rules. Hold only the affected boundary when a dependency or decision blocks it; complete independent work. Do not bypass review, guarded paths or deployment controls.
 
 Leave one concise record in the established task/PR location: baseline and affected consumers; stable contracts; steps and customisation paths; compatibility/visual/functional/performance/variation evidence; baseline failures and unavailable checks; intentional changes approved separately; release sequence, rollback/update instructions, limitations and deferred work.
+
+## Staged cutovers
+
+- Map each phase to the repositories, owners, active revisions, environment, traffic configuration and required approvals. Include old and new clients, APIs, workers and schemas where they coexist. Record the permitted mixed-version combinations and the rollback trigger for each phase.
+- Verify live component identities and required journeys before advancing. Exercise both supported paths using read-only checks or approved isolated synthetic fixtures for journeys that write. If the fixtures are unavailable, finish read-only checks and hold the affected transition. Bind the evidence to the same environment and phase.
+- Before retirement, check the owning inventory and traffic or job evidence for remaining callers, redirects and in-flight work. Keep a compatible route for callers until they migrate or are confirmed unused. Drain, migrate, or continue serving in-flight work. Verify recovery preserves activity created under the new revision, and hold retirement while it would disrupt service or required evidence or approvals are missing.
+
+[Azure safe deployment practices](https://learn.microsoft.com/en-us/azure/well-architected/operational-excellence/safe-deployments)
