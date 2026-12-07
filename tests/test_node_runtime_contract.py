@@ -114,8 +114,10 @@ def test_library_floors_and_audit_optional_setup_remain_distinct():
 
 def test_new_scaffold_pins_the_matching_framework_major_exactly():
     """The scaffold manifest and generated native receipt select the same release."""
+    version = yaml.safe_load((ROOT / "pack.manifest.yml").read_text())["version"]
+    assert version.split(".")[0] == "2"
     manifest = yaml.safe_load((ROOT / "ai-manifest.yaml").read_text())
-    assert manifest["requires"] == [{"plugin": "platform/framework", "ref": "2.0.0"}]
+    assert manifest["requires"] == [{"plugin": "platform/framework", "ref": version}]
     lock = json.loads((ROOT / ".ai/native-guidance-lock.json").read_text())
-    assert lock["ref"] == "2.0.0"
-    assert lock["resolved_version"] == "2.0.0"
+    assert lock["ref"] == version
+    assert lock["resolved_version"] == version

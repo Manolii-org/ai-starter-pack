@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.1.0] — pending qualification
+
+### Added
+
+- Shared skills for retry-safe writes and evaluation of AI product changes.
+
+### Improved
+
+- Release verification for TestFlight processing, tester distribution and
+  device acceptance.
+- Browser QA, staged cutovers, verification of unattended outcomes, and
+  analysis of CI cost and automation value.
+
 ## [2.0.0] — pending qualification
 
 ### Fixed
