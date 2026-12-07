@@ -1,10 +1,10 @@
 ---
 name: compatibility-improvement
-version: 1.0.1
+version: 1.1.0
 scope: platform
 author: AI Starter Pack contributors
 license: Apache-2.0
-description: Read before structural improvement or refactoring of an existing application; preserve consumers, defaults, stored state and in-flight activity.
+description: Preserve consumers, defaults, stored state and in-flight activity during structural improvement, refactoring, or a staged cutover across repositories or runtimes.
 type: skill
 safety_tier: green
 requires_mcp: []
@@ -25,3 +25,11 @@ Use before existing-app refactoring or structural improvement. Keep trivial unre
 7. Follow the repository's authorised integration/promotion rules. Hold only the affected boundary when a dependency or decision blocks it; complete independent work. Do not bypass review, guarded paths or deployment controls.
 
 Leave one concise record in the established task/PR location: baseline and affected consumers; stable contracts; steps and customisation paths; compatibility/visual/functional/performance/variation evidence; baseline failures and unavailable checks; intentional changes approved separately; release sequence, rollback/update instructions, limitations and deferred work.
+
+## Staged cutovers
+
+- Map each phase to the repositories, owners, active revisions, environment, traffic configuration and required approvals. Include old and new clients, APIs, workers and schemas where they coexist. Record the permitted mixed-version combinations and the rollback trigger for each phase.
+- Verify the live component identities and the required customer journeys before advancing. Exercise the existing and replacement paths in parallel where both are supported. Bind the evidence to the same environment and phase, and retain any pending work or partial effects.
+- Before retiring the old path, check the owning inventory and traffic or job evidence for remaining callers, redirects and in-flight work. Verify the recovery path preserves activity created under the new revision. Keep the affected phase open when evidence or approvals are missing.
+
+[Azure safe deployment practices](https://learn.microsoft.com/en-us/azure/well-architected/operational-excellence/safe-deployments)

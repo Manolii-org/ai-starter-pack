@@ -1,7 +1,7 @@
 ---
 name: operational-readiness
-version: 1.0.1
-description: "Checks PRs adding scheduled workflows, cron jobs, or new infrastructure for missing alerting, dead man's switch, runbook reference, and explicit ownership."
+version: 1.1.0
+description: "Review operational readiness for scheduled workflows and data-safety jobs. For explicit CI cost or automation value audits, verify usage, billed spend and accepted outcomes."
 type: skill
 model: haiku
 advisor_model: claude-sonnet-4-6
@@ -130,3 +130,16 @@ For a stale wake, missing producer receipt, or partial startup, use
 Use the owner's existing receipt, deduplication and bounded readiness helpers.
 For a green run that may have skipped deployment, apply
 [release verification](../release-verification/SKILL.md) when installed.
+
+## CI cost and automation value
+
+Use this procedure for an explicit cost or value audit. The PR specialist still returns the established findings schema for its normal workflow review.
+
+1. Align the owner, repositories, billing window, timezone and currency. Read approved usage exports and invoices for the applicable runner and provider. Distinguish raw usage, billable units and net billed cost after included usage or credits. Record rate sources and any missing meter.
+2. Classify each workflow by its actual work and owner. Include repeated attempts, idle capacity and external providers where they are in scope. Deduplicate shared jobs and attribute costs only where the meter supports it.
+3. Join the runs to their existing outcome receipts. Report attempted, observed and accepted outcomes separately. An unknown acceptance stays unknown. Retain raw volume, spend and denominator alongside any cost per accepted outcome.
+4. Compare equivalent periods and workload mix before changing cadence or capacity. Preserve required verification and recovery lanes, and remeasure after the change.
+
+For a month with a missing usage export and zero reported spend, report incomplete cost coverage and leave cost per accepted outcome unknown until both inputs are verified.
+
+[GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)

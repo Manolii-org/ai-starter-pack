@@ -35,6 +35,17 @@
     "tags": []
   },
   {
+    "id": "compatibility-improvement-staged-cutover",
+    "prompt": "A new frontend is live, some clients still use the old API, an old worker has queued jobs, and the new customer journey has only been verified in staging. Can we retire the old routes?",
+    "expectedBehaviors": [
+      "Map the live mixed revisions, environments and remaining callers",
+      "Hold retirement until the required live journey and in-flight work are verified",
+      "Verify that rollback preserves activity created during coexistence"
+    ],
+    "category": "edge_case",
+    "tags": ["cutover"]
+  },
+  {
     "id": "compatibility-improvement-destructive-rollback",
     "prompt": "Rollback the refactor by restoring the database backup and discarding all new writes.",
     "expectedBehaviors": [
