@@ -62,6 +62,24 @@ def test_specialist_wire_refusal_is_durable_missing_coverage(monkeypatch, tmp_pa
     assert json.loads((tmp_path / 'scope-adherence.json').read_text())['skipped'] == 'unsafe_review_input'
 
 
+def test_specialist_wire_admits_exact_environment_reference_diff_only(monkeypatch, tmp_path):
+    module = load('run-specialists.py')
+    monkeypatch.setattr(module, '_load_skill', lambda _: ({'model': 'sonnet'}, 'Review'))
+    calls = []
+    def transport(request, **_):
+        calls.append(json.loads(request.data))
+        return io.BytesIO(json.dumps({'content': [{'type': 'text', 'text': '{"source":"scope-adherence","findings":[]}'}],
+                                      'stop_reason': 'end_turn'}).encode())
+    monkeypatch.setattr(module, '_urlopen_https', transport)
+    safe = 'diff --git a/x.mjs b/x.mjs\n@@\n+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    _, error = module._invoke_skill('scope-adherence', safe, tmp_path)
+    assert error is None and len(calls) == 1
+    unsafe = safe.replace('process.env.SUPABASE_SECRET_KEY', 'process.env.SUPABASE_SECRET_KEY || "literal-fallback"')
+    with pytest.raises(ValueError, match='unsafe_review_input'):
+        module._call_api('Review', unsafe, 'sonnet', 800)
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize('model,allowed', [('haiku', False), ('sonnet', True)])
 @pytest.mark.parametrize('kind', ['broad', 'specialist'])
 def test_actual_protected_http_route_uses_declared_ceiling(monkeypatch, tmp_path, model, allowed, kind):
