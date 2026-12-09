@@ -335,3 +335,17 @@ def test_stale_release_evidence_is_not_release_gated(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"state": "autonomous_verified"' in result.stdout
     assert '"release_gated": false' in result.stdout
+
+
+def test_reusable_lane_requires_immutable_pack_ref_before_hydration():
+    workflow = yaml.safe_load(
+        (REPO / ".github/workflows/autonomous-testing-readiness-reusable.yml").read_text(encoding="utf-8")
+    )
+    inputs = workflow.get("on", workflow.get(True))["workflow_call"]["inputs"]
+    assert "full 40-character" in inputs["pack_ref"]["description"]
+    steps = workflow["jobs"]["readiness"]["steps"]
+    names = [step.get("name", "") for step in steps]
+    assert names.index("Require immutable validator revision") < names.index("Hydrate pinned validator")
+    gate = steps[names.index("Require immutable validator revision")]
+    assert gate["env"]["PACK_REF"] == "${{ inputs.pack_ref }}"
+    assert "^[0-9a-f]{40}$" in gate["run"]

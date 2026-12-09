@@ -14,7 +14,7 @@ on:
       pack_ref:
         type: string
         required: true
-        description: immutable ai-starter-pack release SHA or tag matching the reusable-workflow pin.
+        description: immutable full 40-character ai-starter-pack commit SHA matching the reusable-workflow pin.
       require_state:
         type: string
         default: designed
@@ -48,6 +48,16 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
+
+      - name: Require immutable validator revision
+        shell: bash -euo pipefail {0}
+        env:
+          PACK_REF: ${{ inputs.pack_ref }}
+        run: |
+          [[ "$PACK_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::pack_ref must be the full 40-character commit SHA matching the reusable-workflow pin"
+            exit 2
+          }
 
       - name: Hydrate pinned validator
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
