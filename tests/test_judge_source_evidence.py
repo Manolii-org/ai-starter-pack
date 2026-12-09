@@ -630,8 +630,9 @@ def test_reference_only_git_source_survives_numbering_and_real_request(repo, mon
     assert row["text"] == "1: " + source.rstrip("\n")
     assert evidence["repository_context"]["status"] == "complete_tracked_head"
     j._require_safe_packet(evidence)  # Proof survives both numbered source projections.
-    # Raw diff statements have no source-span proof: no excerpts or false
-    # complete-diff claims are substituted when that strict check refuses it.
+    # Raw diff statements have no Git-source proof beyond the narrow one-line
+    # environment-reference shape: no excerpts or false complete-diff claims
+    # are substituted when strict admission refuses them.
     assert evidence["diff"]["status"] == "unavailable_or_over_budget"
     assert "text" not in evidence["diff"]
     judge = j.Judge("unused", 1, head)
@@ -684,8 +685,63 @@ def test_reference_proof_never_exempts_catalog_or_other_packet_fields():
     for value in (source, j._source_text(source, "source.md"),
                   j._numbered_source(source),
                   {"verified_source": proved, "candidate_prose": source}):
-        with pytest.raises(ValueError, match="sensitive review material"):
-            j._require_safe_packet(value)
+        j._require_safe_packet(value)
+    unsafe = {"verified_source": proved, "candidate_prose": "password = offline_fixture_value"}
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(unsafe)
+
+
+@pytest.mark.parametrize("line", [
+    'const secret = process.env.SUPABASE_SECRET_KEY;',
+    '+const secret = process.env.SUPABASE_SECRET_KEY;',
+    ' const secret = process.env.SUPABASE_SECRET_KEY;',
+    'export const apiKey = process.env.API_KEY ?? process.env.BACKUP_KEY;',
+    'this.password = process.env["PASSWORD"];',
+    'token = os.getenv("GITHUB_TOKEN")',
+    'self.password = os.environ.get("PASSWORD") or os.environ["BACKUP_PASSWORD"]',
+    '-token = os.environ["OLD_TOKEN"]',
+])
+def test_complete_one_line_environment_reference_text_is_admitted(line):
+    j._require_safe_packet(line)
+    j._require_safe_packet({"diff": "diff --git a/x b/x\n@@\n" + line + "\n"})
+
+
+@pytest.mark.parametrize("line", [
+    'password = "offline-fixture-value"',
+    'password = offline_fixture_value',
+    'password = 1234567890',
+    'password = os.getenv("PASSWORD", "literal-default")',
+    'password = os.getenv("PASSWORD", default="literal-default")',
+    'password = os.getenv("PASSWORD") or "literal-value"',
+    'password = os.getenv("PASSWORD") + "literal-value"',
+    'token = os.getenv("TOKEN")  # comment',
+    'const secret = process.env.A || "offline-fixture-value";',
+    'const secret = process.env.A + "offline-fixture-value";',
+    'const secret = process.env.A; // comment',
+    'const secret = process.env.A; extra()',
+    'const secret = `process.env.A`;',
+    'const secret = process.env.A ?? null;',
+])
+def test_environment_reference_exemption_never_admits_literals_or_trailing_text(line):
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(line)
+
+
+def test_environment_reference_exemption_does_not_hide_later_assignments_or_catalog():
+    mixed = 'token = os.getenv("TOKEN")\npassword = offline_fixture_value'
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(mixed)
+    shaped = 'token = os.getenv("ghp_' + "a" * 36 + '")'
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(shaped)
+
+
+def test_environment_reference_span_binds_identifier_not_diff_marker_or_rhs():
+    line = '+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    spans = j._reference_assignment_spans(line)
+    assert len(spans) == 1
+    a, b = spans[0]
+    assert line[a:b] == "secret"
 
 
 @pytest.mark.parametrize("catalog", [None, '{"patterns": []}', '{"patterns": [{"regex": "["}]}'])

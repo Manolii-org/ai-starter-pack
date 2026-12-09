@@ -286,6 +286,87 @@ def _sensitive_evidence_path(name: str) -> bool:
 
 
 _CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd))(\s*(?::=|[:=])\s*)(['\"]?)[^\s'\"]{8,}\3")
+_ENV_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_PY_ENV_REFERENCE = re.compile(
+    rf"(?:(?:os\.getenv|os\.environ\.get)\([ \t]*['\"]{_ENV_NAME}['\"][ \t]*\)"
+    rf"|os\.environ\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
+)
+_JS_ENV_REFERENCE = re.compile(
+    rf"(?:process\.env\.{_ENV_NAME}|process\.env\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
+)
+_JS_DECLARATION = re.compile(r"(?:(?:export[ \t]+)?(?:const|let|var)[ \t]+)")
+_REFERENCE_TARGET_ASSIGNMENT = re.compile(
+    r"(?P<head>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)"
+    r"(?P<target>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?P<rhs>.*)$"
+)
+
+
+def _credential_assignment_target(name: str) -> bool:
+    """True when the generic credential heuristic recognises this identifier."""
+    match = _CREDENTIAL_ASSIGNMENT.fullmatch(f"{name} = reference_probe")
+    return bool(match and match.group(1) == name)
+
+
+def _python_reference_rhs(rhs: str) -> bool:
+    parts = re.split(r"[ \t]+or[ \t]+", rhs)
+    return bool(parts) and all(_PY_ENV_REFERENCE.fullmatch(part) for part in parts)
+
+
+def _javascript_reference_rhs(rhs: str) -> bool:
+    if rhs.endswith(";"):
+        rhs = rhs[:-1].rstrip(" \t")
+    parts = re.split(r"[ \t]*(?:\?\?|\|\|)[ \t]*", rhs)
+    return bool(parts) and all(_JS_ENV_REFERENCE.fullmatch(part) for part in parts)
+
+
+def _reference_assignment_spans(text: str) -> list[tuple[int, int]]:
+    """Identifier spans self-proved by a complete one-line environment reference.
+
+    This recognizer is intentionally narrower than parsing: the RHS may contain
+    only environment lookups chained by Python `or` or JavaScript `??`/`||`.
+    A literal default, concatenation, call argument, comment, extra statement,
+    multiline expression, or trailing prose prevents the full-line match, so
+    the generic credential heuristic still sees the target identifier.
+    """
+    spans = []
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        pos = 1 if line.startswith(("+", "-")) else 0
+        while pos < len(line) and line[pos] in " \t":
+            pos += 1
+        body = line[pos:]
+        numbered = re.match(r"[0-9]+:[ \t]+", body)
+        if numbered:
+            pos += numbered.end()
+            body = body[numbered.end():]
+        declaration = _JS_DECLARATION.match(body)
+        if declaration:
+            pos += declaration.end()
+            body = body[declaration.end():]
+        match = _REFERENCE_TARGET_ASSIGNMENT.match(body)
+        if match:
+            rhs = match.group("rhs").strip(" \t")
+            if ((_python_reference_rhs(rhs) or _javascript_reference_rhs(rhs))
+                    and _credential_assignment_target(match.group("target"))):
+                spans.append((offset + pos + match.start("target"), offset + pos + match.end("target")))
+        offset += len(raw_line)
+    return spans
+
+
+def _merged_reference_spans(item: str) -> list[tuple[int, int]]:
+    candidates = []
+    for a, b in getattr(item, "reference_spans", ()):  # Invalid proof is ignored, never trusted.
+        if type(a) is int and type(b) is int and 0 <= a < b <= len(item):
+            candidates.append((a, b))
+    candidates.extend(_reference_assignment_spans(item))
+    merged: list[list[int]] = []
+    for a, b in sorted(candidates):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
 
 
 class _VerifiedSourceText(str):
@@ -469,8 +550,9 @@ def _require_safe_packet(value) -> None:
     """Refuse detected sensitive material; never redact code and claim completeness.
 
     Use the canonical shipped token catalog and credential-assignment refusal.
-    Only locally proved reference expressions in Git source are exempt from
-    the generic assignment heuristic; catalog matches are never exempt.
+    Locally proved reference expressions in Git source, and complete one-line
+    environment-reference assignment text whose strict shape admits no literal,
+    are exempt from the generic assignment heuristic; catalog matches are never exempt.
     The pack-only Jev redactor is intentionally
     absent from rendered consumers; importing it would break ordinary installs.
     No optional shadow call is imported or activated.
@@ -496,7 +578,7 @@ def _require_safe_packet(value) -> None:
             # hide behind a safe reference. The actual packet/source string
             # is never redacted or changed by this recognizer.
             pieces, offset = [], 0
-            for a, b in sorted(getattr(item, "reference_spans", ())):
+            for a, b in _merged_reference_spans(item):
                 pieces.extend((item[offset:a], " " * (b - a)))
                 offset = b
             pieces.append(item[offset:])
