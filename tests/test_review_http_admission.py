@@ -178,6 +178,26 @@ def test_strict_reference_diff_proof_survives_json_wire_projection():
     assert judge._reference_assignment_spans(nosemi) == []  # Missing terminator forces refusal.
 
 
+def test_reference_json_projection_encodes_source_segments_once(monkeypatch):
+    judge = load('run-judge.py')
+    line = '+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    diff = 'diff --git a/x.mjs b/x.mjs\n@@\n' + line * 2000
+    assert len(judge._reference_assignment_spans(diff)) == 2000
+    measured = []
+    real_dumps = json.dumps
+
+    def counting_dumps(value, **kwargs):
+        if isinstance(value, str):
+            measured.append(len(value))
+        return real_dumps(value, **kwargs)
+
+    monkeypatch.setattr(judge.json, 'dumps', counting_dumps)
+    encoded = judge._review_json(diff, escape_angles=True)
+    assert json.loads(encoded) == diff
+    assert len(measured) == 2001
+    assert sum(measured) <= 2 * len(diff)
+
+
 @pytest.mark.parametrize('kind', ['substitution', 'duplicate', 'malformed_span', 'catalog', 'model_claim'])
 def test_wire_proof_refuses_substitution_duplicates_and_unproved_literals(kind):
     judge, policy = load('run-judge.py'), load('lib/agent_capabilities.py')
