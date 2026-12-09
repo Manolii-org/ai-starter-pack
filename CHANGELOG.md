@@ -5,6 +5,7 @@
 ### Added
 
 - Shared skills for retry-safe writes and evaluation of AI product changes.
+- Autonomous external-system testing contracts, maturity validation, reusable readiness workflow, synthetic conformance fixtures and adoption skill.
 
 ### Improved
 

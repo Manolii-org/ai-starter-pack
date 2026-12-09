@@ -1,0 +1,100 @@
+name: Autonomous External Testing Readiness (Reusable)
+
+# Validates public-safe autonomous external-system testing declarations in the
+# caller repository using the pinned platform-pack validator. This lane performs
+# no secret resolution and grants no deployment or production authority.
+
+on:
+  workflow_call:
+    inputs:
+      declarations_path:
+        type: string
+        required: true
+        description: Repository-relative directory containing fixture/grant/binding/probe/evidence YAML or JSON documents.
+      pack_ref:
+        type: string
+        required: true
+        description: immutable ai-starter-pack release SHA or tag matching the reusable-workflow pin.
+      require_state:
+        type: string
+        default: designed
+        description: designed, declared, provisioned, credentialled, applied, probe_passing, autonomous_verified or release_gated.
+      runs_on:
+        type: string
+        default: ubuntu-latest
+      python_version:
+        type: string
+        default: '3.12'
+    outputs:
+      report:
+        description: JSON readiness report.
+        value: ${{ jobs.readiness.outputs.report }}
+
+permissions:
+  contents: read
+
+jobs:
+  readiness:
+    name: Validate autonomous testing readiness
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    outputs:
+      report: ${{ steps.validate.outputs.report }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Hydrate pinned validator
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: Manolii-org/ai-starter-pack
+          ref: ${{ inputs.pack_ref }}
+          path: .autonomous-testing-pack
+          sparse-checkout: |
+            scripts/autonomous_testing_readiness.py
+            schemas/autonomous-testing/autonomous-testing.v1.schema.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install validation dependencies
+        shell: bash -euo pipefail {0}
+        run: timeout 120 python3 -m pip install --quiet --disable-pip-version-check pyyaml==6.0.3 jsonschema==4.25.1
+
+      - name: Validate declarations and maturity
+        id: validate
+        shell: bash -euo pipefail {0}
+        env:
+          DECLARATIONS_PATH: ${{ inputs.declarations_path }}
+          REQUIRE_STATE: ${{ inputs.require_state }}
+        run: |
+          case "$REQUIRE_STATE" in
+            designed|declared|provisioned|credentialled|applied|probe_passing|autonomous_verified|release_gated) ;;
+            *) echo "::error::require_state is not a recognised maturity state"; exit 2 ;;
+          esac
+          test -d "$DECLARATIONS_PATH"
+          python3 .autonomous-testing-pack/scripts/autonomous_testing_readiness.py \
+            "$DECLARATIONS_PATH" \
+            --require-state "$REQUIRE_STATE" \
+            --format json | tee autonomous-testing-report.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          report = json.loads(Path('autonomous-testing-report.json').read_text())
+          compact = json.dumps({
+              'documents': report['documents'],
+              'errors': report['errors'],
+              'warnings': report['warnings'],
+              'bindings': [
+                  {key: binding[key] for key in ('id', 'state', 'next_requirement', 'regressions')}
+                  for binding in report['bindings']
+              ],
+          }, sort_keys=True)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
+              handle.write('report<<EOF\n' + compact + '\nEOF\n')
+          PY
