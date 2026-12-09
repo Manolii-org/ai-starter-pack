@@ -5,9 +5,10 @@ Reads one bounded JSON instruction on stdin and writes exactly one bounded JSON
 result on stdout. The runner uses a fresh Chromium context, fake media devices,
 and no persistent profile. It intentionally contains no vendor credentials;
 any browser sign-in state must be brokered through the caller's scoped runtime
-environment outside this process contract. The v1 audio mode emits deterministic
-synthetic tone rather than semantic speech, so it evidences media participation
-but not transcript content.
+environment outside this process contract. The synthetic-tone mode evidences
+media participation but not transcript content. The optional flite-speech mode
+uses a provisioned ffmpeg/flite binary to synthesise approved fixture text;
+absence of that dependency fails closed.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import json
 import math
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -27,6 +29,7 @@ from urllib.parse import urlsplit
 MAX_INPUT_BYTES = 65536
 MAX_OUTPUT_BYTES = 8192
 PLATFORMS = {"teams", "meet", "zoom"}
+AUDIO_MODES = {"synthetic-tone", "flite-speech"}
 REQUIRED_KEYS = {
     "run_id",
     "platform",
@@ -123,9 +126,9 @@ def valid_host(platform: str, url: str) -> bool:
 def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict) or not REQUIRED_KEYS <= set(payload):
         raise RunnerInputError("bad_payload")
-    if len(payload) > len(REQUIRED_KEYS) + 1:
+    if len(payload) > len(REQUIRED_KEYS) + 2:
         raise RunnerInputError("bad_payload_shape")
-    unknown = set(payload) - REQUIRED_KEYS - {"start_url"}
+    unknown = set(payload) - REQUIRED_KEYS - {"start_url", "speech"}
     if unknown:
         raise RunnerInputError("unexpected_input")
     run_id = payload["run_id"]
@@ -139,7 +142,7 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
         or not ID_PATTERN.fullmatch(run_id)
         or platform not in PLATFORMS
         or payload["synthetic_only"] is not True
-        or payload["audio_mode"] != "synthetic-tone"
+        or payload["audio_mode"] not in AUDIO_MODES
         or not isinstance(join_url, str)
         or len(join_url) > 4096
         or not join_url.startswith("https://")
@@ -148,6 +151,12 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
         or end.timestamp() - start.timestamp() > 6 * 60 * 60
     ):
         raise RunnerInputError("invalid_input")
+    speech = payload.get("speech")
+    if payload["audio_mode"] == "flite-speech":
+        if not isinstance(speech, str) or not speech.strip() or len(speech) > 4096:
+            raise RunnerInputError("invalid_speech")
+    elif speech is not None:
+        raise RunnerInputError("unexpected_speech")
     if start_url is not None and (
         platform != "zoom"
         or not isinstance(start_url, str)
@@ -157,6 +166,43 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
     ):
         raise RunnerInputError("invalid_start_url")
     return {**payload, "_start": start, "_end": end}
+
+
+def write_flite_speech_wav(path: Path, speech: str, seconds: int) -> None:
+    """Synthesise bounded approved fixture text with ffmpeg's flite filter."""
+    seconds = max(5, min(seconds, 180))
+    with tempfile.TemporaryDirectory(prefix="meeting-speech-") as temporary:
+        work = Path(temporary)
+        (work / "phrase.txt").write_text(" ".join(speech.split()), encoding="utf-8")
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "flite=textfile=phrase.txt:voice=slt",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-af",
+                "apad",
+                "-t",
+                str(seconds),
+                "-f",
+                "wav",
+                str(path),
+            ],
+            cwd=work,
+            check=False,
+            capture_output=True,
+            timeout=35,
+        )
+    if result.returncode != 0 or not path.exists():
+        raise RuntimeError("flite_speech_unavailable")
 
 
 def write_tone_wav(path: Path, seconds: int = 45) -> None:
@@ -277,7 +323,10 @@ def run_browser(payload: dict[str, Any]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="meeting-runner-") as temporary:
         audio = Path(temporary) / "synthetic-tone.wav"
         duration = min(180, max(5, int(payload["_end"].timestamp() - time.time()) + 30))
-        write_tone_wav(audio, duration)
+        if payload["audio_mode"] == "flite-speech":
+            write_flite_speech_wav(audio, payload["speech"], duration)
+        else:
+            write_tone_wav(audio, duration)
         args = [
             "--use-fake-device-for-media-stream",
             "--use-fake-ui-for-media-stream",
@@ -311,6 +360,8 @@ def main() -> int:
         result = {"status": "fail", "error_class": str(exc) or "invalid_input"}
     except TimeoutError:
         result = {"status": "fail", "error_class": "join_timeout"}
+    except RuntimeError as exc:
+        result = {"status": "fail", "error_class": str(exc) or "runner_failed"}
     except Exception:
         result = {"status": "fail", "error_class": "runner_failed"}
     print(result_line(result))

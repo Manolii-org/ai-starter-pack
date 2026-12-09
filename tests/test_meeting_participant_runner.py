@@ -7,6 +7,7 @@ import wave
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from scripts import meeting_participant_runner as runner
 from scripts.meeting_participant_runner import validate_payload, write_tone_wav
 
 REPO = Path(__file__).resolve().parent.parent
@@ -135,3 +136,63 @@ def test_join_confirmation_selectors_include_platform_hangup_controls():
     assert "button[data-tid='call-hangup']" in source
     assert "Leave call" in source
     assert "join_confirmation_timeout" in source
+
+
+def test_flite_speech_requires_bounded_speech_text():
+    validate_payload(payload(audio_mode="flite-speech", speech="synthetic verification sentence"))
+    for value in (None, "", "   ", "x" * 4097):
+        overrides = {"audio_mode": "flite-speech"}
+        if value is not None:
+            overrides["speech"] = value
+        try:
+            validate_payload(payload(**overrides))
+        except ValueError as exc:
+            assert str(exc) == "invalid_speech"
+        else:
+            raise AssertionError("invalid flite speech accepted")
+
+
+def test_tone_mode_rejects_misleading_speech_text():
+    try:
+        validate_payload(payload(speech="synthetic verification sentence"))
+    except ValueError as exc:
+        assert str(exc) == "unexpected_speech"
+    else:
+        raise AssertionError("tone mode accepted unused speech text")
+
+
+def test_flite_writer_uses_timeout_and_no_shell(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        Path(command[-1]).write_bytes(b"wav")
+
+        class Result:
+            returncode = 0
+
+        return Result()
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    target = tmp_path / "speech.wav"
+    runner.write_flite_speech_wav(target, "synthetic verification sentence", 5)
+    command, kwargs = calls[0]
+    assert command[0] == "ffmpeg"
+    assert "apad" in command
+    assert kwargs["check"] is False
+    assert kwargs["timeout"] == 35
+    assert kwargs["capture_output"] is True
+    assert target.exists()
+
+
+def test_flite_writer_fails_closed_when_dependency_fails(monkeypatch, tmp_path):
+    class Result:
+        returncode = 1
+
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
+    try:
+        runner.write_flite_speech_wav(tmp_path / "speech.wav", "synthetic", 5)
+    except RuntimeError as exc:
+        assert str(exc) == "flite_speech_unavailable"
+    else:
+        raise AssertionError("flite failure was not fail-closed")
