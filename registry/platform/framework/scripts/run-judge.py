@@ -548,15 +548,16 @@ def _join_review_text(*parts) -> str:
 
 
 def _review_json(value, *, escape_angles=False) -> str:
-    """Project existing identifier positions through JSON escaping, not new proof.
+    """Project locally proved identifier positions through JSON escaping.
 
-    Only already-proved source identifiers carry spans. Every other value stays
+    Already-proved source identifiers and the strict one-line reference
+    recognizer used by packet admission carry spans. Every other value stays
     unproved, and the catalog still scans the complete unchanged strings.
     """
     if isinstance(value, str):
         encoded = json.dumps(str(value), ensure_ascii=True)
         spans = []
-        for a, b in getattr(value, "reference_spans", ()):
+        for a, b in _merged_reference_spans(value):
             # Identifiers admitted by the existing AST recognizer are ASCII.
             # Prefix encoding accounts for quotes, backslashes and Unicode.
             offset = 1 + len(json.dumps(str(value)[:a], ensure_ascii=True)[1:-1])

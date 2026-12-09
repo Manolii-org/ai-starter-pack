@@ -153,6 +153,31 @@ def test_existing_source_proof_survives_known_json_and_fences_without_new_infere
         policy.admit_review_wire(wire)  # JSON/model fields alone convey no proof.
 
 
+def test_strict_reference_diff_proof_survives_json_wire_projection():
+    judge, policy = load('run-judge.py'), load('lib/agent_capabilities.py')
+    diff = 'diff --git a/x.mjs b/x.mjs\n@@\n+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    assert judge._reference_assignment_spans(diff)  # Recognizer self-proof survives serialization.
+    encoded = judge._review_json({'untrusted_diff': diff}, escape_angles=True)
+    message = judge._join_review_text('Fixed fence\n', encoded, '\nEnd fence')
+    body = {'system': 'Review', 'messages': [{'role': 'user', 'content': message}]}
+    wire = json.dumps(body).encode()
+    assert policy.admit_review_wire(wire, proved_value=body) == wire
+
+    unsafe = diff.replace('process.env.SUPABASE_SECRET_KEY', 'process.env.SUPABASE_SECRET_KEY || "literal-fallback"')
+    assert judge._reference_assignment_spans(unsafe) == []  # Recognizer refuses literal fallback, not just the generic regex.
+    encoded = judge._review_json({'untrusted_diff': unsafe}, escape_angles=True)
+    message = judge._join_review_text('Fixed fence\n', encoded, '\nEnd fence')
+    body = {'system': 'Review', 'messages': [{'role': 'user', 'content': message}]}
+    wire = json.dumps(body).encode()
+    with pytest.raises(policy.ReviewInputError, match='unsafe_review_input'):
+        policy.admit_review_wire(wire, proved_value=body)
+
+    # Boundary: an os.getenv reference without a `;` terminator is not admitted by the
+    # line-oriented recognizer, so it falls back to the generic credential heuristic.
+    nosemi = 'diff --git a/x.py b/x.py\n@@\n+secret = os.getenv("SUPABASE_SECRET_KEY")\n'
+    assert judge._reference_assignment_spans(nosemi) == []  # Missing terminator forces refusal.
+
+
 @pytest.mark.parametrize('kind', ['substitution', 'duplicate', 'malformed_span', 'catalog', 'model_claim'])
 def test_wire_proof_refuses_substitution_duplicates_and_unproved_literals(kind):
     judge, policy = load('run-judge.py'), load('lib/agent_capabilities.py')
