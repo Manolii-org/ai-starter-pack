@@ -758,7 +758,7 @@ def test_python_reference_inside_enclosing_call_cannot_hide_next_line_fallback()
 
 
 def test_environment_reference_exemption_does_not_hide_later_assignments_or_catalog():
-    mixed = 'token = os.getenv("TOKEN")\npassword = offline_fixture_value'
+    mixed = 'token = os.getenv("TOKEN");\npassword = offline_fixture_value'
     with pytest.raises(ValueError, match="sensitive review material"):
         j._require_safe_packet(mixed)
     shaped = 'token = os.getenv("ghp_' + "a" * 36 + '")'
