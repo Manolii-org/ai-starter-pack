@@ -555,18 +555,28 @@ def _review_json(value, *, escape_angles=False) -> str:
     unproved, and the catalog still scans the complete unchanged strings.
     """
     if isinstance(value, str):
-        encoded = json.dumps(str(value), ensure_ascii=True)
+        text = str(value)
+        encoded = json.dumps(text, ensure_ascii=True)
         spans = []
+        raw_cursor = 0
+        encoded_cursor = 1
         for a, b in _merged_reference_spans(value):
-            # Identifiers admitted by the existing AST recognizer are ASCII.
-            # Prefix encoding accounts for quotes, backslashes and Unicode.
-            offset = 1 + len(json.dumps(str(value)[:a], ensure_ascii=True)[1:-1])
-            if encoded[offset:offset + b - a] != value[a:b]:
+            # Encode every source character in at most one gap segment. JSON
+            # escaping is character-local, and proved identifiers are ASCII.
+            encoded_cursor += len(json.dumps(text[raw_cursor:a], ensure_ascii=True)[1:-1])
+            raw_cursor = a
+            if encoded[encoded_cursor:encoded_cursor + b - a] != text[a:b]:
                 raise ValueError("unsupported JSON source projection")
-            spans.append((offset, offset + b - a))
+            spans.append((encoded_cursor, encoded_cursor + b - a))
+            encoded_cursor += b - a
+            raw_cursor = b
         if escape_angles:
-            spans = [(a + 5 * (encoded[:a].count("<") + encoded[:a].count(">")),
-                      b + 5 * (encoded[:b].count("<") + encoded[:b].count(">"))) for a, b in spans]
+            angle_counts = [0] * (len(encoded) + 1)
+            count = 0
+            for index, char in enumerate(encoded):
+                count += char in "<>"
+                angle_counts[index + 1] = count
+            spans = [(a + 5 * angle_counts[a], b + 5 * angle_counts[b]) for a, b in spans]
             encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e")
         return _join_review_text(_VerifiedSourceText(encoded, spans))
     if isinstance(value, dict):
