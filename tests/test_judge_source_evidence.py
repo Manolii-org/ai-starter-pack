@@ -686,7 +686,8 @@ def test_reference_proof_never_exempts_catalog_or_other_packet_fields():
     for value in (source, j._source_text(source, "source.md"),
                   j._numbered_source(source),
                   {"verified_source": proved, "candidate_prose": source}):
-        j._require_safe_packet(value)
+        with pytest.raises(ValueError, match="sensitive review material"):
+            j._require_safe_packet(value)
     unsafe = {"verified_source": proved, "candidate_prose": "password = offline_fixture_value"}
     with pytest.raises(ValueError, match="sensitive review material"):
         j._require_safe_packet(unsafe)
@@ -699,9 +700,9 @@ def test_reference_proof_never_exempts_catalog_or_other_packet_fields():
     'export const apiKey = process.env.API_KEY ?? process.env.BACKUP_KEY;',
     'const secret = process.env.API_KEY??process.env.BACKUP_KEY;',
     'this.password = process.env["PASSWORD"];',
-    'token = os.getenv("GITHUB_TOKEN")',
-    'self.password = os.environ.get("PASSWORD") or os.environ["BACKUP_PASSWORD"]',
-    '-token = os.environ["OLD_TOKEN"]',
+    'token = os.getenv("GITHUB_TOKEN");',
+    'self.password = os.environ.get("PASSWORD") or os.environ["BACKUP_PASSWORD"];',
+    '-token = os.environ["OLD_TOKEN"];',
 ])
 def test_complete_one_line_environment_reference_text_is_admitted(line):
     j._require_safe_packet(line)
@@ -716,6 +717,7 @@ def test_complete_one_line_environment_reference_text_is_admitted(line):
     'password = os.getenv("PASSWORD", default="literal-default")',
     'password = os.getenv("PASSWORD") or "literal-value"',
     'password = os.getenv("PASSWORD")or os.environ["BACKUP_PASSWORD"]',
+    'token = os.getenv("GITHUB_TOKEN")',
     'password = os.getenv("PASSWORD") + "literal-value"',
     'token = os.getenv("TOKEN")  # comment',
     'const secret = process.env.SUPABASE_SECRET_KEY',
@@ -734,7 +736,7 @@ def test_environment_reference_exemption_never_admits_literals_or_trailing_text(
 def test_environment_reference_recognition_is_linear_on_long_whitespace():
     padding = " " * 32000
     probes = (
-        (j._python_reference_rhs, 'os.getenv("PASSWORD")' + padding + "x"),
+        (j._python_reference_rhs, 'os.getenv("PASSWORD")' + padding + "x;"),
         (j._javascript_reference_rhs, "process.env.SECRET" + padding + "x;"),
     )
     started = time.perf_counter()
@@ -745,6 +747,12 @@ def test_environment_reference_recognition_is_linear_on_long_whitespace():
 
 def test_unterminated_javascript_reference_cannot_hide_next_line_fallback():
     multiline = 'const secret = process.env.API_KEY\n  || "offline-fixture-value";'
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(multiline)
+
+
+def test_python_reference_inside_enclosing_call_cannot_hide_next_line_fallback():
+    multiline = 'connect(\n    password = os.getenv("PASSWORD")\n    or "offline-fixture-value"\n)'
     with pytest.raises(ValueError, match="sensitive review material"):
         j._require_safe_packet(multiline)
 

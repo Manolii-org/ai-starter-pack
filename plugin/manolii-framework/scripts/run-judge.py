@@ -314,6 +314,11 @@ def _skip_inline_whitespace(text: str, pos: int) -> int:
 
 
 def _python_reference_rhs(rhs: str) -> bool:
+    # A semicolon is the only line-local terminator that proves the expression
+    # is not continued inside an enclosing Python call or bracketed expression.
+    if not rhs.endswith(";"):
+        return False
+    rhs = rhs[:-1].rstrip(" \t")
     pos = 0
     while pos < len(rhs):
         match = _PY_ENV_REFERENCE.match(rhs, pos)
@@ -357,13 +362,14 @@ def _javascript_reference_rhs(rhs: str) -> bool:
 
 
 def _reference_assignment_spans(text: str) -> list[tuple[int, int]]:
-    """Identifier spans self-proved by a complete one-line environment reference.
+    """Identifier spans self-proved by a terminated one-line environment reference.
 
     This recognizer is intentionally narrower than parsing: the RHS may contain
-    only environment lookups chained by Python `or` or JavaScript `??`/`||`.
-    A literal default, concatenation, call argument, comment, extra statement,
-    multiline expression, or trailing prose prevents the full-line match, so
-    the generic credential heuristic still sees the target identifier.
+    only environment lookups chained by Python `or` or JavaScript `??`/`||`,
+    followed by a semicolon. A literal default, concatenation, call argument,
+    comment, extra statement, missing terminator, multiline/continued
+    expression, or trailing prose prevents the full-line match, so the generic
+    credential heuristic still sees the target identifier.
     """
     spans = []
     offset = 0
