@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import json
 import subprocess
 import sys
@@ -93,12 +94,19 @@ def test_zoom_and_meet_hosts_are_platform_specific():
             raise AssertionError("cross-platform URL accepted")
 
 
-def test_cli_failure_output_is_bounded_and_omits_join_url():
-    result = run_cli(payload(join_url="https://teams.microsoft.com/l/meetup-join/private-token"))
-    # Depending on whether Playwright is installed this may fail dependency or
-    # runner execution, but invalidation is not required for this assertion.
-    assert result.returncode in {0, 2}
-    output = result.stdout.strip()
+def test_dependency_failure_output_is_bounded_and_omits_join_url(monkeypatch):
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "playwright.sync_api" or name.startswith("playwright"):
+            raise ImportError("blocked for deterministic test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    parsed = runner.validate_payload(payload(join_url="https://teams.microsoft.com/l/meetup-join/private-token"))
+    result = runner.run_browser(parsed)
+    output = runner.result_line(result)
+    assert json.loads(output)["error_class"] == "playwright_unavailable"
     assert len(output.encode()) <= 8192
     assert "private-token" not in output
     assert "join_url" not in output
@@ -196,3 +204,66 @@ def test_flite_writer_fails_closed_when_dependency_fails(monkeypatch, tmp_path):
         assert str(exc) == "flite_speech_unavailable"
     else:
         raise AssertionError("flite failure was not fail-closed")
+
+
+def test_expired_window_is_rejected_before_joining():
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=10)
+    try:
+        validate_payload(payload(start_at=start.isoformat(), end_at=(start + timedelta(minutes=5)).isoformat()))
+    except ValueError as exc:
+        assert str(exc) == "invalid_input"
+    else:
+        raise AssertionError("expired meeting window accepted")
+
+
+def test_far_future_start_is_rejected_before_browser_wait():
+    start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+    try:
+        validate_payload(payload(start_at=start.isoformat(), end_at=(start + timedelta(minutes=5)).isoformat()))
+    except ValueError as exc:
+        assert str(exc) == "start_too_far_future"
+    else:
+        raise AssertionError("far-future meeting accepted")
+
+
+def test_early_page_close_is_attendance_failure_not_pass():
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=30)
+    parsed = validate_payload(payload(start_at=start.isoformat(), end_at=(start + timedelta(seconds=35)).isoformat()))
+
+    class ClosedPage:
+        def is_closed(self):
+            return True
+
+    monkeypatch_join = runner.join_meeting
+    runner.join_meeting = lambda page, value: None
+    try:
+        try:
+            runner.attend_meeting(ClosedPage(), parsed)
+        except RuntimeError as exc:
+            assert str(exc) == "attendance_incomplete"
+        else:
+            raise AssertionError("early page close reported success")
+    finally:
+        runner.join_meeting = monkeypatch_join
+
+
+def test_failed_leave_is_not_reported_as_success(monkeypatch):
+    parsed = validate_payload(payload())
+    parsed["_start"] = datetime.now(UTC) - timedelta(seconds=1)
+    parsed["_end"] = datetime.now(UTC) + timedelta(milliseconds=100)
+
+    class OpenPage:
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, milliseconds):
+            return None
+
+    monkeypatch.setattr(runner, "join_meeting", lambda page, value: None)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
+    try:
+        runner.attend_meeting(OpenPage(), parsed)
+    except RuntimeError as exc:
+        assert str(exc) == "leave_incomplete"
+    else:
+        raise AssertionError("failed leave reported success")

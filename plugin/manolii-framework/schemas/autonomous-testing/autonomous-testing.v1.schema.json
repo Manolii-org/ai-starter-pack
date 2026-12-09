@@ -496,7 +496,8 @@
             }
           }
         }
-      }
+      },
+      "description": "Scenario acceptance matrix. Cell ids must be unique; the readiness validator enforces uniqueness because JSON Schema uniqueItems compares whole objects rather than cell ids."
     },
     "meetingRunner": {
       "type": "object",
@@ -904,7 +905,8 @@
             "partial"
           ]
         }
-      }
+      },
+      "description": "Evidence for one matrix execution. Partial evidence may omit optional revision fields, but verified-live qualification requires fixture_declaration_hash and infrastructure revision metadata whenever the binding declares infrastructure dependencies."
     }
   }
 }

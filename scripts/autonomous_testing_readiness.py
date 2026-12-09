@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import defaultdict
@@ -59,7 +60,7 @@ FORBIDDEN_EXACT_KEYS = {
 ALLOWED_METADATA_SUFFIXES = ("_name", "_ref", "_id", "_ids", "_store", "_type", "_policy")
 ALLOWED_SECRET_REF_KEYS = {"store", "name", "version"}
 PARSE_ERRORS = (json.JSONDecodeError,) + ((yaml.YAMLError,) if yaml is not None else ())
-RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
 KIND_BRANCHES = {
     "fixture-identity": 0,
     "connector-grant": 1,
@@ -111,32 +112,63 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 if len(items) == 1 and isinstance(items[0], list):
                     items = items[0]
         except PARSE_ERRORS as exc:
-            errors.append(f"{rel}: parse error: {exc}")
+            errors.append(f"{rel}: {parse_error_summary(exc)}")
             continue
         for index, item in enumerate(items):
             if not isinstance(item, dict):
                 errors.append(f"{rel}#{index + 1}: document must be an object")
                 continue
-            for invalid_path in invalid_key_paths(item):
-                errors.append(f"{rel}#{index + 1}:{invalid_path}: mapping keys must be strings")
+            invalid_paths = invalid_key_paths(item)
+            for invalid_path in invalid_paths:
+                if "<recursive>" in invalid_path:
+                    errors.append(f"{rel}#{index + 1}:{invalid_path}: recursive collections are forbidden")
+                else:
+                    errors.append(f"{rel}#{index + 1}:{invalid_path}: mapping keys must be strings")
+            if any("<recursive>" in invalid_path for invalid_path in invalid_paths):
+                continue
             item = dict(item)
             item["__source"] = str(rel)
             documents.append(item)
     return documents, errors
 
 
-def invalid_key_paths(value: Any, path: tuple[str, ...] = ()) -> list[str]:
+def parse_error_summary(exc: Exception) -> str:
+    """Return parser location metadata without copying source-line content."""
+    mark = getattr(exc, "problem_mark", None)
+    line = getattr(exc, "lineno", None)
+    column = getattr(exc, "colno", None)
+    if mark is not None:
+        line = mark.line + 1
+        column = mark.column + 1
+    location = f" at line {line}, column {column}" if line is not None and column is not None else ""
+    return f"parse error ({type(exc).__name__}){location}"
+
+
+def invalid_key_paths(
+    value: Any,
+    path: tuple[str, ...] = (),
+    ancestors: set[int] | None = None,
+) -> list[str]:
     invalid: list[str] = []
+    if not isinstance(value, (dict, list)):
+        return invalid
+    if ancestors is None:
+        ancestors = set()
+    identity = id(value)
+    if identity in ancestors:
+        return [".".join((*path, "<recursive>")) or "<recursive>"]
+    ancestors.add(identity)
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = key if isinstance(key, str) else f"<{type(key).__name__}>"
             child_path = (*path, str(key_text))
             if not isinstance(key, str):
                 invalid.append(".".join(child_path) or "<root>")
-            invalid.extend(invalid_key_paths(child, child_path))
-    elif isinstance(value, list):
+            invalid.extend(invalid_key_paths(child, child_path, ancestors))
+    else:
         for index, child in enumerate(value):
-            invalid.extend(invalid_key_paths(child, (*path, str(index))))
+            invalid.extend(invalid_key_paths(child, (*path, str(index)), ancestors))
+    ancestors.remove(identity)
     return invalid
 
 
@@ -219,7 +251,8 @@ def schema_validate(documents: list[dict[str, Any]]) -> tuple[list[str], list[st
         }
         for error in sorted(validator.iter_errors(public_doc), key=lambda e: list(e.path)):
             selected = error
-            branch = KIND_BRANCHES.get(public_doc.get("kind"))
+            kind = public_doc.get("kind")
+            branch = KIND_BRANCHES.get(kind) if isinstance(kind, str) else None
             if error.validator == "oneOf" and branch is not None:
                 branch_errors = [
                     context for context in error.context
@@ -262,7 +295,8 @@ def same_universe_environment(errors: list[str], parent: dict[str, Any], child: 
                 f"{parent.get('__source')}: {label} {child.get('id')} has {field}="
                 f"{child.get(field)!r}, expected {parent.get(field)!r}"
             )
-    allowed = (child.get("constraints") or {}).get("allowed_environments")
+    constraints = child.get("constraints") if child.get("kind") == "fixture-identity" else None
+    allowed = constraints.get("allowed_environments") if isinstance(constraints, dict) else None
     if isinstance(allowed, list) and parent.get("environment") not in allowed:
         errors.append(
             f"{parent.get('__source')}: {label} {child.get('id')} does not allow environment "
@@ -313,6 +347,19 @@ def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[s
             errors.append(f"{binding.get('__source')}: unknown scenario matrix {matrix_id}")
         else:
             same_universe_environment(errors, binding, matrices[matrix_id], "scenario matrix")
+            if binding.get("product") != matrices[matrix_id].get("product"):
+                errors.append(
+                    f"{binding.get('__source')}: scenario matrix {matrix_id} has product="
+                    f"{matrices[matrix_id].get('product')!r}, expected {binding.get('product')!r}"
+                )
+
+    for matrix in matrices.values():
+        cell_ids: set[str] = set()
+        for cell in matrix.get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in cell_ids:
+                errors.append(f"{matrix.get('__source')}: duplicate scenario matrix cell id {cell_id}")
+            cell_ids.add(cell_id)
 
     for evidence in indexed.get("run-evidence", {}).values():
         binding_id = evidence.get("binding_ref")
@@ -331,7 +378,8 @@ def select_latest(candidates: list[dict[str, Any]], time_field: str) -> dict[str
     latest = [item for item in candidates if parse_time(str(item.get(time_field, ""))) == latest_time]
     def priority(item: dict[str, Any]) -> tuple[int, str, str]:
         result = str(item.get("result", ""))
-        return (result == "pass", result, str(item.get("id", "")))
+        rank = 0 if result in REGRESSION_RESULTS else 1 if result != "pass" else 2
+        return (rank, result, str(item.get("id", "")))
     return min(latest, key=priority)
 
 
@@ -407,19 +455,28 @@ def qualifying_run(
     runs: list[dict[str, Any]],
     binding: dict[str, Any],
     matrix: dict[str, Any] | None,
+    expected_product_revision: str | None = None,
 ) -> dict[str, Any] | None:
     if matrix is None:
         return None
     required_cells = {cell.get("id") for cell in matrix.get("cells", [])}
     candidates = []
+    infrastructure_required = bool((binding.get("requires") or {}).get("infrastructure"))
     for run in runs:
         run_cells = {cell.get("id"): cell for cell in run.get("cells", [])}
+        revisions = run.get("revisions") or {}
         if (
             run.get("binding_ref") == binding.get("id")
             and run.get("matrix_ref") == matrix.get("id")
             and run.get("universe") == binding.get("universe")
             and run.get("environment") == binding.get("environment")
-            and (run.get("revisions") or {}).get("matrix") == matrix.get("version")
+            and revisions.get("matrix") == matrix.get("version")
+            and revisions.get("fixture_declaration_hash")
+            and (not infrastructure_required or revisions.get("infrastructure"))
+            and (
+                expected_product_revision is None
+                or revisions.get("product") == expected_product_revision
+            )
             and run.get("verdict") == "pass"
             and run.get("evidence_class") == "verified_live"
             and run.get("human_steps") == 0
@@ -435,13 +492,20 @@ def binding_maturity(
     indexed: dict[str, dict[str, dict[str, Any]]],
     release_cutoff: datetime,
     reference_time: datetime,
+    expected_product_revision: str | None = None,
 ) -> dict[str, Any]:
     binding_id = binding["id"]
     requires = binding.get("requires", {})
     grant_ids = list(requires.get("connector_grants", []))
     infra_ids = list(requires.get("infrastructure", []))
-    probes = list(indexed.get("probe-receipt", {}).values())
-    runs = list(indexed.get("run-evidence", {}).values())
+    probes = [
+        probe for probe in indexed.get("probe-receipt", {}).values()
+        if parse_time(str(probe.get("observed_at", ""))) <= reference_time
+    ]
+    runs = [
+        run for run in indexed.get("run-evidence", {}).values()
+        if parse_time(str(run.get("finished_at", ""))) <= reference_time
+    ]
     universe = binding.get("universe")
     environment = binding.get("environment")
     matrix = indexed.get("scenario-matrix", {}).get((binding.get("acceptance") or {}).get("matrix"))
@@ -458,6 +522,7 @@ def binding_maturity(
         and release_cutoff <= release_observed <= reference_time
     )
 
+    autonomous_run = qualifying_run(runs, binding, matrix, expected_product_revision)
     checks = {
         "designed": True,
         "declared": not validate_references_for_one(binding, indexed),
@@ -487,8 +552,8 @@ def binding_maturity(
             )
             for grant_id in grant_ids
         ),
-        "autonomous_verified": qualifying_run(runs, binding, matrix) is not None,
-        "release_gated": release_fresh,
+        "autonomous_verified": autonomous_run is not None,
+        "release_gated": release_fresh and autonomous_run is not None,
     }
 
     state = "designed"
@@ -534,7 +599,13 @@ def validate_references_for_one(
         if grant_id not in grants:
             errors.append(f"unknown connector grant {grant_id}")
         else:
-            same_universe_environment(errors, binding, grants[grant_id], "connector grant")
+            grant = grants[grant_id]
+            same_universe_environment(errors, binding, grant, "connector grant")
+            fixture_id = grant.get("resource_scope", {}).get("fixture_identity")
+            if fixture_id not in fixtures:
+                errors.append(f"connector grant {grant_id} references unknown fixture identity {fixture_id}")
+            else:
+                same_universe_environment(errors, grant, fixtures[fixture_id], "fixture identity")
     for runner_id in requires.get("meeting_runners", []):
         if runner_id not in runners:
             errors.append(f"unknown meeting runner {runner_id}")
@@ -544,11 +615,22 @@ def validate_references_for_one(
     if matrix_id not in matrices:
         errors.append("unknown scenario matrix")
     else:
-        same_universe_environment(errors, binding, matrices[matrix_id], "scenario matrix")
+        matrix = matrices[matrix_id]
+        same_universe_environment(errors, binding, matrix, "scenario matrix")
+        if binding.get("product") != matrix.get("product"):
+            errors.append(
+                f"scenario matrix {matrix_id} has product={matrix.get('product')!r}, "
+                f"expected {binding.get('product')!r}"
+            )
     return errors
 
 
-def validate(root: Path, release_cutoff: datetime, reference_time: datetime) -> dict[str, Any]:
+def validate(
+    root: Path,
+    release_cutoff: datetime,
+    reference_time: datetime,
+    expected_product_revision: str | None = None,
+) -> dict[str, Any]:
     documents, errors = load_documents(root)
     indexed, index_errors = index_documents(documents)
     errors.extend(index_errors)
@@ -564,7 +646,7 @@ def validate(root: Path, release_cutoff: datetime, reference_time: datetime) -> 
     else:
         errors.extend(validate_references(indexed))
         bindings = [
-            binding_maturity(binding, indexed, release_cutoff, reference_time)
+            binding_maturity(binding, indexed, release_cutoff, reference_time, expected_product_revision)
             for binding in sorted(indexed.get("capability-binding", {}).values(), key=lambda item: item["id"])
         ]
     return {
@@ -617,10 +699,16 @@ def main() -> int:
         "--reference-time",
         help="ISO timestamp used as 'now' for deterministic evidence freshness validation",
     )
+    parser.add_argument(
+        "--product-revision",
+        help="exact product revision required in live run evidence; mandatory when requiring release_gated",
+    )
     args = parser.parse_args()
 
-    if args.release_evidence_max_age_hours <= 0:
-        parser.error("--release-evidence-max-age-hours must be positive")
+    if not math.isfinite(args.release_evidence_max_age_hours) or args.release_evidence_max_age_hours <= 0:
+        parser.error("--release-evidence-max-age-hours must be a finite positive number")
+    if args.require_state == "release_gated" and not args.product_revision:
+        parser.error("--product-revision is required when --require-state release_gated")
     if args.reference_time:
         try:
             reference_time = datetime.fromisoformat(args.reference_time)
@@ -630,12 +718,16 @@ def main() -> int:
             reference_time = reference_time.replace(tzinfo=UTC)
     else:
         reference_time = datetime.now(UTC)
-    release_cutoff = reference_time - timedelta(hours=args.release_evidence_max_age_hours)
+    try:
+        release_cutoff = reference_time - timedelta(hours=args.release_evidence_max_age_hours)
+    except OverflowError:
+        parser.error("--release-evidence-max-age-hours is too large to produce a valid cutoff")
 
-    report = validate(args.root, release_cutoff, reference_time)
+    report = validate(args.root, release_cutoff, reference_time, args.product_revision)
     report["release_evidence_policy"] = {
         "max_age_hours": args.release_evidence_max_age_hours,
         "reference_time": reference_time.isoformat(),
+        "product_revision": args.product_revision,
     }
     if args.require_state and not report["bindings"]:
         report["errors"].append("--require-state requires at least one capability-binding document")

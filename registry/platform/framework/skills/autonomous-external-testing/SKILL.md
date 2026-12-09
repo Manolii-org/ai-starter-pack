@@ -53,12 +53,12 @@ Promote a capability only through observed evidence:
 |---|---|
 | `designed` | contract/scenario exists |
 | `declared` | non-secret references resolve consistently |
-| `provisioned` | exact live infrastructure inventory probe passed |
+| `provisioned` | every declared infrastructure dependency has an exact live inventory probe pass; bindings without infrastructure dependencies do not require inventory receipts for this stage |
 | `credentialled` | owning runtime resolves required secret references; values are never logged |
 | `applied` | exact deployed revision has required runtime configuration |
 | `probe_passing` | positive and negative vendor probes passed with the exact names declared in `validation.probe` and `validation.negative_probe` |
-| `autonomous_verified` | verified-live matrix passed with zero human steps |
-| `release_gated` | protected release workflow consumed fresh evidence |
+| `autonomous_verified` | verified-live matrix passed with zero human steps for the exact product revision being evaluated |
+| `release_gated` | protected release workflow consumed fresh evidence and the live matrix evidence matches the exact product revision being released |
 
 `expired`, `revoked` and `drifted` probe results are regressions. Historical green evidence does not override them.
 
@@ -77,10 +77,10 @@ python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/
 In this pack's own checkout the deterministic conformance command is:
 
 ```bash
-python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testing --require-state release_gated --reference-time 2026-01-01T01:00:00Z
+python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testing --require-state release_gated --product-revision example-revision --reference-time 2026-01-01T01:00:00Z
 ```
 
-Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`; use `--reference-time` only for deterministic fixture validation, not real release gates.
+Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`. Requiring `release_gated` also requires `--product-revision` so stale evidence from another product revision cannot qualify the release. Use `--reference-time` only for deterministic fixture validation, not real release gates.
 
 Use `--require-state` in CI/release lanes only when the target environment is expected to have reached that state. A newly declared integration should honestly report `designed` or `declared`; do not fabricate probes.
 
@@ -107,7 +107,7 @@ Vendor constraints change; verify current official documentation before implemen
 
 A runner may be browser automation, mobile emulation, a device farm or a vendor-sanctioned bot client. Label runner evidence separately from pure API evidence because selectors, consent screens and anti-automation policy can drift independently.
 
-This pack includes `scripts/meeting_participant_runner.py` as a reference isolated-browser runner contract. It reads one bounded JSON instruction on stdin, launches a fresh non-persistent Chromium context with fake media devices, joins Microsoft Teams, Google Meet or Zoom web meetings as a synthetic participant, clicks lobby-admission controls when they appear, leaves at the scheduled end and emits one bounded sanitised JSON result. It intentionally omits meeting URLs, DOM content, screenshots and credentials from output. Its explicit `synthetic-tone` mode evidences browser/media participation only. Its optional `flite-speech` mode synthesises bounded approved fixture text through a provisioned ffmpeg/flite dependency and fails closed when that dependency is absent; even then the owning product must validate the actual transcription/notes path before claiming semantic content evidence. Treat it as a reference adapter: the owning product still must provision the runner host, browser and speech dependencies, vendor fixture policies and any sign-in mechanism, then validate the exact live path before claiming attended-meeting evidence.
+This pack includes `scripts/meeting_participant_runner.py` as a reference isolated-browser runner contract. It reads one bounded JSON instruction on stdin, launches a fresh non-persistent Chromium context with fake media devices, joins Microsoft Teams, Google Meet or Zoom web meetings as a synthetic participant, clicks lobby-admission controls when they appear, leaves at the scheduled end and emits one bounded sanitised JSON result. It intentionally omits meeting URLs, DOM content, screenshots and credentials from output. Its explicit `synthetic-tone` mode evidences browser join-UI attendance with local fake-media injection only, not vendor-observed audio or transcript content. Its optional `flite-speech` mode synthesises bounded approved fixture text through a provisioned ffmpeg/flite dependency and fails closed when that dependency is absent; even then the owning product must validate the actual transcription/notes path before claiming semantic content evidence. Treat it as a reference adapter: the owning product still must provision the runner host, browser and speech dependencies, vendor fixture policies and any sign-in mechanism, then validate the exact live path before claiming attended-meeting evidence.
 
 ## Adoption procedure
 

@@ -6,9 +6,10 @@ result on stdout. The runner uses a fresh Chromium context, fake media devices,
 and no persistent profile. It intentionally contains no vendor credentials;
 any browser sign-in state must be brokered through the caller's scoped runtime
 environment outside this process contract. The synthetic-tone mode evidences
-media participation but not transcript content. The optional flite-speech mode
-uses a provisioned ffmpeg/flite binary to synthesise approved fixture text;
-absence of that dependency fails closed.
+join-UI attendance with local fake-media injection, not vendor-observed audio or
+transcript content. The optional flite-speech mode uses a provisioned
+ffmpeg/flite binary to synthesise approved fixture text; absence of that
+dependency fails closed.
 """
 from __future__ import annotations
 
@@ -148,6 +149,7 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
         or not join_url.startswith("https://")
         or not valid_host(platform, join_url)
         or end <= start
+        or end.timestamp() <= time.time()
         or end.timestamp() - start.timestamp() > 6 * 60 * 60
     ):
         raise RunnerInputError("invalid_input")
@@ -157,6 +159,8 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
             raise RunnerInputError("invalid_speech")
     elif speech is not None:
         raise RunnerInputError("unexpected_speech")
+    if start.timestamp() - 30 - time.time() > 15 * 60:
+        raise RunnerInputError("start_too_far_future")
     if start_url is not None and (
         platform != "zoom"
         or not isinstance(start_url, str)
@@ -286,14 +290,26 @@ def join_meeting(page: Any, payload: dict[str, Any]) -> None:
 def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
     start = payload["_start"]
     end = payload["_end"]
+    join_not_before = start.timestamp() - 30
+    wait_seconds = join_not_before - time.time()
+    if wait_seconds > 15 * 60:
+        raise RunnerInputError("start_too_far_future")
+    if wait_seconds > 0:
+        time.sleep(wait_seconds)
+    if time.time() >= end.timestamp():
+        raise RuntimeError("meeting_window_expired")
     join_meeting(page, payload)
     joined_at = time.time()
     admissions = 0
-    while time.time() < end.timestamp() and not page_closed(page):
+    while time.time() < end.timestamp():
+        if page_closed(page):
+            raise RuntimeError("attendance_incomplete")
         if click_any(page, ADMIT_SELECTORS, 300):
             admissions += 1
         page.wait_for_timeout(5000)
-    click_any(page, LEAVE_SELECTORS, 1000)
+    left = click_any(page, LEAVE_SELECTORS, 1000)
+    if not left and not page_closed(page):
+        raise RuntimeError("leave_incomplete")
     return {
         "status": "pass",
         "run_id": payload["run_id"],
@@ -302,6 +318,7 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
         "joined_seconds": max(0, int(time.time() - joined_at)),
         "admission_actions": admissions,
         "joined_after_start_seconds": max(0, int(joined_at - start.timestamp())),
+        "joined_before_start_seconds": max(0, int(start.timestamp() - joined_at)),
     }
 
 
@@ -321,7 +338,7 @@ def run_browser(payload: dict[str, Any]) -> dict[str, Any]:
         return {"status": "fail", "error_class": "playwright_unavailable"}
 
     with tempfile.TemporaryDirectory(prefix="meeting-runner-") as temporary:
-        audio = Path(temporary) / "synthetic-tone.wav"
+        audio = Path(temporary) / "synthetic-input.wav"
         duration = min(180, max(5, int(payload["_end"].timestamp() - time.time()) + 30))
         if payload["audio_mode"] == "flite-speech":
             write_flite_speech_wav(audio, payload["speech"], duration)
