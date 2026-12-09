@@ -184,7 +184,7 @@ table.
 
 | Workflow | Inputs (`name=default: type`; type shown when not string; `(req)` = required) | Secrets | Outputs |
 |----------|--------|---------|---------|
-| **autonomous-testing-readiness-reusable** | `declarations_path` (req), `pack_ref` (req), `require_state=designed`, `release_evidence_max_age_hours=24: number`, `product_revision=""`, `runs_on=ubuntu-latest`, `python_version=3.12` | none | `report` |
+| **autonomous-testing-readiness-reusable** | `declarations_path` (req), `pack_ref` (req), `require_state=designed`, `release_evidence_max_age_hours=24: number`, `product_revision=''`, `runs_on=ubuntu-latest`, `python_version=3.12` | none | `report` |
 | **backup-kernel-validate-reusable** | `manifest_path` (req), `pack_ref=''` | none | none |
 | **ci-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `package_manager=npm`, `pnpm_version=''`, `install_command=''`, `lint_command=npx eslint .`, `typecheck_command=npx tsc --noEmit`, `test_command=npm test -- --coverage`, `test_timeout_minutes=15: number`, `build_command=npm run build`, `build_timeout_minutes=15: number`, `audit_command=''`, `skip_lint=false: boolean`, `skip_typecheck=false: boolean`, `skip_test=false: boolean`, `skip_build=false: boolean`, `skip_security_audit=false: boolean` | none | none |
 | **claude-md-contract-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `require_contract=false: boolean` | none | none |
