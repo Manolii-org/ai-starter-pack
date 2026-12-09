@@ -968,7 +968,7 @@ def validate_config_contract(config: dict, root: Path) -> None:
             if not isinstance(item, dict):
                 raise ValueError(f"{kind} entries must be objects")
             identifier = item.get("id", "")
-            if not identifier or identifier in identifiers:
+            if not isinstance(identifier, str) or not identifier or identifier in identifiers:
                 raise ValueError("check and environment ids must be nonempty and unique")
             if identifier in INTERNAL_STABILITY_IDS:
                 raise ValueError(f"{identifier}: reserved validation result id; rename the owner check or environment")

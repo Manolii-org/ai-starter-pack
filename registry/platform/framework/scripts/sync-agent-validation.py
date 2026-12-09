@@ -113,8 +113,12 @@ def main(argv=None) -> int:
     root = args.repo_root.resolve()
     try:
         planned = outputs(root)  # validate the entire batch before writes
+        def current_text(path: Path) -> str:
+            if path.name == ".gitignore":
+                return path.read_bytes().decode("utf-8")
+            return path.read_text(encoding="utf-8")
         stale = [p for p, data in planned.items()
-                 if not p.is_file() or p.read_bytes().decode("utf-8") != data]
+                 if not p.is_file() or current_text(p) != data]
         for path in stale:
             print(f"{'STALE' if args.check else 'UPDATE'} {path.relative_to(root)}")
         if args.check or args.dry_run:

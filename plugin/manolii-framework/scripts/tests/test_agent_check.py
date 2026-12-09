@@ -3290,6 +3290,7 @@ class SurfaceTests(unittest.TestCase):
         cases = [None, {}, "checks", [None], ["check"], [{"paths": None}],
                  [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}],
                  [{"commands": [["example"]], "cache": "false"}],
+                 [{"id": ["test"], "commands": [["example"]]}],
                  [{"id": "test"}], *[[{"id": "test", "commands": value}]
                                      for value in ([], "check", [[""]], [[]], ["check"])]]
         for checks in cases:
@@ -3604,6 +3605,21 @@ class SurfaceTests(unittest.TestCase):
             self.assertTrue(written.startswith(b"scratch/\r\n"))
             self.assertNotIn(b"\r\r\n", written)
             self.assertEqual(module.main(["--repo-root", str(root), "--check"]), 0)
+
+    def test_sync_instruction_surfaces_keep_newline_equivalent_owner_files(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "docs").mkdir()
+            (root / "docs/agent-validation.md").write_text("Current policy\n")
+            args = ["--repo-root", str(root)]
+            self.assertEqual(module.main(args), 0)
+            agents = root / "AGENTS.md"
+            crlf = agents.read_bytes().replace(b"\n", b"\r\n")
+            agents.write_bytes(crlf)
+            self.assertEqual(module.main(args + ["--check"]), 0)
+            self.assertEqual(module.main(args), 0)
+            self.assertEqual(agents.read_bytes(), crlf)
 
     def test_other_claude_links_still_refuse_entire_write_batch(self):
         module = load("sync-agent-validation")
