@@ -334,8 +334,11 @@ def _python_reference_rhs(rhs: str) -> bool:
 
 
 def _javascript_reference_rhs(rhs: str) -> bool:
-    if rhs.endswith(";"):
-        rhs = rhs[:-1].rstrip(" \t")
+    # Automatic semicolon insertion makes an unterminated line incomplete in a
+    # line-oriented proof: the next line may continue it with a literal.
+    if not rhs.endswith(";"):
+        return False
+    rhs = rhs[:-1].rstrip(" \t")
     pos = 0
     while pos < len(rhs):
         match = _JS_ENV_REFERENCE.match(rhs, pos)

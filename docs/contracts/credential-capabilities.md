@@ -132,10 +132,13 @@ HTTP reviewers enforce the selected route's declared data clearance before
 dispatch. The complete serialized review body is screened by the existing
 catalog and credential-assignment policy. Existing locally proved source
 identifier spans survive known JSON/fence encoding only when the frozen body
-matches the outgoing bytes exactly. Complete one-line Python/JavaScript
-environment-reference assignments are self-proving because their strict shape
-admits no literal, fallback, concatenation, comment, or trailing statement;
-only the target identifier is exempt from the generic assignment heuristic.
+matches the outgoing bytes exactly. Complete one-line Python and
+semicolon-terminated JavaScript environment-reference assignments are
+self-proving because their strict shape admits no literal, fallback,
+concatenation, comment, continuation, or trailing statement; only the target
+identifier is exempt from the generic assignment heuristic. Unterminated
+JavaScript remains refused because automatic semicolon insertion cannot prove
+that the next line does not continue the expression.
 Catalog matches and every other unproved diff text remain strict. Refusal is
 unavailable remote coverage, never a clean review.
 

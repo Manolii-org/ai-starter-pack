@@ -718,6 +718,7 @@ def test_complete_one_line_environment_reference_text_is_admitted(line):
     'password = os.getenv("PASSWORD")or os.environ["BACKUP_PASSWORD"]',
     'password = os.getenv("PASSWORD") + "literal-value"',
     'token = os.getenv("TOKEN")  # comment',
+    'const secret = process.env.SUPABASE_SECRET_KEY',
     'const secret = process.env.A || "offline-fixture-value";',
     'const secret = process.env.A + "offline-fixture-value";',
     'const secret = process.env.A; // comment',
@@ -734,12 +735,18 @@ def test_environment_reference_recognition_is_linear_on_long_whitespace():
     padding = " " * 32000
     probes = (
         (j._python_reference_rhs, 'os.getenv("PASSWORD")' + padding + "x"),
-        (j._javascript_reference_rhs, "process.env.SECRET" + padding + "x"),
+        (j._javascript_reference_rhs, "process.env.SECRET" + padding + "x;"),
     )
     started = time.perf_counter()
     for recognizer, rhs in probes:
         assert not recognizer(rhs)
     assert time.perf_counter() - started < 1.0
+
+
+def test_unterminated_javascript_reference_cannot_hide_next_line_fallback():
+    multiline = 'const secret = process.env.API_KEY\n  || "offline-fixture-value";'
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(multiline)
 
 
 def test_environment_reference_exemption_does_not_hide_later_assignments_or_catalog():
