@@ -953,27 +953,38 @@ def snapshot(root: Path) -> dict:
     }
 
 
-def config_for(root: Path) -> dict:
-    require_source_scope(root)
-    config = json.loads(inside(root, "config/agent-checks.json").read_text(encoding="utf-8"))
-    if config.get("schema_version") != 1 or not config.get("base"):
+def validate_config_contract(config: dict, root: Path) -> None:
+    """Validate the owner recipe contract shared by installer and runner."""
+    if not isinstance(config, dict) or config.get("schema_version") != 1 or not config.get("base"):
         raise ValueError("config/agent-checks.json requires schema_version=1 and base")
+    if not isinstance(config.get("checks"), list):
+        raise ValueError("config/agent-checks.json requires checks")
     identifiers = set()
     for kind in ("checks", "environments"):
-        for item in config.get(kind, []):
+        entries = config.get(kind, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{kind} must be an array")
+        for item in entries:
+            if not isinstance(item, dict):
+                raise ValueError(f"{kind} entries must be objects")
             identifier = item.get("id", "")
             if not identifier or identifier in identifiers:
                 raise ValueError("check and environment ids must be nonempty and unique")
             if identifier in INTERNAL_STABILITY_IDS:
                 raise ValueError(f"{identifier}: reserved validation result id; rename the owner check or environment")
             identifiers.add(identifier)
-            inside(root, item.get("cwd", "."))
-            if not item.get("commands") or not all(
+            cwd = item.get("cwd", ".")
+            if not isinstance(cwd, str):
+                raise ValueError(f"{identifier}: cwd must be a repository-relative path")
+            inside(root, cwd)
+            commands = item.get("commands")
+            if not isinstance(commands, list) or not commands or not all(
                 isinstance(cmd, list) and cmd and all(isinstance(s, str) and s for s in cmd)
-                for cmd in item["commands"]
+                for cmd in commands
             ):
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
-            if not isinstance(item.get("paths", ["*"]), list):
+            if (not isinstance(item.get("paths", ["*"]), list)
+                    or any(not isinstance(path, str) for path in item.get("paths", ["*"]))):
                 raise ValueError(f"{identifier}: paths must be an array")
             if "cache" in item and (kind != "checks" or not isinstance(item["cache"], bool)):
                 raise ValueError(f"{identifier}: cache must be a boolean on a check")
@@ -995,10 +1006,26 @@ def config_for(root: Path) -> dict:
                     for output in outputs
                 ):
                     raise ValueError(f"{identifier}: ready_build_outputs must name exact workspace paths")
+            ci_sources = item.get("ci_sources", [])
+            if not isinstance(ci_sources, list) or any(
+                not isinstance(source, dict) or not isinstance(source.get("path"), str)
+                or not isinstance(source.get("contains"), str)
+                for source in ci_sources
+            ):
+                raise ValueError(f"{identifier}: ci_sources must be objects with path and contains strings")
+            for source in ci_sources:
+                inside(root, source["path"])
     environments = {item["id"] for item in config.get("environments", [])}
     for check in config.get("checks", []):
         if check.get("environment") and check["environment"] not in environments:
             raise ValueError(f"unknown environment for {check['id']}")
+
+
+def config_for(root: Path) -> dict:
+    require_source_scope(root)
+    config = json.loads(inside(root, "config/agent-checks.json").read_text(encoding="utf-8"))
+    validate_config_contract(config, root)
+    for check in config.get("checks", []):
         for source in check.get("ci_sources", []):
             text = inside(root, source["path"]).read_text(encoding="utf-8")
             if source["contains"] not in text:

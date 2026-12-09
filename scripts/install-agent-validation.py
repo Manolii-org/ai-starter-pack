@@ -787,24 +787,9 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     plan.regular_path(recipe_path)
     recipe = plan.read(recipe_path)
     config = strict_json(recipe)
-    if not isinstance(config, dict) or config.get("schema_version") != 1 or not config.get("base") or "checks" not in config:
+    if not isinstance(config, dict) or "checks" not in config:
         raise ValueError("owner recipes require schema_version=1, base and checks")
-    if (not isinstance(config["checks"], list)
-            or any(not isinstance(check, dict)
-                   or not isinstance(check.get("paths", ["*"]), list)
-                   or any(not isinstance(path, str) for path in check.get("paths", ["*"]))
-                   for check in config["checks"])):
-        raise ValueError("owner recipe checks must be objects with paths arrays of strings")
-    for check in config["checks"]:
-        if "cache" in check and not isinstance(check["cache"], bool):
-            raise ValueError("owner recipe cache must be a boolean on a check")
-        commands = check.get("commands")
-        if not isinstance(commands, list) or not commands or any(
-            not isinstance(command, list) or not command
-            or any(not isinstance(arg, str) or not arg for arg in command)
-            for command in commands
-        ):
-            raise ValueError("owner recipe commands must be nonempty argv arrays")
+    scope_runner.validate_config_contract(config, root)
     receipt_path = plan.regular_path(safe(root, PROVENANCE))
     previous = None
     if explicit and receipt_path.exists():
@@ -968,6 +953,7 @@ def main(argv=None) -> int:
         plan.validators.append(approved_branch_unchanged)
         if stale:
             plan.apply(stale)
+            approved_branch_unchanged()
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"AGENT-VALIDATION-INSTALL-BLOCKED: {exc}", file=sys.stderr)

@@ -3308,6 +3308,62 @@ class SurfaceTests(unittest.TestCase):
                 self.assertEqual(recipe.read_bytes(), before)
                 self.assertFalse((root / "scripts").exists())
 
+    def test_installer_uses_runner_recipe_contract_for_environment_fields(self):
+        cases = [
+            ({"id": "setup", "cache": False, "commands": [["python3", "--version"]]},
+             "cache must be a boolean on a check"),
+            ({"id": "setup", "dotenv_directories": ["../outside"], "commands": [["python3", "--version"]]},
+             "dotenv_directories"),
+            ({"id": "setup", "ready_build_outputs": ["node_modules/out"], "commands": [["python3", "--version"]]},
+             "ready_build_outputs"),
+        ]
+        for environment, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config").mkdir()
+                recipe = root / "config/agent-checks.json"
+                recipe.write_text(json.dumps({"schema_version": 1, "base": "origin/main",
+                                              "checks": [], "environments": [environment]}))
+                result = subprocess.run([sys.executable, str(SCRIPTS / "install-agent-validation.py"),
+                    "--repo-root", str(root), "--check"], capture_output=True, text=True, timeout=30,
+                    env=load("agent-check").git_environment())
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((root / "scripts").exists())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            valid = {"schema_version": 1, "base": "origin/main",
+                     "checks": [{"id": "unit", "cache": False, "commands": [["python3", "--version"]]}],
+                     "environments": [{"id": "setup", "commands": [["python3", "--version"]],
+                                       "dotenv_directories": ["apps/web"],
+                                       "ready_build_outputs": ["dist/web"]}]}
+            load("agent-check").validate_config_contract(valid, root)
+
+    def test_installer_rechecks_task_branch_after_final_write(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "config").mkdir()
+            (root / "config/agent-checks.json").write_text(json.dumps(
+                {"schema_version": 1, "base": "main", "checks": []}))
+            env = load("agent-check").git_environment()
+            commands = [("init", "-q"), ("checkout", "-qb", "main"),
+                        ("config", "user.email", "fixture@example.invalid"),
+                        ("config", "user.name", "Fixture"), ("add", "."),
+                        ("commit", "-qm", "fixture"), ("checkout", "-qb", "codex/task")]
+            for command in commands:
+                subprocess.run(["git", *command], cwd=root, env=env, check=True, capture_output=True)
+            original_apply = installer.OutputPlan.apply
+
+            def switch_after_apply(plan, stale):
+                original_apply(plan, stale)
+                subprocess.run(["git", "checkout", "-q", "main"], cwd=root, env=env,
+                               check=True, capture_output=True)
+
+            with mock.patch.object(installer.OutputPlan, "apply", switch_after_apply):
+                self.assertEqual(installer.main(["--repo-root", str(root)]), 2)
+
     def test_portable_replacement_preserves_primary_error_when_temp_name_disappears(self):
         installer = load("install-agent-validation")
         with tempfile.TemporaryDirectory() as directory:
@@ -3525,6 +3581,29 @@ class SurfaceTests(unittest.TestCase):
             self.assertTrue(ignore.read_bytes().startswith(original))
             self.assertTrue(module.owner_ignores_state(root))
             self.assertEqual(module.main(args + ["--check"]), 0)
+
+    def test_sync_writes_ignore_file_bytes_without_newline_translation(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                           env=load("agent-check").git_environment())
+            (root / "docs").mkdir()
+            (root / "docs/agent-validation.md").write_text("Current policy\n")
+            ignore = root / ".gitignore"
+            ignore.write_bytes(b"scratch/\r\n")
+            real_write_text = Path.write_text
+
+            def windows_write_text(path, data, encoding=None, errors=None):
+                return real_write_text(path, data.replace("\n", "\r\n"),
+                                       encoding=encoding, errors=errors)
+
+            with mock.patch.object(Path, "write_text", windows_write_text):
+                self.assertEqual(module.main(["--repo-root", str(root)]), 0)
+            written = ignore.read_bytes()
+            self.assertTrue(written.startswith(b"scratch/\r\n"))
+            self.assertNotIn(b"\r\r\n", written)
+            self.assertEqual(module.main(["--repo-root", str(root), "--check"]), 0)
 
     def test_other_claude_links_still_refuse_entire_write_batch(self):
         module = load("sync-agent-validation")

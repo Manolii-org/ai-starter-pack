@@ -113,14 +113,15 @@ def main(argv=None) -> int:
     root = args.repo_root.resolve()
     try:
         planned = outputs(root)  # validate the entire batch before writes
-        stale = [p for p, data in planned.items() if not p.is_file() or p.read_text(encoding="utf-8") != data]
+        stale = [p for p, data in planned.items()
+                 if not p.is_file() or p.read_bytes().decode("utf-8") != data]
         for path in stale:
             print(f"{'STALE' if args.check else 'UPDATE'} {path.relative_to(root)}")
         if args.check or args.dry_run:
             return int(args.check and bool(stale))
         for path in stale:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(planned[path], encoding="utf-8")
+            path.write_bytes(planned[path].encode("utf-8"))
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"AGENT-VALIDATION-BLOCKED: {exc}", file=sys.stderr)
