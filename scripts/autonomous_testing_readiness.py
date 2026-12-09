@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,17 @@ FORBIDDEN_EXACT_KEYS = {
 ALLOWED_METADATA_SUFFIXES = ("_name", "_ref", "_id", "_ids", "_store", "_type", "_policy")
 ALLOWED_SECRET_REF_KEYS = {"store", "name", "version"}
 PARSE_ERRORS = (json.JSONDecodeError,) + ((yaml.YAMLError,) if yaml is not None else ())
+RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+KIND_BRANCHES = {
+    "fixture-identity": 0,
+    "connector-grant": 1,
+    "capability-binding": 2,
+    "scenario-matrix": 3,
+    "meeting-runner": 4,
+    "provisioning-receipt": 5,
+    "probe-receipt": 6,
+    "run-evidence": 7,
+}
 
 
 def parse_time(value: str) -> datetime:
@@ -84,7 +96,7 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
         rel = path.relative_to(root)
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             errors.append(f"{rel}: unreadable: {exc}")
             continue
         try:
@@ -105,10 +117,27 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
             if not isinstance(item, dict):
                 errors.append(f"{rel}#{index + 1}: document must be an object")
                 continue
+            for invalid_path in invalid_key_paths(item):
+                errors.append(f"{rel}#{index + 1}:{invalid_path}: mapping keys must be strings")
             item = dict(item)
             item["__source"] = str(rel)
             documents.append(item)
     return documents, errors
+
+
+def invalid_key_paths(value: Any, path: tuple[str, ...] = ()) -> list[str]:
+    invalid: list[str] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_text = key if isinstance(key, str) else f"<{type(key).__name__}>"
+            child_path = (*path, str(key_text))
+            if not isinstance(key, str):
+                invalid.append(".".join(child_path) or "<root>")
+            invalid.extend(invalid_key_paths(child, child_path))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            invalid.extend(invalid_key_paths(child, (*path, str(index))))
+    return invalid
 
 
 def secret_key_forbidden(key: str, in_secret_ref: bool) -> bool:
@@ -133,11 +162,17 @@ def scan_secret_shapes(value: Any, path: tuple[str, ...] = ()) -> list[str]:
             )
         )
         for key, child in value.items():
-            if key.startswith("__"):
+            if not path and key == "__source":
                 continue
-            key_text = str(key)
+            if not isinstance(key, str):
+                errors.append(f"{'.'.join(path) or '<root>'}: mapping keys must be strings")
+                continue
+            key_text = key
             display = ".".join((*path, key_text))
-            if secret_key_forbidden(key_text, in_ref):
+            reference_role = bool(
+                path and path[-1] == "additional_secret_refs" and isinstance(child, dict)
+            )
+            if not reference_role and secret_key_forbidden(key_text, in_ref):
                 errors.append(
                     f"{display}: credential material key is forbidden; use secret_ref metadata"
                 )
@@ -154,20 +189,52 @@ def schema_validate(documents: list[dict[str, Any]]) -> tuple[list[str], list[st
     errors: list[str] = []
     warnings: list[str] = []
     if jsonschema is None:
-        warnings.append("jsonschema not installed; schema validation skipped")
+        errors.append("jsonschema is required for schema validation; install the validation dependencies")
         return errors, warnings
     if not SCHEMA_PATH.exists():
         errors.append(f"schema missing: {SCHEMA_PATH}")
         return errors, warnings
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     validator_cls = getattr(jsonschema, "Draft202012Validator", None) or jsonschema.validators.validator_for(schema)
-    validator = validator_cls(schema)
+    format_checker = jsonschema.FormatChecker()
+
+    @format_checker.checks("date-time")
+    def valid_datetime(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        if not RFC3339_DATETIME.fullmatch(value):
+            return False
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+
+    validator = validator_cls(schema, format_checker=format_checker)
     for doc in documents:
         source = doc.get("__source", "<unknown>")
-        public_doc = {key: value for key, value in doc.items() if not key.startswith("__")}
+        public_doc = {
+            key: value for key, value in doc.items()
+            if isinstance(key, str) and not key.startswith("__")
+        }
         for error in sorted(validator.iter_errors(public_doc), key=lambda e: list(e.path)):
-            location = ".".join(str(part) for part in error.path) or "<root>"
-            errors.append(f"{source}:{location}: {error.message}")
+            selected = error
+            branch = KIND_BRANCHES.get(public_doc.get("kind"))
+            if error.validator == "oneOf" and branch is not None:
+                branch_errors = [
+                    context for context in error.context
+                    if list(context.absolute_schema_path)[:2] == ["oneOf", branch]
+                ]
+                if branch_errors:
+                    selected = jsonschema.exceptions.best_match(branch_errors)
+            while selected.context:
+                selected = jsonschema.exceptions.best_match(selected.context)
+            location = ".".join(str(part) for part in selected.path) or "<root>"
+            schema_location = ".".join(str(part) for part in selected.absolute_schema_path) or "<root>"
+            rule = selected.validator
+            if isinstance(selected.validator_value, (str, int, float, bool)):
+                rule = f"{rule} {selected.validator_value!r}"
+            errors.append(f"{source}:{location}: violates {rule} at schema {schema_location}")
     return errors, warnings
 
 
@@ -195,6 +262,12 @@ def same_universe_environment(errors: list[str], parent: dict[str, Any], child: 
                 f"{parent.get('__source')}: {label} {child.get('id')} has {field}="
                 f"{child.get(field)!r}, expected {parent.get(field)!r}"
             )
+    allowed = (child.get("constraints") or {}).get("allowed_environments")
+    if isinstance(allowed, list) and parent.get("environment") not in allowed:
+        errors.append(
+            f"{parent.get('__source')}: {label} {child.get('id')} does not allow environment "
+            f"{parent.get('environment')!r}"
+        )
 
 
 def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
@@ -251,12 +324,25 @@ def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[s
     return errors
 
 
+def select_latest(candidates: list[dict[str, Any]], time_field: str) -> dict[str, Any] | None:
+    if not candidates:
+        return None
+    latest_time = max(parse_time(str(item.get(time_field, ""))) for item in candidates)
+    latest = [item for item in candidates if parse_time(str(item.get(time_field, ""))) == latest_time]
+    def priority(item: dict[str, Any]) -> tuple[int, str, str]:
+        result = str(item.get("result", ""))
+        return (result == "pass", result, str(item.get("id", "")))
+    return min(latest, key=priority)
+
+
 def latest_probe(
     probes: list[dict[str, Any]],
     subject_kind: str,
     subject_id: str,
     probe_class: str,
     probe_name: str | None = None,
+    universe: str | None = None,
+    environment: str | None = None,
 ) -> dict[str, Any] | None:
     matching = [
         probe for probe in probes
@@ -264,10 +350,10 @@ def latest_probe(
         and probe.get("subject", {}).get("id") == subject_id
         and probe.get("probe", {}).get("class") == probe_class
         and (probe_name is None or probe.get("probe", {}).get("name") == probe_name)
+        and (universe is None or probe.get("universe") == universe)
+        and (environment is None or probe.get("environment") == environment)
     ]
-    if not matching:
-        return None
-    return max(matching, key=lambda probe: parse_time(str(probe.get("observed_at", ""))))
+    return select_latest(matching, "observed_at")
 
 
 def probe_passed(
@@ -276,14 +362,21 @@ def probe_passed(
     subject_id: str,
     probe_class: str,
     probe_name: str | None = None,
+    universe: str | None = None,
+    environment: str | None = None,
 ) -> bool:
-    latest = latest_probe(probes, subject_kind, subject_id, probe_class, probe_name)
+    latest = latest_probe(probes, subject_kind, subject_id, probe_class, probe_name, universe, environment)
     return bool(latest and latest.get("result") == "pass")
 
 
-def probe_regressions(probes: list[dict[str, Any]], ids: set[tuple[str, str]]) -> list[str]:
+def probe_regressions(
+    probes: list[dict[str, Any]],
+    ids: set[tuple[str, str]],
+    universe: str,
+    environment: str,
+) -> list[str]:
     regressions: list[str] = []
-    seen: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    seen: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     for probe in probes:
         subject = probe.get("subject", {})
         key = (
@@ -292,35 +385,56 @@ def probe_regressions(probes: list[dict[str, Any]], ids: set[tuple[str, str]]) -
             probe.get("probe", {}).get("class"),
             probe.get("probe", {}).get("name"),
         )
-        if not all(key) or (subject.get("kind"), subject.get("id")) not in ids:
+        if (
+            not all(key)
+            or (subject.get("kind"), subject.get("id")) not in ids
+            or probe.get("universe") != universe
+            or probe.get("environment") != environment
+        ):
             continue
-        if key not in seen or parse_time(str(probe.get("observed_at", ""))) > parse_time(str(seen[key].get("observed_at", ""))):
-            seen[key] = probe
-    for (kind, subject_id, probe_class, probe_name), probe in seen.items():
+        seen.setdefault(key, []).append(probe)
+    for (kind, subject_id, probe_class, probe_name), candidates in seen.items():
+        probe = select_latest(candidates, "observed_at")
+        if probe is None:
+            continue
         result = probe.get("result")
         if result in REGRESSION_RESULTS:
             regressions.append(f"{kind}/{subject_id}/{probe_class}/{probe_name}: {result}")
     return regressions
 
 
-def qualifying_run(runs: list[dict[str, Any]], binding_id: str) -> dict[str, Any] | None:
-    candidates = [
-        run for run in runs
-        if run.get("binding_ref") == binding_id
-        and run.get("verdict") == "pass"
-        and run.get("evidence_class") == "verified_live"
-        and run.get("human_steps") == 0
-        and run.get("cells")
-        and all(cell.get("status") == "pass" for cell in run.get("cells", []))
-    ]
-    if not candidates:
+def qualifying_run(
+    runs: list[dict[str, Any]],
+    binding: dict[str, Any],
+    matrix: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if matrix is None:
         return None
-    return max(candidates, key=lambda run: parse_time(str(run.get("finished_at", ""))))
+    required_cells = {cell.get("id") for cell in matrix.get("cells", [])}
+    candidates = []
+    for run in runs:
+        run_cells = {cell.get("id"): cell for cell in run.get("cells", [])}
+        if (
+            run.get("binding_ref") == binding.get("id")
+            and run.get("matrix_ref") == matrix.get("id")
+            and run.get("universe") == binding.get("universe")
+            and run.get("environment") == binding.get("environment")
+            and (run.get("revisions") or {}).get("matrix") == matrix.get("version")
+            and run.get("verdict") == "pass"
+            and run.get("evidence_class") == "verified_live"
+            and run.get("human_steps") == 0
+            and set(run_cells) == required_cells
+            and all(cell.get("status") == "pass" for cell in run_cells.values())
+        ):
+            candidates.append(run)
+    return select_latest(candidates, "finished_at")
 
 
 def binding_maturity(
     binding: dict[str, Any],
     indexed: dict[str, dict[str, dict[str, Any]]],
+    release_cutoff: datetime,
+    reference_time: datetime,
 ) -> dict[str, Any]:
     binding_id = binding["id"]
     requires = binding.get("requires", {})
@@ -328,30 +442,53 @@ def binding_maturity(
     infra_ids = list(requires.get("infrastructure", []))
     probes = list(indexed.get("probe-receipt", {}).values())
     runs = list(indexed.get("run-evidence", {}).values())
+    universe = binding.get("universe")
+    environment = binding.get("environment")
+    matrix = indexed.get("scenario-matrix", {}).get((binding.get("acceptance") or {}).get("matrix"))
+    release_probe = latest_probe(
+        probes, "release-gate", binding_id, "release-gate", None, universe, environment
+    )
+    release_observed = (
+        parse_time(str(release_probe.get("observed_at", ""))) if release_probe is not None else None
+    )
+    release_fresh = bool(
+        release_probe
+        and release_probe.get("result") == "pass"
+        and release_observed is not None
+        and release_cutoff <= release_observed <= reference_time
+    )
 
     checks = {
         "designed": True,
         "declared": not validate_references_for_one(binding, indexed),
         "provisioned": all(
-            probe_passed(probes, "infrastructure", infra_id, "infrastructure") for infra_id in infra_ids
+            probe_passed(probes, "infrastructure", infra_id, "infrastructure", None, universe, environment)
+            for infra_id in infra_ids
         ),
         "credentialled": all(
-            probe_passed(probes, "connector-grant", grant_id, "credential-resolution") for grant_id in grant_ids
+            probe_passed(probes, "connector-grant", grant_id, "credential-resolution", None, universe, environment)
+            for grant_id in grant_ids
         ),
-        "applied": probe_passed(probes, "capability-binding", binding_id, "runtime-configuration"),
+        "applied": probe_passed(
+            probes, "capability-binding", binding_id, "runtime-configuration", None, universe, environment
+        ),
         "probe_passing": all(
             probe_passed(
                 probes, "connector-grant", grant_id, "vendor-positive",
                 (indexed.get("connector-grant", {}).get(grant_id) or {}).get("validation", {}).get("probe"),
+                universe,
+                environment,
             )
             and probe_passed(
                 probes, "connector-grant", grant_id, "vendor-negative",
                 (indexed.get("connector-grant", {}).get(grant_id) or {}).get("validation", {}).get("negative_probe"),
+                universe,
+                environment,
             )
             for grant_id in grant_ids
         ),
-        "autonomous_verified": qualifying_run(runs, binding_id) is not None,
-        "release_gated": probe_passed(probes, "release-gate", binding_id, "release-gate"),
+        "autonomous_verified": qualifying_run(runs, binding, matrix) is not None,
+        "release_gated": release_fresh,
     }
 
     state = "designed"
@@ -366,7 +503,7 @@ def binding_maturity(
     subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}
     subject_ids.update(("connector-grant", grant_id) for grant_id in grant_ids)
     subject_ids.update(("infrastructure", infra_id) for infra_id in infra_ids)
-    regressions = probe_regressions(probes, subject_ids)
+    regressions = probe_regressions(probes, subject_ids, universe, environment)
     return {
         "id": binding_id,
         "product": binding.get("product"),
@@ -391,33 +528,45 @@ def validate_references_for_one(
     for fixture_id in requires.get("fixture_identities", []):
         if fixture_id not in fixtures:
             errors.append(f"unknown fixture identity {fixture_id}")
+        else:
+            same_universe_environment(errors, binding, fixtures[fixture_id], "fixture identity")
     for grant_id in requires.get("connector_grants", []):
         if grant_id not in grants:
             errors.append(f"unknown connector grant {grant_id}")
+        else:
+            same_universe_environment(errors, binding, grants[grant_id], "connector grant")
     for runner_id in requires.get("meeting_runners", []):
         if runner_id not in runners:
             errors.append(f"unknown meeting runner {runner_id}")
-    if binding.get("acceptance", {}).get("matrix") not in matrices:
+        else:
+            same_universe_environment(errors, binding, runners[runner_id], "meeting runner")
+    matrix_id = binding.get("acceptance", {}).get("matrix")
+    if matrix_id not in matrices:
         errors.append("unknown scenario matrix")
+    else:
+        same_universe_environment(errors, binding, matrices[matrix_id], "scenario matrix")
     return errors
 
 
-def validate(root: Path) -> dict[str, Any]:
+def validate(root: Path, release_cutoff: datetime, reference_time: datetime) -> dict[str, Any]:
     documents, errors = load_documents(root)
     indexed, index_errors = index_documents(documents)
     errors.extend(index_errors)
     schema_errors, warnings = schema_validate(documents)
     errors.extend(schema_errors)
-    errors.extend(validate_references(indexed))
     for doc in documents:
         source = doc.get("__source", "<unknown>")
         for error in scan_secret_shapes(doc):
             errors.append(f"{source}:{error}")
 
-    bindings = [
-        binding_maturity(binding, indexed)
-        for binding in sorted(indexed.get("capability-binding", {}).values(), key=lambda item: item["id"])
-    ]
+    if schema_errors:
+        bindings = []
+    else:
+        errors.extend(validate_references(indexed))
+        bindings = [
+            binding_maturity(binding, indexed, release_cutoff, reference_time)
+            for binding in sorted(indexed.get("capability-binding", {}).values(), key=lambda item: item["id"])
+        ]
     return {
         "root": str(root),
         "documents": len(documents),
@@ -458,9 +607,38 @@ def main() -> int:
         choices=MATURITY_ORDER,
         help="exit non-zero unless every capability binding reaches this maturity state",
     )
+    parser.add_argument(
+        "--release-evidence-max-age-hours",
+        type=float,
+        default=24.0,
+        help="maximum age of passing release-gate evidence; default: 24",
+    )
+    parser.add_argument(
+        "--reference-time",
+        help="ISO timestamp used as 'now' for deterministic evidence freshness validation",
+    )
     args = parser.parse_args()
 
-    report = validate(args.root)
+    if args.release_evidence_max_age_hours <= 0:
+        parser.error("--release-evidence-max-age-hours must be positive")
+    if args.reference_time:
+        try:
+            reference_time = datetime.fromisoformat(args.reference_time)
+        except ValueError:
+            parser.error("--reference-time must be an ISO timestamp")
+        if reference_time.tzinfo is None:
+            reference_time = reference_time.replace(tzinfo=UTC)
+    else:
+        reference_time = datetime.now(UTC)
+    release_cutoff = reference_time - timedelta(hours=args.release_evidence_max_age_hours)
+
+    report = validate(args.root, release_cutoff, reference_time)
+    report["release_evidence_policy"] = {
+        "max_age_hours": args.release_evidence_max_age_hours,
+        "reference_time": reference_time.isoformat(),
+    }
+    if args.require_state and not report["bindings"]:
+        report["errors"].append("--require-state requires at least one capability-binding document")
     if args.format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
     else:

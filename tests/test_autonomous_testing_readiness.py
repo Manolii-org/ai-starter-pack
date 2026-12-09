@@ -31,7 +31,12 @@ def run_validator(root: Path, *args: str):
 
 
 def test_valid_fixture_reaches_release_gated(tmp_path):
-    result = run_validator(FIXTURE.parent, "--require-state", "release_gated", "--format", "json")
+    result = run_validator(
+        FIXTURE.parent,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"state": "release_gated"' in result.stdout
     assert '"errors": []' in result.stdout
@@ -146,3 +151,187 @@ def test_managed_identity_grant_may_omit_secret_ref(tmp_path):
     write_docs(tmp_path, docs)
     result = run_validator(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_malformed_observed_at_is_schema_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "infrastructure":
+            doc["observed_at"] = "unknown"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "date-time" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_schema_errors_do_not_print_rejected_values_in_text_or_json(tmp_path):
+    marker = "synthetic-rejected-value-not-a-secret"
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["secret_ref"]["version"] = {"nested": marker}
+    write_docs(tmp_path, docs)
+    for fmt in ("text", "json"):
+        result = run_validator(tmp_path, "--format", fmt)
+        assert result.returncode == 1
+        assert marker not in result.stdout
+        assert marker not in result.stderr
+
+
+def test_fixture_allowed_environments_are_enforced(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "fixture-identity":
+            doc["constraints"]["allowed_environments"] = ["staging"]
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "does not allow environment 'uat'" in result.stdout
+    assert '"declared": false' in result.stdout
+
+
+def test_require_state_rejects_empty_binding_set(tmp_path):
+    fixture_only = [doc for doc in load_docs() if doc["kind"] == "fixture-identity"]
+    write_docs(tmp_path, fixture_only)
+    result = run_validator(tmp_path, "--require-state", "release_gated", "--format", "json")
+    assert result.returncode == 1
+    assert "requires at least one capability-binding document" in result.stdout
+
+
+def test_invalid_document_shape_returns_schema_report_without_traceback(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["auth"] = None
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert '"bindings": []' in result.stdout
+    assert "violates" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_same_timestamp_non_passing_probe_wins_conflict(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    conflict = copy.deepcopy(docs[5])
+    conflict["id"] = "probe-infra-conflict"
+    conflict["result"] = "drifted"
+    docs.append(conflict)
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "infrastructure/example-worker/infrastructure/exact-live-inventory: drifted" in result.stdout
+    assert '"provisioned": false' in result.stdout
+
+
+def test_foreign_environment_probe_does_not_advance_or_regress_binding(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "infrastructure":
+            doc["environment"] = "staging"
+            doc["result"] = "revoked"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "declared"' in result.stdout
+    assert '"provisioned": false' in result.stdout
+    assert '"regressions": []' in result.stdout
+
+
+def test_run_must_match_accepted_matrix_id_and_revision(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    matrix = next(doc for doc in docs if doc["kind"] == "scenario-matrix")
+    other_matrix = copy.deepcopy(matrix)
+    other_matrix["id"] = "other-matrix"
+    docs.append(other_matrix)
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["matrix_ref"] = "other-matrix"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+    assert '"state": "probe_passing"' in result.stdout
+
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["revisions"]["matrix"] = 2
+    (tmp_path / "revision").mkdir()
+    (tmp_path / "revision" / "docs.yaml").write_text(yaml.safe_dump(docs), encoding="utf-8")
+    result = run_validator(tmp_path / "revision", "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+
+
+def test_every_matrix_cell_must_pass_in_run_evidence(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    matrix = next(doc for doc in docs if doc["kind"] == "scenario-matrix")
+    matrix["cells"].append({
+        "id": "negative-control",
+        "action": "attempt an unapproved operation",
+        "expected": "vendor denies access",
+    })
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+
+
+def test_additional_secret_reference_role_names_are_allowed(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            refs = doc.pop("additional_secret_refs")
+            doc["additional_secret_refs"] = {"refresh_token": refs["webhook_signing"]}
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_nested_extension_credential_keys_are_scanned(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    docs[0]["x_extension"] = {"__nested": {"client_secret": "forbidden-shape"}}
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "client_secret" in result.stdout
+    assert "credential material key is forbidden" in result.stdout
+
+
+def test_invalid_utf8_is_reported_as_a_declaration_error(tmp_path):
+    (tmp_path / "bad.yaml").write_bytes(b"kind: fixture-identity\n\xff\xfe\n")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "bad.yaml" in result.stdout
+    assert "unreadable" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_non_string_yaml_keys_are_reported_without_crashing(tmp_path):
+    (tmp_path / "bad.yaml").write_text("1: not-a-string-key\n", encoding="utf-8")
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "mapping keys must be strings" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_out_of_scope_reference_prevents_declared_maturity(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["environment"] = "staging"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "connector grant example-calendar-grant has environment" in result.stdout
+    assert '"state": "designed"' in result.stdout
+    assert '"declared": false' in result.stdout
+
+
+def test_stale_release_evidence_is_not_release_gated(tmp_path):
+    result = run_validator(FIXTURE.parent, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "autonomous_verified"' in result.stdout
+    assert '"release_gated": false' in result.stdout

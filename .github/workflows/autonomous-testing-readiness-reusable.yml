@@ -19,6 +19,10 @@ on:
         type: string
         default: designed
         description: designed, declared, provisioned, credentialled, applied, probe_passing, autonomous_verified or release_gated.
+      release_evidence_max_age_hours:
+        type: number
+        default: 24
+        description: maximum accepted age of passing release-gate evidence when release_gated is required.
       runs_on:
         type: string
         default: ubuntu-latest
@@ -71,16 +75,21 @@ jobs:
         env:
           DECLARATIONS_PATH: ${{ inputs.declarations_path }}
           REQUIRE_STATE: ${{ inputs.require_state }}
+          RELEASE_EVIDENCE_MAX_AGE_HOURS: ${{ inputs.release_evidence_max_age_hours }}
         run: |
           case "$REQUIRE_STATE" in
             designed|declared|provisioned|credentialled|applied|probe_passing|autonomous_verified|release_gated) ;;
             *) echo "::error::require_state is not a recognised maturity state"; exit 2 ;;
           esac
           test -d "$DECLARATIONS_PATH"
+          set +e
           python3 .autonomous-testing-pack/scripts/autonomous_testing_readiness.py \
             "$DECLARATIONS_PATH" \
             --require-state "$REQUIRE_STATE" \
+            --release-evidence-max-age-hours "$RELEASE_EVIDENCE_MAX_AGE_HOURS" \
             --format json | tee autonomous-testing-report.json
+          validator_status=${PIPESTATUS[0]}
+          set -e
           python3 - <<'PY'
           import json
           import os
@@ -98,3 +107,4 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
               handle.write('report<<EOF\n' + compact + '\nEOF\n')
           PY
+          exit "$validator_status"

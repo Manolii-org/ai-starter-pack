@@ -64,19 +64,23 @@ Promote a capability only through observed evidence:
 
 ## Validate a declaration directory
 
+Local validation requires Python 3.11 or newer, PyYAML for YAML documents, and `jsonschema` for schema validation. Installing PyYAML alone does not enable schema checks.
+
 From a consumer checkout that has this framework installed:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py path/to/declarations"
-python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py path/to/declarations --format json"
-python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py path/to/declarations --require-state autonomous_verified"
+python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations
+python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations --format json
+python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations --require-state autonomous_verified
 ```
 
-In this pack's own checkout the command is:
+In this pack's own checkout the deterministic conformance command is:
 
 ```bash
-python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testing --require-state release_gated
+python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testing --require-state release_gated --reference-time 2026-01-01T01:00:00Z
 ```
+
+Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`; use `--reference-time` only for deterministic fixture validation, not real release gates.
 
 Use `--require-state` in CI/release lanes only when the target environment is expected to have reached that state. A newly declared integration should honestly report `designed` or `declared`; do not fabricate probes.
 
@@ -97,7 +101,7 @@ Calendar or conferencing APIs alone do not prove an attended meeting. Realistic 
 
 Vendor constraints change; verify current official documentation before implementation. At the time this skill was written:
 
-- Google Meet REST API user data requires user authentication; app-only/service-account access is not a substitute. Offline user consent must be scoped exactly, and Drive recording/transcript access can require additional restricted scopes.
+- Google Meet REST API user data requires user authentication. App-only service-account access is not a substitute, but a service account using administrator-approved domain-wide delegation can authenticate on behalf of a user and is classified as user authentication. Offline user consent must be scoped exactly, and Drive recording/transcript access can require additional restricted scopes.
 - Microsoft Graph application-permission online-meeting creation is supported through the user-specific endpoint only when tenant administrators configure the cloud-communications application access policy for that user.
 - Zoom RTMS depends on account entitlement, event subscriptions, media/control scopes, endpoint validation and host/admin/participant controls. A webhook secret does not prove media readiness.
 
