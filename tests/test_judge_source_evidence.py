@@ -6,6 +6,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -696,6 +697,7 @@ def test_reference_proof_never_exempts_catalog_or_other_packet_fields():
     '+const secret = process.env.SUPABASE_SECRET_KEY;',
     ' const secret = process.env.SUPABASE_SECRET_KEY;',
     'export const apiKey = process.env.API_KEY ?? process.env.BACKUP_KEY;',
+    'const secret = process.env.API_KEY??process.env.BACKUP_KEY;',
     'this.password = process.env["PASSWORD"];',
     'token = os.getenv("GITHUB_TOKEN")',
     'self.password = os.environ.get("PASSWORD") or os.environ["BACKUP_PASSWORD"]',
@@ -713,6 +715,7 @@ def test_complete_one_line_environment_reference_text_is_admitted(line):
     'password = os.getenv("PASSWORD", "literal-default")',
     'password = os.getenv("PASSWORD", default="literal-default")',
     'password = os.getenv("PASSWORD") or "literal-value"',
+    'password = os.getenv("PASSWORD")or os.environ["BACKUP_PASSWORD"]',
     'password = os.getenv("PASSWORD") + "literal-value"',
     'token = os.getenv("TOKEN")  # comment',
     'const secret = process.env.A || "offline-fixture-value";',
@@ -725,6 +728,18 @@ def test_complete_one_line_environment_reference_text_is_admitted(line):
 def test_environment_reference_exemption_never_admits_literals_or_trailing_text(line):
     with pytest.raises(ValueError, match="sensitive review material"):
         j._require_safe_packet(line)
+
+
+def test_environment_reference_recognition_is_linear_on_long_whitespace():
+    padding = " " * 32000
+    probes = (
+        (j._python_reference_rhs, 'os.getenv("PASSWORD")' + padding + "x"),
+        (j._javascript_reference_rhs, "process.env.SECRET" + padding + "x"),
+    )
+    started = time.perf_counter()
+    for recognizer, rhs in probes:
+        assert not recognizer(rhs)
+    assert time.perf_counter() - started < 1.0
 
 
 def test_environment_reference_exemption_does_not_hide_later_assignments_or_catalog():

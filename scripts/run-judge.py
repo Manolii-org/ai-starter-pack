@@ -307,16 +307,50 @@ def _credential_assignment_target(name: str) -> bool:
     return bool(match and match.group(1) == name)
 
 
+def _skip_inline_whitespace(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
 def _python_reference_rhs(rhs: str) -> bool:
-    parts = re.split(r"[ \t]+or[ \t]+", rhs)
-    return bool(parts) and all(_PY_ENV_REFERENCE.fullmatch(part) for part in parts)
+    pos = 0
+    while pos < len(rhs):
+        match = _PY_ENV_REFERENCE.match(rhs, pos)
+        if not match:
+            return False
+        pos = match.end()
+        if pos == len(rhs):
+            return True
+        separator_start = pos
+        pos = _skip_inline_whitespace(rhs, pos)
+        if pos == separator_start or not rhs.startswith("or", pos):
+            return False
+        pos += 2
+        if pos >= len(rhs) or rhs[pos] not in " \t":
+            return False
+        pos = _skip_inline_whitespace(rhs, pos)
+    return False
 
 
 def _javascript_reference_rhs(rhs: str) -> bool:
     if rhs.endswith(";"):
         rhs = rhs[:-1].rstrip(" \t")
-    parts = re.split(r"[ \t]*(?:\?\?|\|\|)[ \t]*", rhs)
-    return bool(parts) and all(_JS_ENV_REFERENCE.fullmatch(part) for part in parts)
+    pos = 0
+    while pos < len(rhs):
+        match = _JS_ENV_REFERENCE.match(rhs, pos)
+        if not match:
+            return False
+        pos = match.end()
+        if pos == len(rhs):
+            return True
+        pos = _skip_inline_whitespace(rhs, pos)
+        if rhs.startswith("??", pos) or rhs.startswith("||", pos):
+            pos += 2
+        else:
+            return False
+        pos = _skip_inline_whitespace(rhs, pos)
+    return False
 
 
 def _reference_assignment_spans(text: str) -> list[tuple[int, int]]:
@@ -345,10 +379,9 @@ def _reference_assignment_spans(text: str) -> list[tuple[int, int]]:
             pos += declaration.end()
             body = body[declaration.end():]
         match = _REFERENCE_TARGET_ASSIGNMENT.match(body)
-        if match:
+        if match and _credential_assignment_target(match.group("target")):
             rhs = match.group("rhs").strip(" \t")
-            if ((_python_reference_rhs(rhs) or _javascript_reference_rhs(rhs))
-                    and _credential_assignment_target(match.group("target"))):
+            if _python_reference_rhs(rhs) or _javascript_reference_rhs(rhs):
                 spans.append((offset + pos + match.start("target"), offset + pos + match.end("target")))
         offset += len(raw_line)
     return spans
