@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Controlled synthetic meeting participant runner.
+
+Reads one bounded JSON instruction on stdin and writes exactly one bounded JSON
+result on stdout. The runner uses a fresh Chromium context, fake media devices,
+and no persistent profile. It intentionally contains no vendor credentials;
+any browser sign-in state must be brokered through the caller's scoped runtime
+environment outside this process contract. The v1 audio mode emits deterministic
+synthetic tone rather than semantic speech, so it evidences media participation
+but not transcript content.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import struct
+import sys
+import tempfile
+import time
+import wave
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+MAX_INPUT_BYTES = 65536
+MAX_OUTPUT_BYTES = 8192
+PLATFORMS = {"teams", "meet", "zoom"}
+REQUIRED_KEYS = {
+    "run_id",
+    "platform",
+    "join_url",
+    "start_at",
+    "end_at",
+    "synthetic_only",
+    "audio_mode",
+}
+ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,127}$")
+
+JOIN_SELECTORS = {
+    "teams": [
+        "input[data-tid='prejoin-display-name-input']",
+        "input[placeholder*='name' i]",
+    ],
+    "meet": [
+        "input[aria-label*='name' i]",
+        "input[placeholder*='name' i]",
+    ],
+    "zoom": [
+        "input#inputname",
+        "input[placeholder*='name' i]",
+    ],
+}
+JOIN_BUTTONS = {
+    "teams": [
+        "button[data-tid='prejoin-join-button']",
+        "button:has-text('Join now')",
+        "button:has-text('Join meeting')",
+    ],
+    "meet": [
+        "button:has-text('Ask to join')",
+        "button:has-text('Join now')",
+    ],
+    "zoom": [
+        "button:has-text('Join')",
+        "button:has-text('Join Audio by Computer')",
+        "button:has-text('Join with Computer Audio')",
+    ],
+}
+ADMIT_SELECTORS = [
+    "button:has-text('Admit')",
+    "button:has-text('Admit participant')",
+    "button:has-text('Admit everyone')",
+]
+LEAVE_SELECTORS = [
+    "button[data-tid='call-hangup']",
+    "button:has-text('Leave meeting')",
+    "button:has-text('Leave call')",
+    "button:has-text('Leave')",
+    "button:has-text('End meeting')",
+    "button[aria-label*='Leave' i]",
+]
+AUDIO_SETUP_BUTTONS = [
+    "button:has-text('Join Audio by Computer')",
+    "button:has-text('Join with Computer Audio')",
+    "button:has-text('Use computer audio')",
+]
+
+
+class RunnerInputError(ValueError):
+    pass
+
+
+def parse_time(value: str) -> datetime:
+    if not isinstance(value, str):
+        raise RunnerInputError("bad_time")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise RunnerInputError("bad_time") from exc
+    if parsed.tzinfo is None:
+        raise RunnerInputError("naive_time")
+    return parsed.astimezone(UTC)
+
+
+def valid_host(platform: str, url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.username is not None or parts.password is not None:
+            return False
+        parts.port
+    except ValueError:
+        return False
+    if platform == "teams":
+        return host in {"teams.microsoft.com", "teams.live.com"}
+    if platform == "meet":
+        return host == "meet.google.com"
+    return host == "zoom.us" or host.endswith(".zoom.us")
+
+
+def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not REQUIRED_KEYS <= set(payload):
+        raise RunnerInputError("bad_payload")
+    if len(payload) > len(REQUIRED_KEYS) + 1:
+        raise RunnerInputError("bad_payload_shape")
+    unknown = set(payload) - REQUIRED_KEYS - {"start_url"}
+    if unknown:
+        raise RunnerInputError("unexpected_input")
+    run_id = payload["run_id"]
+    platform = payload["platform"]
+    join_url = payload["join_url"]
+    start_url = payload.get("start_url")
+    start = parse_time(payload["start_at"])
+    end = parse_time(payload["end_at"])
+    if (
+        not isinstance(run_id, str)
+        or not ID_PATTERN.fullmatch(run_id)
+        or platform not in PLATFORMS
+        or payload["synthetic_only"] is not True
+        or payload["audio_mode"] != "synthetic-tone"
+        or not isinstance(join_url, str)
+        or len(join_url) > 4096
+        or not join_url.startswith("https://")
+        or not valid_host(platform, join_url)
+        or end <= start
+        or end.timestamp() - start.timestamp() > 6 * 60 * 60
+    ):
+        raise RunnerInputError("invalid_input")
+    if start_url is not None and (
+        platform != "zoom"
+        or not isinstance(start_url, str)
+        or len(start_url) > 4096
+        or not start_url.startswith("https://")
+        or not valid_host(platform, start_url)
+    ):
+        raise RunnerInputError("invalid_start_url")
+    return {**payload, "_start": start, "_end": end}
+
+
+def write_tone_wav(path: Path, seconds: int = 45) -> None:
+    """Write deterministic non-speech synthetic audio for browser fake capture."""
+    rate = 16000
+    seconds = max(5, min(seconds, 180))
+    frames = bytearray()
+    for index in range(rate * seconds):
+        # Alternating low-frequency tones are detectable as microphone activity
+        # without reproducing a human voice or any real participant content.
+        frequency = 440 if (index // (rate // 2)) % 2 == 0 else 660
+        envelope = 0.45 if index % rate < rate * 0.82 else 0.0
+        sample = int(32767 * envelope * math.sin(2 * math.pi * frequency * index / rate))
+        frames.extend(struct.pack("<h", sample))
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(rate)
+        output.writeframes(bytes(frames))
+
+
+def click_any(page: Any, selectors: list[str], timeout_ms: int = 1500) -> bool:
+    for selector in selectors:
+        try:
+            locator = page.locator(selector).first
+            if locator.is_visible(timeout=timeout_ms):
+                locator.click(timeout=timeout_ms)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def fill_any(page: Any, selectors: list[str], value: str) -> bool:
+    for selector in selectors:
+        try:
+            locator = page.locator(selector).first
+            if locator.is_visible(timeout=1500):
+                locator.fill(value, timeout=1500)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def page_closed(page: Any) -> bool:
+    try:
+        return bool(page.is_closed())
+    except Exception:
+        return True
+
+
+def join_meeting(page: Any, payload: dict[str, Any]) -> None:
+    platform = payload["platform"]
+    url = payload.get("start_url") or payload["join_url"]
+    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    deadline = time.monotonic() + 180
+    display_name = "Synthetic Test Participant"
+    while time.monotonic() < deadline and not page_closed(page):
+        click_any(page, AUDIO_SETUP_BUTTONS, 250)
+        fill_any(page, JOIN_SELECTORS[platform], display_name)
+        if click_any(page, JOIN_BUTTONS[platform], 500):
+            confirm_deadline = time.monotonic() + (90 if platform == "zoom" else 45)
+            while time.monotonic() < confirm_deadline and not page_closed(page):
+                try:
+                    page.mouse.move(640, 720)
+                except Exception:
+                    pass
+                click_any(page, AUDIO_SETUP_BUTTONS, 300)
+                if any(
+                    page.locator(selector).first.is_visible(timeout=100)
+                    for selector in LEAVE_SELECTORS
+                ):
+                    return
+                page.wait_for_timeout(1000)
+            raise TimeoutError("join_confirmation_timeout")
+        page.wait_for_timeout(1000)
+    raise TimeoutError("join_timeout")
+
+
+def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    start = payload["_start"]
+    end = payload["_end"]
+    join_meeting(page, payload)
+    joined_at = time.time()
+    admissions = 0
+    while time.time() < end.timestamp() and not page_closed(page):
+        if click_any(page, ADMIT_SELECTORS, 300):
+            admissions += 1
+        page.wait_for_timeout(5000)
+    click_any(page, LEAVE_SELECTORS, 1000)
+    return {
+        "status": "pass",
+        "run_id": payload["run_id"],
+        "platform": payload["platform"],
+        "synthetic_only": True,
+        "joined_seconds": max(0, int(time.time() - joined_at)),
+        "admission_actions": admissions,
+        "joined_after_start_seconds": max(0, int(joined_at - start.timestamp())),
+    }
+
+
+def result_line(result: dict[str, Any]) -> str:
+    # The output contract deliberately omits join/start URLs, DOM text, browser
+    # screenshots, credentials and speech content.
+    raw = json.dumps(result, sort_keys=True, separators=(",", ":"))
+    if len(raw.encode()) > MAX_OUTPUT_BYTES:
+        raw = json.dumps({"status": "fail", "error_class": "output_too_large"}, sort_keys=True)
+    return raw
+
+
+def run_browser(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return {"status": "fail", "error_class": "playwright_unavailable"}
+
+    with tempfile.TemporaryDirectory(prefix="meeting-runner-") as temporary:
+        audio = Path(temporary) / "synthetic-tone.wav"
+        duration = min(180, max(5, int(payload["_end"].timestamp() - time.time()) + 30))
+        write_tone_wav(audio, duration)
+        args = [
+            "--use-fake-device-for-media-stream",
+            "--use-fake-ui-for-media-stream",
+            f"--use-file-for-fake-audio-capture={audio}",
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-session-crashed-bubble",
+            "--no-first-run",
+        ]
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=args)
+            try:
+                context = browser.new_context(
+                    permissions=["microphone", "camera"],
+                    viewport={"width": 1280, "height": 800},
+                    ignore_https_errors=False,
+                )
+                page = context.new_page()
+                return attend_meeting(page, payload)
+            finally:
+                browser.close()
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+        if len(raw) > MAX_INPUT_BYTES:
+            raise RunnerInputError("input_too_large")
+        payload = validate_payload(json.loads(raw.decode("utf-8")))
+        result = run_browser(payload)
+    except RunnerInputError as exc:
+        result = {"status": "fail", "error_class": str(exc) or "invalid_input"}
+    except TimeoutError:
+        result = {"status": "fail", "error_class": "join_timeout"}
+    except Exception:
+        result = {"status": "fail", "error_class": "runner_failed"}
+    print(result_line(result))
+    return 0 if result.get("status") == "pass" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

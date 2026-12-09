@@ -107,6 +107,8 @@ Vendor constraints change; verify current official documentation before implemen
 
 A runner may be browser automation, mobile emulation, a device farm or a vendor-sanctioned bot client. Label runner evidence separately from pure API evidence because selectors, consent screens and anti-automation policy can drift independently.
 
+This pack includes `scripts/meeting_participant_runner.py` as a reference isolated-browser runner contract. It reads one bounded JSON instruction on stdin, launches a fresh non-persistent Chromium context with fake media devices, joins Microsoft Teams, Google Meet or Zoom web meetings as a synthetic participant, clicks lobby-admission controls when they appear, generates deterministic non-speech synthetic tone audio in the explicit `synthetic-tone` audio mode, leaves at the scheduled end and emits one bounded sanitised JSON result. It intentionally omits meeting URLs, DOM content, screenshots and credentials from output. It evidences browser/media participation, not semantic speech transcription; transcript or notes-content verification requires a separately validated speech-capable runner fabric. Treat it as a reference adapter: the owning product still must provision the runner host, browser dependency, vendor fixture policies and any sign-in mechanism, then validate the exact live path before claiming attended-meeting evidence.
+
 ## Adoption procedure
 
 1. Write or update the declarations and matrix in the owning private repository.
