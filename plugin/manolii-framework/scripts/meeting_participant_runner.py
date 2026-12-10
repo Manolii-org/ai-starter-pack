@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import wave
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -141,7 +142,7 @@ def meeting_identity(platform: str, url: str) -> str | None:
         match = re.fullmatch(r"/([a-z0-9-]+)/?", urlsplit(url).path)
         return match.group(1) if match else None
     if platform == "teams":
-        match = re.search(r"(meeting_[A-Za-z0-9_-]+@thread\.v2)", unquote(url))
+        match = re.search(r"(meeting_[A-Za-z0-9_-]+@thread\.[A-Za-z0-9]+)", unquote(url))
         return match.group(1) if match else None
     return None
 
@@ -203,6 +204,8 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
         or not valid_host(platform, start_url)
     ):
         raise RunnerInputError("invalid_start_url")
+    if meeting_identity(platform, join_url) is None:
+        raise RunnerInputError("invalid_input")
     if start_url is not None:
         join_identity = zoom_meeting_identity(join_url)
         start_identity = zoom_meeting_identity(start_url)
@@ -287,7 +290,7 @@ def click_any(
     selectors: list[str],
     timeout_ms: int = 1500,
     end_timestamp: float | None = None,
-    verify_page=None,
+    verify_page: Callable[[], None] | None = None,
 ) -> bool:
     for selector in selectors:
         effective_timeout = (
@@ -320,7 +323,7 @@ def fill_any(
     value: str,
     timeout_ms: int = 1500,
     end_timestamp: float | None = None,
-    verify_page=None,
+    verify_page: Callable[[], None] | None = None,
 ) -> bool:
     for selector in selectors:
         effective_timeout = (
@@ -377,7 +380,10 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
     if time.time() >= end_timestamp:
         raise RuntimeError("meeting_window_expired")
     require_approved_meeting_page(page, payload)
-    verify_page = lambda: require_approved_meeting_page(page, payload)
+
+    def verify_page() -> None:
+        require_approved_meeting_page(page, payload)
+
     if platform == "teams":
         click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, end_timestamp, verify_page=verify_page)
     deadline = time.monotonic() + 180
@@ -442,7 +448,10 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         pass
     join_meeting(page, payload, end.timestamp())
-    verify_page = lambda: require_approved_meeting_page(page, payload)
+
+    def verify_page() -> None:
+        require_approved_meeting_page(page, payload)
+
     joined_at = time.time()
     admissions = 0
     while time.time() < end.timestamp():

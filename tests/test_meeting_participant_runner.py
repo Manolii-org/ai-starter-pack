@@ -20,7 +20,7 @@ def payload(**overrides):
     value = {
         "run_id": "matrix-test-0001",
         "platform": "teams",
-        "join_url": "https://teams.microsoft.com/l/meetup-join/synthetic",
+        "join_url": "https://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/0",
         "start_at": start.isoformat(),
         "end_at": (start + timedelta(minutes=5)).isoformat(),
         "synthetic_only": True,
@@ -103,7 +103,7 @@ def test_dependency_failure_output_is_bounded_and_omits_join_url(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked_import)
-    parsed = runner.validate_payload(payload(join_url="https://teams.microsoft.com/l/meetup-join/private-token"))
+    parsed = runner.validate_payload(payload(join_url="https://teams.microsoft.com/l/meetup-join/19%3Ameeting_private-token%40thread.v2/0"))
     result = runner.run_browser(parsed)
     output = runner.result_line(result)
     assert json.loads(output)["error_class"] == "playwright_unavailable"
@@ -639,3 +639,17 @@ def test_meet_navigation_must_keep_the_same_meeting_code():
 
     Page.url = "https://meet.google.com/abc-defg-hij"
     runner.require_approved_meeting_page(Page(), parsed)
+
+
+def test_unverifiable_meeting_identity_is_rejected():
+    for platform, url in (
+        ("teams", "https://teams.microsoft.com/l/meetup-join/opaque"),
+        ("meet", "https://meet.google.com/"),
+        ("zoom", "https://example.zoom.us/my/personal-room"),
+    ):
+        try:
+            validate_payload(payload(platform=platform, join_url=url))
+        except ValueError as exc:
+            assert str(exc) == "invalid_input"
+        else:
+            raise AssertionError(f"unverifiable {platform} meeting accepted")
