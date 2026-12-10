@@ -16,3 +16,9 @@ registry/personal/    @manolii-org/maintainers
 # Registry machinery (schemas, lint, resolver inputs)
 registry/plugins.json @manolii-org/maintainers
 registry/README.md    @manolii-org/maintainers
+
+# Plugin and registry hooks run on developer machines that hold credentials.
+# Last match wins, so these lines must stay after the scope rules above.
+# Owner review is enforced by the main ruleset's code-owner requirement.
+plugin/**/hooks/**    @adrian-patty
+registry/**/hooks/**  @adrian-patty
