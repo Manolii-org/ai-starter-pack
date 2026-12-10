@@ -394,7 +394,8 @@
               },
               "uniqueItems": true
             }
-          }
+          },
+          "additionalProperties": false
         },
         "acceptance": {
           "type": "object",

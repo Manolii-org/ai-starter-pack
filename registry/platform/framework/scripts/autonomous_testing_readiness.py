@@ -57,7 +57,6 @@ if yaml is not None:
 
     def construct_unique_mapping(loader, node, deep=False):
         loader.flatten_mapping(node)
-        keys = []
         mapping = {}
         for key_node, value_node in node.value:
             key = loader.construct_object(key_node, deep=True)
@@ -68,12 +67,11 @@ if yaml is not None:
                     "while constructing a declaration mapping", node.start_mark,
                     "unhashable mapping key", key_node.start_mark,
                 ) from exc
-            if any(key == existing for existing in keys):
+            if key in mapping:
                 raise ConstructorError(
                     "while constructing a declaration mapping", node.start_mark,
                     "duplicate mapping key", key_node.start_mark,
                 )
-            keys.append(key)
             mapping[key] = loader.construct_object(value_node, deep)
         return mapping
 
@@ -183,7 +181,7 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 items = [doc for doc in yaml.load_all(text, Loader=DeclarationLoader) if doc is not None]
                 if len(items) == 1 and isinstance(items[0], list):
                     items = items[0]
-        except PARSE_ERRORS as exc:
+        except PARSE_ERRORS + (ValueError,) as exc:
             errors.append(f"{rel}: {parse_error_summary(exc)}")
             continue
         for index, item in enumerate(items):
@@ -718,14 +716,18 @@ def binding_maturity(
         else []
     )
     autonomous_run = select_latest(autonomous_runs, "finished_at")
-    release_pair = release_evidence_pair(
-        probes,
-        binding_id,
-        universe,
-        environment,
-        autonomous_runs,
-        release_cutoff,
-        reference_time,
+    release_pair = (
+        release_evidence_pair(
+            probes,
+            binding_id,
+            universe,
+            environment,
+            autonomous_runs,
+            release_cutoff,
+            reference_time,
+        )
+        if expected_product_revision
+        else None
     )
 
     subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}

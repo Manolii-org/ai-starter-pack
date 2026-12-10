@@ -20,7 +20,7 @@ def payload(**overrides):
     value = {
         "run_id": "matrix-test-0001",
         "platform": "teams",
-        "join_url": "https://teams.microsoft.com/l/meetup-join/synthetic",
+        "join_url": "https://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/0",
         "start_at": start.isoformat(),
         "end_at": (start + timedelta(minutes=5)).isoformat(),
         "synthetic_only": True,
@@ -103,7 +103,7 @@ def test_dependency_failure_output_is_bounded_and_omits_join_url(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked_import)
-    parsed = runner.validate_payload(payload(join_url="https://teams.microsoft.com/l/meetup-join/private-token"))
+    parsed = runner.validate_payload(payload(join_url="https://teams.microsoft.com/l/meetup-join/19%3Ameeting_private-token%40thread.v2/0"))
     result = runner.run_browser(parsed)
     output = runner.result_line(result)
     assert json.loads(output)["error_class"] == "playwright_unavailable"
@@ -260,7 +260,7 @@ def test_failed_leave_is_not_reported_as_success(monkeypatch):
             return None
 
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None: False)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None, verify_page=None: False)
     try:
         runner.attend_meeting(OpenPage(), parsed)
     except RuntimeError as exc:
@@ -343,7 +343,7 @@ def test_close_during_final_wait_is_attendance_incomplete(monkeypatch):
 
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None: False)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None, verify_page=None: False)
     try:
         runner.attend_meeting(ClosingPage(), parsed)
     except RuntimeError as exc:
@@ -426,7 +426,7 @@ def test_admission_expiry_proceeds_to_scheduled_leave(monkeypatch):
         def wait_for_timeout(self, milliseconds):
             return None
 
-    def fake_click(page, selectors, timeout, end_timestamp=None):
+    def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
         if selectors is runner.ADMIT_SELECTORS:
             raise runner.MeetingWindowExpired("meeting_window_expired")
         if selectors is runner.LEAVE_SELECTORS:
@@ -470,7 +470,7 @@ def test_attendance_wait_is_not_dispatched_after_window_end(monkeypatch):
         def wait_for_timeout(self, milliseconds):
             waits.append(milliseconds)
 
-    def fake_click(page, selectors, timeout, end_timestamp=None):
+    def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
         if selectors is runner.ADMIT_SELECTORS:
             now[0] = end + 0.001
             return False
@@ -489,6 +489,16 @@ def test_zoom_start_url_must_identify_the_same_meeting():
         platform="zoom",
         join_url="https://example.zoom.us/j/123456789",
         start_url="https://example.zoom.us/s/123456789",
+    ))
+    validate_payload(payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/wc/123456789/join",
+        start_url="https://example.zoom.us/s/123456789",
+    ))
+    validate_payload(payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/j/123456789",
+        start_url="https://example.zoom.us/wc/123456789/join",
     ))
     for start_url in (
         "https://example.zoom.us/s/987654321",
@@ -512,7 +522,7 @@ def test_teams_browser_prompt_is_dismissed_before_prejoin(monkeypatch):
 
     continuation_results = iter([False, True])
 
-    def fake_click(page, selectors, timeout, end_timestamp=None):
+    def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
         if selectors is runner.TEAMS_CONTINUE_BROWSER_SELECTORS:
             result = next(continuation_results, False)
             calls.append((selectors, timeout, result))
@@ -547,3 +557,127 @@ def test_teams_browser_prompt_is_dismissed_before_prejoin(monkeypatch):
     assert len(calls) >= 2
     assert calls[0] == (runner.TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, False)
     assert calls[1] == (runner.TEAMS_CONTINUE_BROWSER_SELECTORS, 250, True)
+
+
+def test_navigation_escape_is_rejected_before_success():
+    class Page:
+        url = "https://attacker.example/l/meetup-join/synthetic"
+
+    parsed = runner.validate_payload(payload())
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_navigation_escape"
+    else:
+        raise AssertionError("cross-origin navigation accepted")
+
+
+def test_zoom_navigation_must_keep_the_same_meeting_identity():
+    class Page:
+        url = "https://example.zoom.us/j/987654321"
+
+    parsed = runner.validate_payload(payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/j/123456789",
+    ))
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_navigation_escape"
+    else:
+        raise AssertionError("different Zoom meeting accepted")
+
+
+def test_navigation_escape_is_not_swallowed_by_selector_fallbacks():
+    class Page:
+        def locator(self, selector):
+            raise AssertionError("navigation escape was swallowed before selector probing")
+
+    def reject():
+        raise runner.MeetingNavigationEscape("meeting_navigation_escape")
+
+    try:
+        runner.click_any(Page(), ["button"], verify_page=reject)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("navigation escape was swallowed by selector fallback")
+
+
+def test_teams_navigation_must_keep_the_same_thread_identity():
+    class Page:
+        url = "https://teams.microsoft.com/v2/#/meetings/19:meeting_beta@thread.v2/0"
+
+    parsed = runner.validate_payload(payload(
+        join_url="https://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/0",
+    ))
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("different Teams meeting accepted")
+
+    Page.url = "https://teams.microsoft.com/v2/#/meetings/19:meeting_alpha@thread.v2/0"
+    runner.require_approved_meeting_page(Page(), parsed)
+
+
+def test_meet_navigation_must_keep_the_same_meeting_code():
+    class Page:
+        url = "https://meet.google.com/zzz-yyyy-xxx"
+
+    parsed = runner.validate_payload(payload(
+        platform="meet",
+        join_url="https://meet.google.com/abc-defg-hij",
+    ))
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("different Meet meeting accepted")
+
+    Page.url = "https://meet.google.com/abc-defg-hij"
+    runner.require_approved_meeting_page(Page(), parsed)
+
+
+def test_unverifiable_meeting_identity_is_rejected():
+    for platform, url in (
+        ("teams", "https://teams.microsoft.com/l/meetup-join/opaque"),
+        ("teams", "https://teams.microsoft.com/l/meetup-join/opaque?x=19%3Ameeting_alpha%40thread.v2"),
+        ("teams", "https://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/19%3Ameeting_beta%40thread.v2"),
+        ("meet", "https://meet.google.com/"),
+        ("zoom", "https://example.zoom.us/my/personal-room"),
+    ):
+        try:
+            validate_payload(payload(platform=platform, join_url=url))
+        except ValueError as exc:
+            assert str(exc) == "invalid_input"
+        else:
+            raise AssertionError(f"unverifiable {platform} meeting accepted")
+
+
+def test_teams_query_text_does_not_count_as_current_meeting_identity():
+    class Page:
+        url = "https://teams.microsoft.com/v2/?x=meeting_alpha@thread.v2"
+
+    parsed = runner.validate_payload(payload())
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("query-only Teams identity accepted")
+
+
+def test_downgrade_navigation_is_rejected():
+    class Page:
+        url = "http://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/0"
+
+    parsed = runner.validate_payload(payload())
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("HTTP downgrade accepted")
