@@ -1378,6 +1378,8 @@ def output_contains_dependency_root(root: Path, output: Path) -> bool:
                         if entries > READY_IDENTITY_MAX_ENTRIES or entry.name == "node_modules":
                             return True
                         try:
+                            if entry.is_symlink():
+                                return True
                             if entry.is_dir(follow_symlinks=False):
                                 children.append(entry.name)
                         except OSError:

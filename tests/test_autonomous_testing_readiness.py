@@ -854,6 +854,19 @@ def test_revision_bound_checks_are_false_without_any_product_revision(tmp_path):
     assert report["bindings"][0]["checks"]["release_gated"] is False
 
 
+def test_inferred_revision_does_not_release_gate_default_report():
+    result = run_validator(
+        FIXTURE.parent,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["state"] == "autonomous_verified"
+    assert report["bindings"][0]["checks"]["autonomous_verified"] is True
+    assert report["bindings"][0]["checks"]["release_gated"] is False
+
+
 def test_runtime_and_release_receipts_require_identity_evidence(tmp_path):
     for probe_class, field in (
         ("runtime-configuration", "product_revision"),
@@ -932,3 +945,30 @@ def test_unhashable_yaml_mapping_key_is_reported_without_crashing(tmp_path):
     assert result.returncode == 1
     assert "parse error" in result.stdout
     assert "Traceback" not in result.stderr
+
+
+def test_unknown_capability_requirement_key_is_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "capability-binding":
+            doc["requires"]["infrastucture"] = list(doc["requires"].get("infrastructure", []))
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "violates additionalProperties False" in result.stdout
+
+
+def test_oversized_integer_conversion_is_a_per_file_parse_error(tmp_path):
+    digits = "9" * 5000
+    cases = {
+        "bad.json": '{"version": ' + digits + '}',
+        "bad.yaml": "version: " + digits + "\n",
+    }
+    for name, text in cases.items():
+        target = tmp_path / name.split(".", 1)[1]
+        target.mkdir()
+        (target / name).write_text(text, encoding="utf-8")
+        result = run_validator(target, "--format", "json")
+        assert result.returncode == 1
+        assert "parse error" in result.stdout
+        assert "Traceback" not in result.stderr

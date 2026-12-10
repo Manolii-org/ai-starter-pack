@@ -3378,11 +3378,25 @@ class AgentCheckTests(unittest.TestCase):
         item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/shared/dist"]}
         output = (self.root / "packages/shared/dist").resolve()
         runner = load("agent-check")
-        with mock.patch.object(runner.os, "scandir", side_effect=PermissionError("denied")):
+        scandir_mock = mock.Mock(side_effect=PermissionError("denied"))
+        with (
+            mock.patch.object(runner.os, "scandir", scandir_mock),
+            mock.patch.object(runner.os, "supports_fd", runner.os.supports_fd | {scandir_mock}),
+        ):
             self.assertTrue(runner.output_contains_dependency_root(self.root, output))
+        scandir_mock.assert_called()
         self.assertFalse(runner.output_contains_dependency_root(self.root, output))
         missing = (self.root / "packages/shared/missing").resolve()
         self.assertFalse(runner.output_contains_dependency_root(self.root, missing))
+
+    def test_generated_output_nested_symlink_fails_closed(self):
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        dependency_store = self.root / "packages/shared/vendor-store"
+        (dependency_store / "node_modules").mkdir(parents=True)
+        (output / "linked").symlink_to(dependency_store, target_is_directory=True)
+        runner = load("agent-check")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
 
     def test_generated_output_link_escape_fails_closed(self):
         external = Path(self.temp.name).parent / f"{Path(self.temp.name).name}-outside"

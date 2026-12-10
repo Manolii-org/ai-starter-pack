@@ -606,7 +606,10 @@ def _require_safe_packet(value) -> None:
     Locally proved reference expressions in Git source, and complete one-line
     environment-reference assignment text whose strict shape contains only
     conventional uppercase environment-variable names, are exempt from the
-    generic assignment heuristic; catalog matches are never exempt.
+    generic assignment heuristic; catalog matches are never exempt. Lowercase
+    environment names remain credential-shaped input rather than self-proving
+    references, so a location containing one is refused and adjudication can be
+    incomplete instead of silently treating that text as safe.
     The pack-only Jev redactor is intentionally
     absent from rendered consumers; importing it would break ordinary installs.
     No optional shadow call is imported or activated.

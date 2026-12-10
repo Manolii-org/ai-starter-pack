@@ -25,7 +25,7 @@ import wave
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 MAX_INPUT_BYTES = 65536
 MAX_OUTPUT_BYTES = 8192
@@ -129,8 +129,33 @@ def valid_host(platform: str, url: str) -> bool:
 
 
 def zoom_meeting_identity(url: str) -> str | None:
-    match = re.fullmatch(r"/[js]/(\d+)/?", urlsplit(url).path)
+    path = urlsplit(url).path
+    match = re.fullmatch(r"/[js]/(\d+)/?", path) or re.fullmatch(r"/wc/(\d+)/join/?", path)
     return match.group(1) if match else None
+
+
+def meeting_identity(platform: str, url: str) -> str | None:
+    if platform == "zoom":
+        return zoom_meeting_identity(url)
+    if platform == "meet":
+        match = re.fullmatch(r"/([a-z0-9-]+)/?", urlsplit(url).path)
+        return match.group(1) if match else None
+    if platform == "teams":
+        match = re.search(r"(meeting_[A-Za-z0-9_-]+@thread\.v2)", unquote(url))
+        return match.group(1) if match else None
+    return None
+
+
+def require_approved_meeting_page(page: Any, payload: dict[str, Any]) -> None:
+    expected_url = payload.get("start_url") or payload["join_url"]
+    current = getattr(page, "url", "")
+    current_url = current if isinstance(current, str) and current else expected_url
+    platform = payload["platform"]
+    if not valid_host(platform, current_url):
+        raise MeetingNavigationEscape("meeting_navigation_escape")
+    expected_identity = meeting_identity(platform, expected_url)
+    if expected_identity is not None and meeting_identity(platform, current_url) != expected_identity:
+        raise MeetingNavigationEscape("meeting_navigation_escape")
 
 
 def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -246,6 +271,10 @@ class MeetingWindowExpired(RuntimeError):
     pass
 
 
+class MeetingNavigationEscape(RuntimeError):
+    pass
+
+
 def meeting_window_timeout(timeout_ms: int, end_timestamp: float) -> int:
     remaining_ms = int((end_timestamp - time.time()) * 1000)
     if remaining_ms <= 0:
@@ -258,6 +287,7 @@ def click_any(
     selectors: list[str],
     timeout_ms: int = 1500,
     end_timestamp: float | None = None,
+    verify_page=None,
 ) -> bool:
     for selector in selectors:
         effective_timeout = (
@@ -265,13 +295,19 @@ def click_any(
             if end_timestamp is not None else timeout_ms
         )
         try:
+            if verify_page is not None:
+                verify_page()
             locator = page.locator(selector).first
             if locator.is_visible(timeout=effective_timeout):
                 if end_timestamp is not None:
                     effective_timeout = meeting_window_timeout(timeout_ms, end_timestamp)
+                if verify_page is not None:
+                    verify_page()
                 locator.click(timeout=effective_timeout)
                 return True
         except MeetingWindowExpired:
+            raise
+        except MeetingNavigationEscape:
             raise
         except Exception:
             continue
@@ -284,6 +320,7 @@ def fill_any(
     value: str,
     timeout_ms: int = 1500,
     end_timestamp: float | None = None,
+    verify_page=None,
 ) -> bool:
     for selector in selectors:
         effective_timeout = (
@@ -291,13 +328,19 @@ def fill_any(
             if end_timestamp is not None else timeout_ms
         )
         try:
+            if verify_page is not None:
+                verify_page()
             locator = page.locator(selector).first
             if locator.is_visible(timeout=effective_timeout):
                 if end_timestamp is not None:
                     effective_timeout = meeting_window_timeout(timeout_ms, end_timestamp)
+                if verify_page is not None:
+                    verify_page()
                 locator.fill(value, timeout=effective_timeout)
                 return True
         except MeetingWindowExpired:
+            raise
+        except MeetingNavigationEscape:
             raise
         except Exception:
             continue
@@ -333,8 +376,10 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
         raise
     if time.time() >= end_timestamp:
         raise RuntimeError("meeting_window_expired")
+    require_approved_meeting_page(page, payload)
+    verify_page = lambda: require_approved_meeting_page(page, payload)
     if platform == "teams":
-        click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, end_timestamp)
+        click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, end_timestamp, verify_page=verify_page)
     deadline = time.monotonic() + 180
     display_name = "Synthetic Test Participant"
     while (
@@ -342,22 +387,24 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
         and time.time() < end_timestamp
         and not page_closed(page)
     ):
+        require_approved_meeting_page(page, payload)
         if platform == "teams":
-            click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 250, end_timestamp)
-        click_any(page, AUDIO_SETUP_BUTTONS, 250, end_timestamp)
-        fill_any(page, JOIN_SELECTORS[platform], display_name, end_timestamp=end_timestamp)
-        if click_any(page, JOIN_BUTTONS[platform], 500, end_timestamp):
+            click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 250, end_timestamp, verify_page=verify_page)
+        click_any(page, AUDIO_SETUP_BUTTONS, 250, end_timestamp, verify_page=verify_page)
+        fill_any(page, JOIN_SELECTORS[platform], display_name, end_timestamp=end_timestamp, verify_page=verify_page)
+        if click_any(page, JOIN_BUTTONS[platform], 500, end_timestamp, verify_page=verify_page):
             confirm_deadline = time.monotonic() + (90 if platform == "zoom" else 45)
             while (
                 time.monotonic() < confirm_deadline
                 and time.time() < end_timestamp
                 and not page_closed(page)
             ):
+                require_approved_meeting_page(page, payload)
                 try:
                     page.mouse.move(640, 720)
                 except Exception:
                     pass
-                click_any(page, AUDIO_SETUP_BUTTONS, 300, end_timestamp)
+                click_any(page, AUDIO_SETUP_BUTTONS, 300, end_timestamp, verify_page=verify_page)
                 if any(
                     page.locator(selector).first.is_visible(
                         timeout=meeting_window_timeout(100, end_timestamp)
@@ -366,6 +413,7 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
                 ):
                     if time.time() >= end_timestamp:
                         raise RuntimeError("meeting_window_expired")
+                    require_approved_meeting_page(page, payload)
                     return
                 page.wait_for_timeout(meeting_window_timeout(1000, end_timestamp))
             if time.time() >= end_timestamp:
@@ -394,13 +442,15 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         pass
     join_meeting(page, payload, end.timestamp())
+    verify_page = lambda: require_approved_meeting_page(page, payload)
     joined_at = time.time()
     admissions = 0
     while time.time() < end.timestamp():
         if page_closed(page):
             raise RuntimeError("attendance_incomplete")
+        require_approved_meeting_page(page, payload)
         try:
-            clicked = click_any(page, ADMIT_SELECTORS, 300, end.timestamp())
+            clicked = click_any(page, ADMIT_SELECTORS, 300, end.timestamp(), verify_page=verify_page)
         except MeetingWindowExpired:
             # Admission-time expiry is scheduled attendance completion; fall
             # through to the leave and closure checks below instead of making
@@ -414,7 +464,8 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
         if remaining_ms <= 0:
             break
         page.wait_for_timeout(min(5000, remaining_ms))
-    left = click_any(page, LEAVE_SELECTORS, 1000)
+    require_approved_meeting_page(page, payload)
+    left = click_any(page, LEAVE_SELECTORS, 1000, verify_page=verify_page)
     if not left:
         if not page_closed(page):
             raise RuntimeError("leave_incomplete")
@@ -424,6 +475,7 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
         # bounded attendance wait.
         if not closed_at or closed_at[0] < end.timestamp():
             raise RuntimeError("attendance_incomplete")
+    require_approved_meeting_page(page, payload)
     return {
         "status": "pass",
         "run_id": payload["run_id"],
