@@ -3486,6 +3486,14 @@ class AgentCheckTests(unittest.TestCase):
         os.link(source, output)
         self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
 
+    def test_outermost_output_selection_handles_many_flat_outputs_and_nested_outputs(self):
+        runner = load("agent-check")
+        flat = {self.root / f"packages/p{index:04}/dist" for index in range(2000)}
+        assert runner.outermost_outputs(flat) == flat
+        nested = flat | {self.root / "packages/p0000/dist/nested"}
+        assert self.root / "packages/p0000/dist/nested" not in runner.outermost_outputs(nested)
+        assert self.root / "packages/p0000/dist" in runner.outermost_outputs(nested)
+
     def test_generated_output_scan_errors_disable_readiness_identity(self):
         (self.root / "packages/shared/dist").mkdir(parents=True)
         output = (self.root / "packages/shared/dist").resolve()

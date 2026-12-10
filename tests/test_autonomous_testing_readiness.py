@@ -1262,3 +1262,34 @@ def test_non_finite_numbers_are_rejected_and_suppress_maturity(tmp_path):
     report = json.loads(result.stdout)
     assert "non-finite numbers are forbidden" in json.dumps(report["errors"])
     assert report["bindings"] == []
+
+
+def test_unrepresentable_integer_is_a_sanitised_declaration_error(tmp_path):
+    text = FIXTURE.read_text(encoding="utf-8")
+    huge = "0x" + "f" * 4000
+    text = text.replace(
+        "    forbidden_uses: [production-traffic, customer-data]\n",
+        "    forbidden_uses: [production-traffic, customer-data]\n  metadata:\n    fixture_cost: " + huge + "\n",
+        1,
+    )
+    (tmp_path / "docs.yaml").write_text(text, encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    report = json.loads(result.stdout)
+    assert "integer exceeds canonical serialization limit" in json.dumps(report["errors"])
+    assert report["bindings"] == []
+
+
+def test_malformed_hash_is_schema_error_but_expected_hash_remains_reported(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    expected = "d053f9fc5533543790a3c0956385e7433ed4aef56d9da7c2842ad3e52a622009"
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["revisions"]["fixture_declaration_hash"] = expected + "\n"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert report["bindings"] == []
+    assert report["fixture_declaration_hashes"]["example-product-uat"] == expected

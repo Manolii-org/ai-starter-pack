@@ -123,7 +123,7 @@ This pack includes `scripts/meeting_participant_runner.py` as a reference isolat
 3. Inventory live infrastructure and secret-reference resolution without printing values.
 4. Add positive and negative vendor probes. Record probe receipts with timestamps and sanitised evidence references.
 5. Provision runners and synthetic participant profiles before claiming attended-meeting coverage.
-6. Execute the matrix and emit run evidence bound to exact product, infrastructure, fixture and matrix revisions. `fixture_declaration_hash` must be the SHA-256 hex digest of the canonical JSON array of current fixture declarations sorted by fixture id, using UTF-8, sorted object keys, no whitespace, and no `__source` metadata; the validator recomputes and reports that digest as `fixture_declaration_hash` for each binding, and stale fixture evidence does not qualify.
+6. Execute the matrix and emit run evidence bound to exact product, infrastructure, fixture and matrix revisions. `fixture_declaration_hash` must be the SHA-256 hex digest of the canonical JSON array of fixture declarations referenced directly by the binding or through its connector grants, sorted by fixture id, encoded as UTF-8 with `ensure_ascii=True`, sorted object keys, no whitespace, and no `__source` metadata. Producers should retrieve the validator-computed value from the per-binding `fixture_declaration_hash` field in the `--format json` report; stale fixture evidence does not qualify.
 7. Wire the freshness/maturity check into the owning release gate only after the evidence is trustworthy.
 8. Keep production rollout in its own protected lane. UAT autonomy must never activate production by side effect.
 

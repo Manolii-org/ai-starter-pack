@@ -1429,6 +1429,10 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
     return False
 
 
+def outermost_outputs(paths: set[Path]) -> set[Path]:
+    return {output for output in paths if not any(parent in paths for parent in output.parents)}
+
+
 def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str | None:
     """Bind owned dependency bytes, or return None to require fresh execution.
 
@@ -1671,10 +1675,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         # budget bounds the total post-walk scan rather than each output alone.
         # Walk each output's own ancestors instead of comparing it against every
         # other output, which scales as O(n * depth) rather than O(n^2).
-        scan_outputs = {
-            output for output in reached_build_outputs
-            if not any(parent in reached_build_outputs for parent in output.parents)
-        }
+        scan_outputs = outermost_outputs(reached_build_outputs)
         for output in scan_outputs:
             if output_contains_dependency_root(root, output, entries_budget=scan_budget):
                 return None

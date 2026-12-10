@@ -931,7 +931,7 @@
               "type": "string",
               "maxLength": 64,
               "minLength": 64,
-              "pattern": "^[0-9a-f]{64}\\Z"
+              "pattern": "^[0-9a-f]+$"
             }
           }
         },

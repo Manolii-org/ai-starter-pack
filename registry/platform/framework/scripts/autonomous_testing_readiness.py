@@ -1010,11 +1010,18 @@ def validate(
             binding_maturity(binding, indexed, release_cutoff, reference_time, expected_product_revision)
             for binding in sorted(indexed.get("capability-binding", {}).values(), key=lambda item: item["id"])
         ]
+    fixture_hashes = {}
+    if not index_errors:
+        fixture_hashes = {
+            binding_id: current_fixture_declaration_hash(binding, indexed)
+            for binding_id, binding in sorted(indexed.get("capability-binding", {}).items())
+        }
     return {
         "root": str(root),
         "documents": len(documents),
         "errors": errors,
         "warnings": warnings,
+        "fixture_declaration_hashes": fixture_hashes,
         "bindings": bindings,
     }
 
