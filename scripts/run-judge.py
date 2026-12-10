@@ -286,7 +286,7 @@ def _sensitive_evidence_path(name: str) -> bool:
 
 
 _CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd))(\s*(?::=|[:=])\s*)(['\"]?)[^\s'\"]{8,}\3")
-_ENV_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_ENV_NAME = r"[A-Z_][A-Z0-9_]*"
 _PY_ENV_REFERENCE = re.compile(
     rf"(?:(?:os\.getenv|os\.environ\.get)\([ \t]*['\"]{_ENV_NAME}['\"][ \t]*\)"
     rf"|os\.environ\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
@@ -463,7 +463,7 @@ def _source_text(text: str, path: str) -> str:
         return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
 
     def env_name(node):
-        return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", node.value))
+        return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(re.fullmatch(_ENV_NAME, node.value))
 
     def reference(node):
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
@@ -604,8 +604,9 @@ def _require_safe_packet(value) -> None:
 
     Use the canonical shipped token catalog and credential-assignment refusal.
     Locally proved reference expressions in Git source, and complete one-line
-    environment-reference assignment text whose strict shape admits no literal,
-    are exempt from the generic assignment heuristic; catalog matches are never exempt.
+    environment-reference assignment text whose strict shape contains only
+    conventional uppercase environment-variable names, are exempt from the
+    generic assignment heuristic; catalog matches are never exempt.
     The pack-only Jev redactor is intentionally
     absent from rendered consumers; importing it would break ordinary installs.
     No optional shadow call is imported or activated.

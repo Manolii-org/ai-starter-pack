@@ -133,10 +133,14 @@ dispatch. The complete serialized review body is screened by the existing
 catalog and credential-assignment policy. Existing locally proved source
 identifier spans survive known JSON/fence encoding only when the frozen body
 matches the outgoing bytes exactly. Complete one-line semicolon-terminated
-Python/JavaScript environment-reference assignments are self-proving because
-their strict shape admits no literal, fallback, concatenation, comment,
+Python/JavaScript environment-reference assignments are self-proving only when
+their strict shape uses conventional uppercase environment-variable names and
+contains no literal value, literal fallback, concatenation, comment,
 continuation, or trailing statement; only the target identifier is exempt from
-the generic assignment heuristic. Unterminated raw lines remain refused because
+the generic assignment heuristic. Fallbacks composed solely of further
+environment references, such as `process.env.API_KEY ?? process.env.BACKUP_KEY`
+or `os.environ.get("API_KEY") or os.environ.get("BACKUP_KEY")`, remain
+recognised rather than rejected. Unterminated raw lines remain refused because
 line-oriented evidence cannot prove that an enclosing expression or automatic
 semicolon insertion does not continue the assignment on the next line. Complete
 tracked Python source may still be proved by the existing AST/source binding.

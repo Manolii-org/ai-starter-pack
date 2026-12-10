@@ -736,6 +736,26 @@ class AgentCheckTests(unittest.TestCase):
         (self.root / "src/value.py").unlink()
         result = self.run_check("--plan")
         self.assertNotIn("Git index flags hide", result.stderr)
+        self.assertNotIn("src/value.py", json.loads(result.stdout)["paths"])
+
+    def test_absent_sparse_gitlink_matches_stage_zero_index_without_reuse(self):
+        initial = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "160000," + initial + ",module")
+        (self.root / "module").mkdir()
+        self.git("commit", "-qm", "empty gitlink")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        replacement = self.git("rev-parse", "HEAD").decode().strip()
+        (self.root / "module").rmdir()
+        # Apply --skip-worktree after --cacheinfo so the flag survives:
+        # update-index --cacheinfo replaces the index entry wholesale and
+        # would otherwise clear the skip-worktree bit set on the prior entry.
+        self.git("update-index", "--cacheinfo", "160000," + replacement + ",module")
+        self.git("update-index", "--skip-worktree", "module")
+        self.assertTrue(self.git("ls-files", "-t", "module").decode().startswith("S "))
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+        self.run_check()
+        self.assertFalse(self.receipt()["cache_reusable"])
 
     def test_index_flag_paths_with_newlines_and_dangling_symlinks_are_checked(self):
         path = self.root / "src/hidden\nvalue.py"
@@ -1135,6 +1155,15 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check(env=env)
         self.assertFalse(self.receipt()["cached"])
         self.assertNotEqual(self.receipt()["tool_versions"]["python3"], original)
+
+    def test_workspace_json_module_cannot_shadow_python3_probe(self):
+        self.config["checks"][0]["tools"] = ["python3"]
+        self.save_config()
+        (self.root / "json.py").write_text("not the standard library\n")
+        self.change_source()
+        plan = json.loads(self.run_check("--plan").stdout)
+        self.assertTrue(plan["tool_versions"]["python3"].startswith("Python "),
+                        plan["tool_versions"]["python3"])
 
     def test_rename_out_of_scope_still_checks_removed_source(self):
         self.git("mv", "src/value.py", "archived.txt")
@@ -1821,10 +1850,13 @@ class AgentCheckTests(unittest.TestCase):
 
                 def competing_run(path, value, **kwargs):
                     if path.name == "receipt.json":
+                        self.assertTrue(real_write(path, value, **kwargs))
+                        published = path.read_bytes()
                         blocked = self.run_check(expected=2)
                         self.assertIn("another validation or installation owns this checkout", blocked.stderr)
-                        self.assertFalse(path.exists())
+                        self.assertEqual(path.read_bytes(), published)
                         publications.append(value["cached"])
+                        return True
                     return real_write(path, value, **kwargs)
 
                 args = ["--repo-root", str(self.root), *([option] if option else [])]
@@ -3239,6 +3271,40 @@ class AgentCheckTests(unittest.TestCase):
         output.symlink_to(installed, target_is_directory=True)
         self.assertNotEqual(changed_source, runner.ready_identity(self.root, item))
 
+    def test_symlinked_workspace_alias_excludes_the_same_declared_build_output(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("local source")
+        (self.root / "packages/alias").symlink_to("shared", target_is_directory=True)
+        item = {"ready_paths": ["packages"],
+                "ready_build_outputs": ["packages/alias/dist"]}
+        initial = runner.ready_identity(self.root, item)
+        self.assertIsNotNone(initial)
+        output = package / "dist"
+        output.mkdir()
+        (output / "index.js").write_text("generated output")
+        self.assertEqual(initial, runner.ready_identity(self.root, item))
+
+    def test_unresolvable_build_output_alias_disables_readiness_identity(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("local source")
+        (self.root / "packages/loop").symlink_to("loop", target_is_directory=True)
+        item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/loop/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_dependency_aliased_build_output_disables_readiness_identity(self):
+        runner = load("agent-check")
+        (self.root / "packages").mkdir()
+        installed = self.root / "node_modules/vendor"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "packages/alias").symlink_to("../node_modules/vendor", target_is_directory=True)
+        item = {"ready_paths": ["node_modules"], "ready_build_outputs": ["packages/alias/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)
@@ -3308,6 +3374,14 @@ class SurfaceTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(recipe.read_bytes(), before)
                 self.assertFalse((root / "scripts").exists())
+
+    def test_shared_recipe_contract_rejects_a_non_string_base(self):
+        runner = load("agent-check")
+        for base in (True, False, 1, [], {}, None):
+            with self.subTest(base=base):
+                config = {"schema_version": 1, "base": base, "checks": []}
+                with self.assertRaisesRegex(ValueError, "schema_version=1 and base"):
+                    runner.validate_config_contract(config, SCRIPTS.parent)
 
     def test_installer_uses_runner_recipe_contract_for_environment_fields(self):
         cases = [
@@ -3383,6 +3457,26 @@ class SurfaceTests(unittest.TestCase):
                 with self.assertRaisesRegex(PermissionError, "fixture replacement refused"):
                     plan.portable_replace(destination, b"example", 0o644)
             self.assertFalse(destination.exists())
+
+    def test_portable_replacement_keeps_mode_after_an_ambiguous_completed_rename(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = installer.OutputPlan(root)
+            self.addCleanup(plan.close)
+            destination = root / "example.py"
+            plan.add(destination, b"example", "fixture")
+            original_replace = installer.os.replace
+
+            def completed_then_error(source, target):
+                original_replace(source, target)
+                raise OSError("ambiguous completed rename")
+
+            with mock.patch.object(installer.os, "replace", side_effect=completed_then_error):
+                with self.assertRaisesRegex(OSError, "ambiguous completed rename"):
+                    plan.portable_replace(destination, b"example", 0o755)
+            self.assertEqual(destination.read_bytes(), b"example")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o755)
 
     def test_pack_generated_runners_and_contracts_select_existing_validation(self):
         installed = SCRIPTS.parent

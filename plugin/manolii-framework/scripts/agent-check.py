@@ -596,7 +596,7 @@ TOOLS = {
     "bwrap": ["/usr/bin/bwrap", "--version"],
     "cc": ["/usr/bin/cc", "--version"],
     "python": [sys.executable, "--version"],
-    "python3": ["python3", "-c", """
+    "python3": ["python3", "-I", "-c", """
 import hashlib, json, os, sys
 from pathlib import Path
 path = Path(sys.executable).resolve(strict=True)
@@ -873,6 +873,12 @@ def raw_tracked_inputs(root: Path) -> dict:
     if algorithm not in {"sha1", "sha256"}:
         raise ValueError("unsupported Git object format for raw-input validation")
     physical_root = root.resolve()
+    index_modes = {}
+    for index_entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if index_entry:
+            metadata, index_name = index_entry.split(b"\t", 1)
+            mode, _, index_stage = metadata.decode("ascii").split()
+            index_modes[os.fsdecode(index_name)] = (mode, index_stage)
     result = {}
     for entry in git(root, "ls-files", "-t", "-z").split(b"\0"):
         if not entry:
@@ -885,7 +891,7 @@ def raw_tracked_inputs(root: Path) -> dict:
             require_content_path_scope(path)
             raise ValueError(f"linked tracked parent: {name}")
         if not os.path.lexists(path):
-            if entry[:1] != b"S":
+            if entry[:1] != b"S" or index_modes.get(name) == ("160000", "0"):
                 result[name] = ("missing", "")
             continue
         if path.is_symlink():
@@ -955,7 +961,8 @@ def snapshot(root: Path) -> dict:
 
 def validate_config_contract(config: dict, root: Path) -> None:
     """Validate the owner recipe contract shared by installer and runner."""
-    if not isinstance(config, dict) or config.get("schema_version") != 1 or not config.get("base"):
+    if (not isinstance(config, dict) or config.get("schema_version") != 1
+            or not isinstance(config.get("base"), str) or not config.get("base")):
         raise ValueError("config/agent-checks.json requires schema_version=1 and base")
     if not isinstance(config.get("checks"), list):
         raise ValueError("config/agent-checks.json requires checks")
@@ -1335,7 +1342,22 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     digest = hmac.new(key, domain, hashlib.sha256) if key is not None else hashlib.sha256(domain)
     remaining_entries = READY_IDENTITY_MAX_ENTRIES
     remaining_bytes = READY_IDENTITY_MAX_BYTES
-    build_outputs = {root / output for output in item.get("ready_build_outputs", [])}
+    try:
+        build_outputs = set()
+        for output in item.get("ready_build_outputs", []):
+            resolved = (root / output).resolve()
+            try:
+                relative_output = resolved.relative_to(root)
+            except ValueError:
+                return None
+            # A symlink alias can collapse a workspace path into the installed
+            # dependency tree; an exclusion inside that tree would silently
+            # omit installed dependency bytes from the readiness hash.
+            if "node_modules" in relative_output.parts:
+                return None
+            build_outputs.add(resolved)
+    except (OSError, RuntimeError):
+        return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
     missing_paths: list[Path] = []
