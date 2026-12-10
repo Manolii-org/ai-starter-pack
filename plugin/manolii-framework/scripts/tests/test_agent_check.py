@@ -2910,13 +2910,19 @@ class AgentCheckTests(unittest.TestCase):
 
     def test_replaced_dependency_directory_is_not_reused(self):
         runner = load("agent-check")
-        (self.root / "node_modules/pkg").mkdir(parents=True)
+        package = self.root / "node_modules/pkg"
+        package.mkdir(parents=True)
         item = {"ready_paths": ["node_modules"]}
         first = runner.ready_identity(self.root, item)
-        (self.root / "node_modules/pkg").rmdir()
-        (self.root / "node_modules/spacer").mkdir()  # keep the old inode from being reused
-        (self.root / "node_modules/pkg").mkdir()
-        (self.root / "node_modules/spacer").rmdir()
+        # Keep the unlinked inode live until the replacement exists; otherwise
+        # filesystems that recycle inode numbers can make this regression test
+        # fail even when the identity correctly changes for a real replacement.
+        original = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            package.rmdir()
+            package.mkdir()
+        finally:
+            os.close(original)
         self.assertNotEqual(first, runner.ready_identity(self.root, item))
 
     def test_symlink_removed_during_the_walk_does_not_block(self):
