@@ -6,6 +6,7 @@
 
 - Shared skills for retry-safe writes and evaluation of AI product changes.
 - Autonomous external-system testing contracts, maturity validation, reusable readiness workflow, synthetic conformance fixtures and adoption skill.
+- `templates/coderabbit/`: standard CodeRabbit opt-in profile for organization defaults and repositories without a PR-assessment judge (label `coderabbit-review`, no incremental re-reviews, no draft reviews).
 
 ### Improved
 
