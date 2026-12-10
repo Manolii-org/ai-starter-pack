@@ -678,6 +678,10 @@ def test_reference_proof_never_exempts_catalog_or_other_packet_fields():
     source = 'token = os.getenv("GITHUB_TOKEN")'
     proved = j._source_text(source, "source.py")
     j._require_safe_packet(proved)
+    unconventional = j._source_text('token = os.getenv("Zx81QpL0mN4vB7cT")', "source.py")
+    assert not unconventional.reference_spans
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(unconventional)
     # Shape-only fixture, not an actual credential. The env name is a valid
     # Python identifier but the unchanged catalog must still reject it.
     shaped = 'token = os.getenv("ghp_' + "a" * 36 + '")'
@@ -727,6 +731,8 @@ def test_complete_one_line_environment_reference_text_is_admitted(line):
     'const secret = process.env.A; extra()',
     'const secret = `process.env.A`;',
     'const secret = process.env.A ?? null;',
+    'token = os.getenv("Zx81QpL0mN4vB7cT");',
+    'const secret = process.env.Zx81QpL0mN4vB7cT;',
 ])
 def test_environment_reference_exemption_never_admits_literals_or_trailing_text(line):
     with pytest.raises(ValueError, match="sensitive review material"):

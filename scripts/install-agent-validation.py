@@ -464,7 +464,11 @@ class OutputPlan:
         except Exception:
             if retain_descriptor and not published:
                 try:
-                    os.fchmod(handle, 0o600)
+                    held = os.fstat(handle)
+                    current = os.lstat(name)
+                    if (stat.S_ISREG(current.st_mode)
+                            and (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino)):
+                        os.fchmod(handle, 0o600)
                 except OSError:
                     pass
             raise
@@ -842,13 +846,13 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
             checkout = plan.resources.enter_context(scope_runner.checkout_validation_lock(root))
             plan.validators.append(checkout.require_owner)
             plan.revoke_validation_receipt = checkout.revoke_receipt
+        plan.recovery_limit = scope_runner.MAX_LAYOUT_RECOVERY_BYTES
+        plan.journal = safe(root, RECOVERY)
+        plan.regular_path(plan.journal)
         try:
             scope_runner.require_completed_layout_install(root)
         except ValueError as exc:
             raise ValueError(f"incomplete/malformed recovery evidence; reconcile without replay ({exc})") from None
-        plan.recovery_limit = scope_runner.MAX_LAYOUT_RECOVERY_BYTES
-        plan.journal = safe(root, RECOVERY)
-        plan.regular_path(plan.journal)
     plan.revalidate()
     module = load_module("sync_agent_validation", sources["scripts/sync-agent-validation.py"],
                          plan.watched[sources["scripts/sync-agent-validation.py"]][-1])
