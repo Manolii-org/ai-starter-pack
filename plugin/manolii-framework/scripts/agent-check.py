@@ -1326,20 +1326,57 @@ READY_IDENTITY_CONTRACT = "agent-ready-content/v3"
 
 
 def output_contains_dependency_root(output: Path) -> bool:
-    """Conservatively detect dependency containers hidden inside generated output."""
+    """Conservatively detect dependency containers hidden inside generated output.
+
+    A missing or non-directory output is a fresh build path that simply has no
+    declared dependency walk yet, so the caller should not lose readiness over
+    it. Listing errors during the scan, by contrast, propagate to a hit so a
+    redirected entry cannot widen the walk outside the owning repository.
+    """
     try:
         if not output.is_dir():
             return False
-        entries = 0
-        for _current, dirnames, filenames in os.walk(output, followlinks=False):
-            entries += len(dirnames) + len(filenames)
-            if entries > READY_IDENTITY_MAX_ENTRIES:
-                return True
-            if "node_modules" in dirnames or "node_modules" in filenames:
-                return True
     except OSError:
         return True
-    return False
+    bounded = READY_IDENTITY_MAX_ENTRIES
+    directory_flags = (
+        os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+    def scan(descriptor: int, counter: list[int]) -> bool:
+        try:
+            with os.scandir(descriptor) as stream:
+                for entry in stream:
+                    counter[0] += 1
+                    if counter[0] > bounded:
+                        return True
+                    if entry.name == "node_modules":
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        try:
+                            child = os.open(entry.name, directory_flags, dir_fd=descriptor)
+                        except OSError:
+                            # Cannot re-open this child as a nofollow directory;
+                            # treat as a hit so a redirected entry cannot pass
+                            # silently.
+                            return True
+                        try:
+                            if scan(child, counter):
+                                return True
+                        finally:
+                            os.close(child)
+        except OSError:
+            return True
+        return False
+
+    try:
+        anchor = os.open(str(output), directory_flags)
+    except OSError:
+        return True
+    try:
+        return scan(anchor, [0])
+    finally:
+        os.close(anchor)
 
 
 def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str | None:

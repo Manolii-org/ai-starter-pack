@@ -712,7 +712,11 @@ def binding_maturity(
         if isinstance(revision, str) and revision:
             runtime_revision = revision
     effective_product_revision = expected_product_revision or runtime_revision
-    autonomous_runs = qualifying_runs(runs, binding, matrix, effective_product_revision)
+    autonomous_runs = (
+        qualifying_runs(runs, binding, matrix, effective_product_revision)
+        if effective_product_revision
+        else []
+    )
     autonomous_run = select_latest(autonomous_runs, "finished_at")
     release_pair = release_evidence_pair(
         probes,
