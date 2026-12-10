@@ -1103,3 +1103,66 @@ def test_declaration_shape_failure_suppresses_maturity_evaluation(tmp_path):
     report = json.loads(result.stdout)
     assert "unsupported declaration value type bytes" in json.dumps(report["errors"])
     assert report["bindings"] == []
+
+
+def test_release_gate_regression_is_not_cleared_by_pass_with_unresolved_run(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    release = next(
+        doc for doc in docs
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "release-gate"
+    )
+    drifted = copy.deepcopy(release)
+    drifted["id"] = "probe-release-gate-drifted"
+    drifted["result"] = "drifted"
+    drifted["observed_at"] = "2026-01-01T00:40:00Z"
+    mistyped = copy.deepcopy(release)
+    mistyped["id"] = "probe-release-gate-mistyped-run"
+    mistyped["observed_at"] = "2026-01-01T00:50:00Z"
+    mistyped["evidence"]["run_id"] = "run-from-another-matrix-execution"
+    docs.extend([drifted, mistyped])
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["state"] == "autonomous_verified"
+    assert report["bindings"][0]["checks"]["release_gated"] is False
+    assert "release-gate" in json.dumps(report["bindings"][0]["regressions"])
+
+
+def test_release_gate_regression_recovers_with_a_valid_replacement_pair(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    release = next(
+        doc for doc in docs
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "release-gate"
+    )
+    run = next(doc for doc in docs if doc["kind"] == "run-evidence")
+    replacement_run = copy.deepcopy(run)
+    replacement_run["id"] = "run-example-replacement"
+    replacement_run["run_id"] = "run-2026-01-01-replacement"
+    replacement_run["started_at"] = "2026-01-01T00:40:00Z"
+    replacement_run["finished_at"] = "2026-01-01T00:45:00Z"
+    drifted = copy.deepcopy(release)
+    drifted["id"] = "probe-release-gate-drifted"
+    drifted["result"] = "drifted"
+    drifted["observed_at"] = "2026-01-01T00:35:00Z"
+    replacement_pass = copy.deepcopy(release)
+    replacement_pass["id"] = "probe-release-gate-replacement-pass"
+    replacement_pass["observed_at"] = "2026-01-01T00:50:00Z"
+    replacement_pass["evidence"]["run_id"] = "run-2026-01-01-replacement"
+    docs.extend([replacement_run, drifted, replacement_pass])
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["state"] == "release_gated"
+    assert report["bindings"][0]["regressions"] == []

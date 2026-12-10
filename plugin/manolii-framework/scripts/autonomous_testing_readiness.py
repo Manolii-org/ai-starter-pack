@@ -752,7 +752,27 @@ def binding_maturity(
     subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}
     subject_ids.update(("connector-grant", grant_id) for grant_id in grant_ids)
     subject_ids.update(("infrastructure", infra_id) for infra_id in infra_ids)
-    regression_details = probe_regression_details(probes, subject_ids, universe, environment)
+    qualifying_run_by_id = {
+        str(run.get("run_id", "")): run
+        for run in autonomous_runs
+        if str(run.get("run_id", ""))
+    }
+    regression_probes = []
+    for probe in probes:
+        if (
+            probe.get("subject", {}).get("kind") == "release-gate"
+            and probe.get("subject", {}).get("id") == binding_id
+            and probe.get("probe", {}).get("class") == "release-gate"
+            and probe.get("universe") == universe
+            and probe.get("environment") == environment
+            and probe.get("result") == "pass"
+        ):
+            evidence = probe.get("evidence") or {}
+            run = qualifying_run_by_id.get(str(evidence.get("run_id", "")))
+            if run is None or parse_time(str(probe.get("observed_at", ""))) < parse_time(str(run.get("finished_at", ""))):
+                continue
+        regression_probes.append(probe)
+    regression_details = probe_regression_details(regression_probes, subject_ids, universe, environment)
     regressions = [text for _, text in regression_details]
     checks = {
         "designed": True,

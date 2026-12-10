@@ -905,3 +905,29 @@ def test_downgrade_navigation_is_rejected():
         pass
     else:
         raise AssertionError("HTTP downgrade accepted")
+
+
+def test_teams_bootstrap_preserves_the_approved_query_and_rejects_query_drift():
+    value = validate_payload(payload(
+        join_url="https://teams.microsoft.com/v2/?meetingjoin=true#/l/meetup-join/19:meeting_alpha@thread.v2/0",
+    ))
+    calls = []
+
+    class Request:
+        def __init__(self, url):
+            self.url = url
+            self.resource_type = "document"
+
+    class Route:
+        def __init__(self, url):
+            self.request = Request(url)
+
+        def abort(self):
+            calls.append("abort")
+
+        def continue_(self):
+            calls.append("continue")
+
+    runner.enforce_document_boundary(Route("https://teams.microsoft.com/v2/?meetingjoin=true"), value)
+    runner.enforce_document_boundary(Route("https://teams.microsoft.com/v2/?meetingjoin=false"), value)
+    assert calls == ["continue", "abort"]

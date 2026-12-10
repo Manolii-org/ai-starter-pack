@@ -310,7 +310,7 @@ _LOWERCASE_ENV_REFERENCE = (
 # `_lowercase_assignment_identifier` after the match.
 _LOWERCASE_CREDENTIAL_KEYWORD = re.compile(r"(?i:api[_-]?key|secret|token|password|passwd)")
 _LOWERCASE_ENV_ASSIGNMENT = re.compile(
-    rf"\b(?P<ident>[A-Za-z0-9_]+)\s*(?::=|[:=])\s*\(?\s*{_LOWERCASE_ENV_REFERENCE}"
+    rf"\b(?P<ident>[A-Za-z0-9_]+)\s*(?::=|[:=])\s*(?:\(\s*)?{_LOWERCASE_ENV_REFERENCE}"
 )
 
 
