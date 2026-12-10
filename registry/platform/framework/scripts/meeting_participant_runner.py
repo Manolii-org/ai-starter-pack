@@ -225,7 +225,7 @@ def require_approved_document_url(payload: dict[str, Any], url: str) -> None:
         (routed_parts.scheme or "").lower() == (expected_parts.scheme or "").lower()
         and (routed_parts.hostname or "").lower() == (expected_parts.hostname or "").lower()
         and routed_parts.path == expected_parts.path
-        and not routed_parts.query
+        and routed_parts.query == expected_parts.query
         and not routed_parts.fragment
     ):
         return

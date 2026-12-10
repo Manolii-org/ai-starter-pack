@@ -1242,3 +1242,10 @@ def test_direct_route_does_not_receive_proxy_correlation(repo, monkeypatch):
     monkeypatch.setattr(j, "_urlopen_https", transport)
     assert j.Judge("unused", 1, head).invoke_judge_agent([finding()])["complete"]
     assert len(sent) == 1 and "metadata" not in sent[0]
+
+
+def test_lowercase_assignment_whitespace_probe_does_not_backtrack_quadratically():
+    source = "token = " + " " * 8000 + "x\n"
+    started = time.perf_counter()
+    assert j._lowercase_credential_assignment(source) is False
+    assert time.perf_counter() - started < 0.5
