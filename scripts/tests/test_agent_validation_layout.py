@@ -542,6 +542,36 @@ def test_partial_batch_keeps_recovery_and_never_restores_over_writer(producers, 
     assert invoke(producers["source"][0], consumer, "--check").returncode == 2
 
 
+def test_check_snapshots_recovery_journal_before_completion_gate(producers, consumer, monkeypatch):
+    module = imported(producers["source"][0])
+    events = []
+    original_loader = module.load_module
+
+    def observing_loader(name, path, data=None):
+        loaded = original_loader(name, path, data)
+        if name == "agent_check_scope":
+            original_gate = loaded.require_completed_layout_install
+
+            def gate(root):
+                events.append("gate")
+                return original_gate(root)
+
+            loaded.require_completed_layout_install = gate
+        return loaded
+
+    original_regular_path = module.OutputPlan.regular_path
+
+    def observing_regular_path(plan, path, *args, **kwargs):
+        if path == consumer / RECOVERY:
+            events.append("snapshot")
+        return original_regular_path(plan, path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "load_module", observing_loader)
+    monkeypatch.setattr(module.OutputPlan, "regular_path", observing_regular_path)
+    assert module.main(["--repo-root", str(consumer), "--layout", LAYOUT_NAME, "--check"]) in (0, 1)
+    assert events.index("snapshot") < events.index("gate")
+
+
 @pytest.mark.parametrize("field", ["extra", "hash", "mapping", "source", "alias", "layout-digest"])
 def test_malformed_provenance_fails_closed(producers, consumer, field):
     source = producers["source"][0]

@@ -596,7 +596,7 @@ TOOLS = {
     "bwrap": ["/usr/bin/bwrap", "--version"],
     "cc": ["/usr/bin/cc", "--version"],
     "python": [sys.executable, "--version"],
-    "python3": ["python3", "-c", """
+    "python3": ["python3", "-I", "-c", """
 import hashlib, json, os, sys
 from pathlib import Path
 path = Path(sys.executable).resolve(strict=True)
@@ -873,6 +873,12 @@ def raw_tracked_inputs(root: Path) -> dict:
     if algorithm not in {"sha1", "sha256"}:
         raise ValueError("unsupported Git object format for raw-input validation")
     physical_root = root.resolve()
+    index_modes = {}
+    for index_entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if index_entry:
+            metadata, index_name = index_entry.split(b"\t", 1)
+            mode, _, index_stage = metadata.decode("ascii").split()
+            index_modes[os.fsdecode(index_name)] = (mode, index_stage)
     result = {}
     for entry in git(root, "ls-files", "-t", "-z").split(b"\0"):
         if not entry:
@@ -885,7 +891,7 @@ def raw_tracked_inputs(root: Path) -> dict:
             require_content_path_scope(path)
             raise ValueError(f"linked tracked parent: {name}")
         if not os.path.lexists(path):
-            if entry[:1] != b"S":
+            if entry[:1] != b"S" or index_modes.get(name) == ("160000", "0"):
                 result[name] = ("missing", "")
             continue
         if path.is_symlink():
@@ -953,27 +959,39 @@ def snapshot(root: Path) -> dict:
     }
 
 
-def config_for(root: Path) -> dict:
-    require_source_scope(root)
-    config = json.loads(inside(root, "config/agent-checks.json").read_text(encoding="utf-8"))
-    if config.get("schema_version") != 1 or not config.get("base"):
+def validate_config_contract(config: dict, root: Path) -> None:
+    """Validate the owner recipe contract shared by installer and runner."""
+    if (not isinstance(config, dict) or config.get("schema_version") != 1
+            or not isinstance(config.get("base"), str) or not config.get("base")):
         raise ValueError("config/agent-checks.json requires schema_version=1 and base")
+    if not isinstance(config.get("checks"), list):
+        raise ValueError("config/agent-checks.json requires checks")
     identifiers = set()
     for kind in ("checks", "environments"):
-        for item in config.get(kind, []):
+        entries = config.get(kind, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{kind} must be an array")
+        for item in entries:
+            if not isinstance(item, dict):
+                raise ValueError(f"{kind} entries must be objects")
             identifier = item.get("id", "")
-            if not identifier or identifier in identifiers:
+            if not isinstance(identifier, str) or not identifier or identifier in identifiers:
                 raise ValueError("check and environment ids must be nonempty and unique")
             if identifier in INTERNAL_STABILITY_IDS:
                 raise ValueError(f"{identifier}: reserved validation result id; rename the owner check or environment")
             identifiers.add(identifier)
-            inside(root, item.get("cwd", "."))
-            if not item.get("commands") or not all(
+            cwd = item.get("cwd", ".")
+            if not isinstance(cwd, str):
+                raise ValueError(f"{identifier}: cwd must be a repository-relative path")
+            inside(root, cwd)
+            commands = item.get("commands")
+            if not isinstance(commands, list) or not commands or not all(
                 isinstance(cmd, list) and cmd and all(isinstance(s, str) and s for s in cmd)
-                for cmd in item["commands"]
+                for cmd in commands
             ):
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
-            if not isinstance(item.get("paths", ["*"]), list):
+            if (not isinstance(item.get("paths", ["*"]), list)
+                    or any(not isinstance(path, str) for path in item.get("paths", ["*"]))):
                 raise ValueError(f"{identifier}: paths must be an array")
             if "cache" in item and (kind != "checks" or not isinstance(item["cache"], bool)):
                 raise ValueError(f"{identifier}: cache must be a boolean on a check")
@@ -995,10 +1013,26 @@ def config_for(root: Path) -> dict:
                     for output in outputs
                 ):
                     raise ValueError(f"{identifier}: ready_build_outputs must name exact workspace paths")
+            ci_sources = item.get("ci_sources", [])
+            if not isinstance(ci_sources, list) or any(
+                not isinstance(source, dict) or not isinstance(source.get("path"), str)
+                or not isinstance(source.get("contains"), str)
+                for source in ci_sources
+            ):
+                raise ValueError(f"{identifier}: ci_sources must be objects with path and contains strings")
+            for source in ci_sources:
+                inside(root, source["path"])
     environments = {item["id"] for item in config.get("environments", [])}
     for check in config.get("checks", []):
         if check.get("environment") and check["environment"] not in environments:
             raise ValueError(f"unknown environment for {check['id']}")
+
+
+def config_for(root: Path) -> dict:
+    require_source_scope(root)
+    config = json.loads(inside(root, "config/agent-checks.json").read_text(encoding="utf-8"))
+    validate_config_contract(config, root)
+    for check in config.get("checks", []):
         for source in check.get("ci_sources", []):
             text = inside(root, source["path"]).read_text(encoding="utf-8")
             if source["contains"] not in text:
@@ -1308,9 +1342,44 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     digest = hmac.new(key, domain, hashlib.sha256) if key is not None else hashlib.sha256(domain)
     remaining_entries = READY_IDENTITY_MAX_ENTRIES
     remaining_bytes = READY_IDENTITY_MAX_BYTES
-    build_outputs = {root / output for output in item.get("ready_build_outputs", [])}
+    try:
+        dependency_roots = []
+        for name in item.get("ready_paths", []):
+            parts = Path(name).parts
+            if "node_modules" not in parts:
+                continue
+            # Bind the containing dependency container, not a package target
+            # inside it. A linked workspace package may legitimately resolve
+            # back into the repository while its generated output is excluded.
+            container = Path(*parts[:parts.index("node_modules") + 1])
+            dependency_root = ready_path(root, str(container)).resolve()
+            try:
+                dependency_root.relative_to(root)
+            except ValueError:
+                return None
+            dependency_roots.append(dependency_root)
+        build_outputs = set()
+        for output in item.get("ready_build_outputs", []):
+            resolved = (root / output).resolve()
+            try:
+                relative_output = resolved.relative_to(root)
+            except ValueError:
+                return None
+            # A symlink alias can collapse a workspace path into the installed
+            # dependency tree; an exclusion inside that tree would silently
+            # omit installed dependency bytes from the readiness hash. Compare
+            # physical roots as well as lexical names because node_modules may
+            # itself be a link to another in-repository directory.
+            if ("node_modules" in relative_output.parts
+                    or any(resolved.is_relative_to(dependency_root)
+                           for dependency_root in dependency_roots)):
+                return None
+            build_outputs.add(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
+    discovered_dependency_roots: set[Path] = set()
     missing_paths: list[Path] = []
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -1370,6 +1439,8 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 row = [relative, "link", link, "dir", stat.S_IMODE(target.st_mode), target.st_ino] if link is not None else [
                     relative, "dir", stat.S_IMODE(target.st_mode), target.st_ino]
                 directory_states[relative] = (state(target), state(details), resolved)
+                if Path(relative).name == "node_modules":
+                    discovered_dependency_roots.add(resolved)
             elif stat.S_ISREG(target.st_mode):
                 if target.st_size > remaining_bytes:
                     return False
@@ -1460,6 +1531,16 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                         children.append((full, relative, None, None, None))
                 stack.extend(reversed(children))
         if state(root.lstat())[:3] != root_identity or any(os.path.lexists(path) for path in missing_paths):
+            return None
+        # A linked workspace can expose a nested dependency container that is
+        # not named in ready_paths. If a declared build-output exclusion
+        # resolves inside any dependency container reached during the walk,
+        # that exclusion could omit installed dependency bytes; decline reuse.
+        if any(
+            output.is_relative_to(dependency_root)
+            for output in build_outputs
+            for dependency_root in discovered_dependency_roots
+        ):
             return None
         return digest.hexdigest()
     except SourceScopeError:

@@ -464,7 +464,11 @@ class OutputPlan:
         except Exception:
             if retain_descriptor and not published:
                 try:
-                    os.fchmod(handle, 0o600)
+                    held = os.fstat(handle)
+                    current = os.lstat(name)
+                    if (stat.S_ISREG(current.st_mode)
+                            and (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino)):
+                        os.fchmod(handle, 0o600)
                 except OSError:
                     pass
             raise
@@ -787,24 +791,9 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     plan.regular_path(recipe_path)
     recipe = plan.read(recipe_path)
     config = strict_json(recipe)
-    if not isinstance(config, dict) or config.get("schema_version") != 1 or not config.get("base") or "checks" not in config:
+    if not isinstance(config, dict) or "checks" not in config:
         raise ValueError("owner recipes require schema_version=1, base and checks")
-    if (not isinstance(config["checks"], list)
-            or any(not isinstance(check, dict)
-                   or not isinstance(check.get("paths", ["*"]), list)
-                   or any(not isinstance(path, str) for path in check.get("paths", ["*"]))
-                   for check in config["checks"])):
-        raise ValueError("owner recipe checks must be objects with paths arrays of strings")
-    for check in config["checks"]:
-        if "cache" in check and not isinstance(check["cache"], bool):
-            raise ValueError("owner recipe cache must be a boolean on a check")
-        commands = check.get("commands")
-        if not isinstance(commands, list) or not commands or any(
-            not isinstance(command, list) or not command
-            or any(not isinstance(arg, str) or not arg for arg in command)
-            for command in commands
-        ):
-            raise ValueError("owner recipe commands must be nonempty argv arrays")
+    scope_runner.validate_config_contract(config, root)
     receipt_path = plan.regular_path(safe(root, PROVENANCE))
     previous = None
     if explicit and receipt_path.exists():
@@ -857,13 +846,13 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
             checkout = plan.resources.enter_context(scope_runner.checkout_validation_lock(root))
             plan.validators.append(checkout.require_owner)
             plan.revoke_validation_receipt = checkout.revoke_receipt
+        plan.recovery_limit = scope_runner.MAX_LAYOUT_RECOVERY_BYTES
+        plan.journal = safe(root, RECOVERY)
+        plan.regular_path(plan.journal)
         try:
             scope_runner.require_completed_layout_install(root)
         except ValueError as exc:
             raise ValueError(f"incomplete/malformed recovery evidence; reconcile without replay ({exc})") from None
-        plan.recovery_limit = scope_runner.MAX_LAYOUT_RECOVERY_BYTES
-        plan.journal = safe(root, RECOVERY)
-        plan.regular_path(plan.journal)
     plan.revalidate()
     module = load_module("sync_agent_validation", sources["scripts/sync-agent-validation.py"],
                          plan.watched[sources["scripts/sync-agent-validation.py"]][-1])
@@ -968,6 +957,7 @@ def main(argv=None) -> int:
         plan.validators.append(approved_branch_unchanged)
         if stale:
             plan.apply(stale)
+            approved_branch_unchanged()
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"AGENT-VALIDATION-INSTALL-BLOCKED: {exc}", file=sys.stderr)

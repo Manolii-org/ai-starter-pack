@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""Validate autonomous external-system testing declarations and readiness.
+
+Input is a directory of public-safe YAML/JSON documents conforming to
+schemas/autonomous-testing/autonomous-testing.v1.schema.json. The validator
+performs schema validation when jsonschema is installed, cross-reference and
+secret-shape checks, then derives capability maturity from probe receipts and
+run evidence. It never reads secret values.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml
+    from yaml.composer import ComposerError
+    from yaml.events import AliasEvent
+except ImportError:  # pragma: no cover - environment dependent
+    yaml = None
+
+if yaml is not None:
+    class DeclarationLoader(yaml.SafeLoader):
+        """Declaration YAML: timestamps stay strings and aliases stay forbidden."""
+
+        def compose_node(self, parent, index):
+            if self.check_event(AliasEvent):
+                event = self.get_event()
+                raise ComposerError(
+                    "while composing a declaration", None,
+                    "YAML aliases are forbidden", event.start_mark,
+                )
+            return super().compose_node(parent, index)
+
+    DeclarationLoader.yaml_implicit_resolvers = {
+        key: [
+            (tag, regexp) for tag, regexp in resolvers
+            if tag != "tag:yaml.org,2002:timestamp"
+        ]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+    def construct_timestamp_as_scalar(loader, node):
+        return loader.construct_scalar(node)
+
+    DeclarationLoader.add_constructor(
+        "tag:yaml.org,2002:timestamp", construct_timestamp_as_scalar
+    )
+
+try:
+    import jsonschema
+except ImportError:  # pragma: no cover - environment dependent
+    jsonschema = None
+
+REPO = Path(__file__).resolve().parent.parent
+SCHEMA_PATH = REPO / "schemas" / "autonomous-testing" / "autonomous-testing.v1.schema.json"
+
+MATURITY_ORDER = [
+    "designed",
+    "declared",
+    "provisioned",
+    "credentialled",
+    "applied",
+    "probe_passing",
+    "autonomous_verified",
+    "release_gated",
+]
+REGRESSION_RESULTS = {"expired", "revoked", "drifted"}
+
+FORBIDDEN_EXACT_KEYS = {
+    "password",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "client_secret_value",
+    "private_key",
+    "secret_value",
+    "webhook_secret",
+    "signing_secret",
+}
+ALLOWED_METADATA_SUFFIXES = ("_name", "_ref", "_id", "_ids", "_store", "_type", "_policy")
+ALLOWED_SECRET_REF_KEYS = {"store", "name", "version"}
+PARSE_ERRORS = (json.JSONDecodeError,) + ((yaml.YAMLError,) if yaml is not None else ())
+RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
+KIND_BRANCHES = {
+    "fixture-identity": 0,
+    "connector-grant": 1,
+    "capability-binding": 2,
+    "scenario-matrix": 3,
+    "meeting-runner": 4,
+    "provisioning-receipt": 5,
+    "probe-receipt": 6,
+    "run-evidence": 7,
+}
+
+
+def parse_time(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    documents: list[dict[str, Any]] = []
+    errors: list[str] = []
+    paths = sorted(
+        path for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".json", ".yaml", ".yml"}
+    )
+    if not paths:
+        errors.append(f"no .json/.yaml/.yml documents found under {root}")
+        return documents, errors
+    for path in paths:
+        rel = path.relative_to(root)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel}: unreadable: {exc}")
+            continue
+        try:
+            if path.suffix.lower() == ".json":
+                loaded = json.loads(text)
+                items = loaded if isinstance(loaded, list) else [loaded]
+            else:
+                if yaml is None:
+                    errors.append(f"{rel}: PyYAML is required for YAML documents")
+                    continue
+                items = [doc for doc in yaml.load_all(text, Loader=DeclarationLoader) if doc is not None]
+                if len(items) == 1 and isinstance(items[0], list):
+                    items = items[0]
+        except PARSE_ERRORS as exc:
+            errors.append(f"{rel}: {parse_error_summary(exc)}")
+            continue
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                errors.append(f"{rel}#{index + 1}: document must be an object")
+                continue
+            invalid_paths = invalid_key_paths(item)
+            for invalid_path in invalid_paths:
+                if "<recursive>" in invalid_path:
+                    errors.append(f"{rel}#{index + 1}:{invalid_path}: recursive collections are forbidden")
+                else:
+                    errors.append(f"{rel}#{index + 1}:{invalid_path}: mapping keys must be strings")
+            if any("<recursive>" in invalid_path for invalid_path in invalid_paths):
+                continue
+            item = dict(item)
+            item["__source"] = str(rel)
+            documents.append(item)
+    return documents, errors
+
+
+def parse_error_summary(exc: Exception) -> str:
+    """Return parser location metadata without copying source-line content."""
+    mark = getattr(exc, "problem_mark", None)
+    line = getattr(exc, "lineno", None)
+    column = getattr(exc, "colno", None)
+    if mark is not None:
+        line = mark.line + 1
+        column = mark.column + 1
+    location = f" at line {line}, column {column}" if line is not None and column is not None else ""
+    return f"parse error ({type(exc).__name__}){location}"
+
+
+def invalid_key_paths(
+    value: Any,
+    path: tuple[str, ...] = (),
+    ancestors: set[int] | None = None,
+) -> list[str]:
+    invalid: list[str] = []
+    if not isinstance(value, (dict, list)):
+        return invalid
+    if ancestors is None:
+        ancestors = set()
+    identity = id(value)
+    if identity in ancestors:
+        return [".".join((*path, "<recursive>")) or "<recursive>"]
+    ancestors.add(identity)
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_text = key if isinstance(key, str) else f"<{type(key).__name__}>"
+            child_path = (*path, str(key_text))
+            if not isinstance(key, str):
+                invalid.append(".".join(child_path) or "<root>")
+            invalid.extend(invalid_key_paths(child, child_path, ancestors))
+    else:
+        for index, child in enumerate(value):
+            invalid.extend(invalid_key_paths(child, (*path, str(index)), ancestors))
+    ancestors.remove(identity)
+    return invalid
+
+
+def secret_key_forbidden(key: str, in_secret_ref: bool) -> bool:
+    normalised = key.lower().replace("-", "_")
+    if in_secret_ref:
+        return normalised not in ALLOWED_SECRET_REF_KEYS
+    if normalised in FORBIDDEN_EXACT_KEYS:
+        return True
+    if normalised.endswith(("_token", "_secret", "_password", "_private_key")):
+        return not normalised.endswith(ALLOWED_METADATA_SUFFIXES)
+    return False
+
+
+def scan_secret_shapes(value: Any, path: tuple[str, ...] = ()) -> list[str]:
+    errors: list[str] = []
+    if isinstance(value, dict):
+        in_ref = bool(
+            path
+            and (
+                path[-1] == "secret_ref"
+                or (len(path) >= 2 and path[-2] == "additional_secret_refs")
+            )
+        )
+        for key, child in value.items():
+            if not path and key == "__source":
+                continue
+            if not isinstance(key, str):
+                errors.append(f"{'.'.join(path) or '<root>'}: mapping keys must be strings")
+                continue
+            key_text = key
+            display = ".".join((*path, key_text))
+            reference_role = bool(
+                path and path[-1] == "additional_secret_refs" and isinstance(child, dict)
+            )
+            if not reference_role and secret_key_forbidden(key_text, in_ref):
+                errors.append(
+                    f"{display}: credential material key is forbidden; use secret_ref metadata"
+                )
+            errors.extend(scan_secret_shapes(child, (*path, key_text)))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            errors.extend(scan_secret_shapes(child, (*path, str(index))))
+    elif isinstance(value, str) and "-----BEGIN" in value:
+        errors.append(f"{'.'.join(path)}: embedded private key material is forbidden")
+    return errors
+
+
+def schema_validate(documents: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if jsonschema is None:
+        errors.append("jsonschema is required for schema validation; install the validation dependencies")
+        return errors, warnings
+    if not SCHEMA_PATH.exists():
+        errors.append(f"schema missing: {SCHEMA_PATH}")
+        return errors, warnings
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    validator_cls = getattr(jsonschema, "Draft202012Validator", None) or jsonschema.validators.validator_for(schema)
+    format_checker = jsonschema.FormatChecker()
+
+    @format_checker.checks("date-time")
+    def valid_datetime(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        if not RFC3339_DATETIME.fullmatch(value):
+            return False
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+
+    validator = validator_cls(schema, format_checker=format_checker)
+    for doc in documents:
+        source = doc.get("__source", "<unknown>")
+        public_doc = {
+            key: value for key, value in doc.items()
+            if isinstance(key, str) and not key.startswith("__")
+        }
+        for error in sorted(validator.iter_errors(public_doc), key=lambda e: list(e.path)):
+            selected = error
+            kind = public_doc.get("kind")
+            branch = KIND_BRANCHES.get(kind) if isinstance(kind, str) else None
+            if error.validator == "oneOf" and branch is not None:
+                branch_errors = [
+                    context for context in error.context
+                    if list(context.absolute_schema_path)[:2] == ["oneOf", branch]
+                ]
+                if branch_errors:
+                    selected = jsonschema.exceptions.best_match(branch_errors)
+            while selected.context:
+                selected = jsonschema.exceptions.best_match(selected.context)
+            location = ".".join(str(part) for part in selected.path) or "<root>"
+            schema_location = ".".join(str(part) for part in selected.absolute_schema_path) or "<root>"
+            rule = selected.validator
+            if isinstance(selected.validator_value, (str, int, float, bool)):
+                rule = f"{rule} {selected.validator_value!r}"
+            errors.append(f"{source}:{location}: violates {rule} at schema {schema_location}")
+    return errors, warnings
+
+
+def index_documents(documents: list[dict[str, Any]]) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
+    indexed: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    errors: list[str] = []
+    for doc in documents:
+        kind = doc.get("kind")
+        doc_id = doc.get("id")
+        source = doc.get("__source", "<unknown>")
+        if not isinstance(kind, str) or not isinstance(doc_id, str):
+            errors.append(f"{source}: kind and id are required strings")
+            continue
+        if doc_id in indexed[kind]:
+            errors.append(f"{source}: duplicate {kind} id {doc_id}")
+            continue
+        indexed[kind][doc_id] = doc
+    return indexed, errors
+
+
+def same_universe_environment(errors: list[str], parent: dict[str, Any], child: dict[str, Any], label: str) -> None:
+    for field in ("universe", "environment"):
+        if parent.get(field) != child.get(field):
+            errors.append(
+                f"{parent.get('__source')}: {label} {child.get('id')} has {field}="
+                f"{child.get(field)!r}, expected {parent.get(field)!r}"
+            )
+    constraints = child.get("constraints") if child.get("kind") == "fixture-identity" else None
+    allowed = constraints.get("allowed_environments") if isinstance(constraints, dict) else None
+    if isinstance(allowed, list) and parent.get("environment") not in allowed:
+        errors.append(
+            f"{parent.get('__source')}: {label} {child.get('id')} does not allow environment "
+            f"{parent.get('environment')!r}"
+        )
+
+
+def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
+    errors: list[str] = []
+    fixtures = indexed.get("fixture-identity", {})
+    grants = indexed.get("connector-grant", {})
+    bindings = indexed.get("capability-binding", {})
+    matrices = indexed.get("scenario-matrix", {})
+    runners = indexed.get("meeting-runner", {})
+
+    for grant in grants.values():
+        auth_type = grant.get("auth", {}).get("type")
+        if auth_type != "managed-identity" and not grant.get("secret_ref"):
+            errors.append(
+                f"{grant.get('__source')}: connector grant {grant.get('id')} requires secret_ref "
+                "unless auth.type is managed-identity"
+            )
+        fixture_id = grant.get("resource_scope", {}).get("fixture_identity")
+        if fixture_id and fixture_id not in fixtures:
+            errors.append(f"{grant.get('__source')}: unknown fixture identity {fixture_id}")
+        elif fixture_id in fixtures:
+            same_universe_environment(errors, grant, fixtures[fixture_id], "fixture identity")
+
+    for binding in bindings.values():
+        requires = binding.get("requires", {})
+        for fixture_id in requires.get("fixture_identities", []):
+            if fixture_id not in fixtures:
+                errors.append(f"{binding.get('__source')}: unknown fixture identity {fixture_id}")
+            else:
+                same_universe_environment(errors, binding, fixtures[fixture_id], "fixture identity")
+        for grant_id in requires.get("connector_grants", []):
+            if grant_id not in grants:
+                errors.append(f"{binding.get('__source')}: unknown connector grant {grant_id}")
+            else:
+                same_universe_environment(errors, binding, grants[grant_id], "connector grant")
+        for runner_id in requires.get("meeting_runners", []):
+            if runner_id not in runners:
+                errors.append(f"{binding.get('__source')}: unknown meeting runner {runner_id}")
+            else:
+                same_universe_environment(errors, binding, runners[runner_id], "meeting runner")
+        matrix_id = binding.get("acceptance", {}).get("matrix")
+        if matrix_id not in matrices:
+            errors.append(f"{binding.get('__source')}: unknown scenario matrix {matrix_id}")
+        else:
+            same_universe_environment(errors, binding, matrices[matrix_id], "scenario matrix")
+            if binding.get("product") != matrices[matrix_id].get("product"):
+                errors.append(
+                    f"{binding.get('__source')}: scenario matrix {matrix_id} has product="
+                    f"{matrices[matrix_id].get('product')!r}, expected {binding.get('product')!r}"
+                )
+
+    for matrix in matrices.values():
+        cell_ids: set[str] = set()
+        for cell in matrix.get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in cell_ids:
+                errors.append(f"{matrix.get('__source')}: duplicate scenario matrix cell id {cell_id}")
+            cell_ids.add(cell_id)
+
+    run_ids: dict[tuple[str, str, str, str], str] = {}
+    for evidence in indexed.get("run-evidence", {}).values():
+        binding_id = evidence.get("binding_ref")
+        matrix_id = evidence.get("matrix_ref")
+        if binding_id not in bindings:
+            errors.append(f"{evidence.get('__source')}: unknown capability binding {binding_id}")
+        if matrix_id not in matrices:
+            errors.append(f"{evidence.get('__source')}: unknown scenario matrix {matrix_id}")
+        started = parse_time(str(evidence.get("started_at", "")))
+        finished = parse_time(str(evidence.get("finished_at", "")))
+        if started > finished:
+            errors.append(f"{evidence.get('__source')}: run evidence finished before it started")
+        scope = (
+            str(binding_id),
+            str(evidence.get("universe")),
+            str(evidence.get("environment")),
+            str(evidence.get("run_id")),
+        )
+        if all(scope) and scope in run_ids:
+            errors.append(
+                f"{evidence.get('__source')}: duplicate run_id {evidence.get('run_id')} "
+                f"for capability binding {binding_id}; first declared in {run_ids[scope]}"
+            )
+        else:
+            run_ids[scope] = str(evidence.get("__source"))
+        run_cell_ids: set[str] = set()
+        for cell in evidence.get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in run_cell_ids:
+                errors.append(f"{evidence.get('__source')}: duplicate run evidence cell id {cell_id}")
+            run_cell_ids.add(cell_id)
+    return errors
+
+
+def select_latest(candidates: list[dict[str, Any]], time_field: str) -> dict[str, Any] | None:
+    if not candidates:
+        return None
+    latest_time = max(parse_time(str(item.get(time_field, ""))) for item in candidates)
+    latest = [item for item in candidates if parse_time(str(item.get(time_field, ""))) == latest_time]
+    def priority(item: dict[str, Any]) -> tuple[int, str, str]:
+        result = str(item.get("result", ""))
+        rank = 0 if result in REGRESSION_RESULTS else 1 if result != "pass" else 2
+        return (rank, result, str(item.get("id", "")))
+    return min(latest, key=priority)
+
+
+def latest_probe(
+    probes: list[dict[str, Any]],
+    subject_kind: str,
+    subject_id: str,
+    probe_class: str,
+    probe_name: str | None = None,
+    universe: str | None = None,
+    environment: str | None = None,
+) -> dict[str, Any] | None:
+    matching = [
+        probe for probe in probes
+        if probe.get("subject", {}).get("kind") == subject_kind
+        and probe.get("subject", {}).get("id") == subject_id
+        and probe.get("probe", {}).get("class") == probe_class
+        and (probe_name is None or probe.get("probe", {}).get("name") == probe_name)
+        and (universe is None or probe.get("universe") == universe)
+        and (environment is None or probe.get("environment") == environment)
+    ]
+    return select_latest(matching, "observed_at")
+
+
+def probe_passed(
+    probes: list[dict[str, Any]],
+    subject_kind: str,
+    subject_id: str,
+    probe_class: str,
+    probe_name: str | None = None,
+    universe: str | None = None,
+    environment: str | None = None,
+    expected_product_revision: str | None = None,
+) -> bool:
+    latest = latest_probe(probes, subject_kind, subject_id, probe_class, probe_name, universe, environment)
+    if not latest or latest.get("result") != "pass":
+        return False
+    if expected_product_revision is not None:
+        evidence = latest.get("evidence") or {}
+        return evidence.get("product_revision") == expected_product_revision
+    return True
+
+
+def probe_regression_details(
+    probes: list[dict[str, Any]],
+    ids: set[tuple[str, str]],
+    universe: str,
+    environment: str,
+) -> list[tuple[str, str]]:
+    regressions: list[tuple[str, str]] = []
+    seen: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for probe in probes:
+        subject = probe.get("subject", {})
+        key = (
+            subject.get("kind"),
+            subject.get("id"),
+            probe.get("probe", {}).get("class"),
+            probe.get("probe", {}).get("name"),
+        )
+        if (
+            not all(key)
+            or (subject.get("kind"), subject.get("id")) not in ids
+            or probe.get("universe") != universe
+            or probe.get("environment") != environment
+        ):
+            continue
+        seen.setdefault(key, []).append(probe)
+    for (kind, subject_id, probe_class, probe_name), candidates in seen.items():
+        regression_candidates = [
+            probe for probe in candidates
+            if probe.get("result") in REGRESSION_RESULTS
+        ]
+        regression = select_latest(regression_candidates, "observed_at")
+        if regression is None:
+            continue
+        regression_time = parse_time(str(regression.get("observed_at", "")))
+        recovered = any(
+            probe.get("result") == "pass"
+            and parse_time(str(probe.get("observed_at", ""))) > regression_time
+            for probe in candidates
+        )
+        if not recovered:
+            result = regression.get("result")
+            regressions.append((probe_class, f"{kind}/{subject_id}/{probe_class}/{probe_name}: {result}"))
+    return regressions
+
+
+def probe_regressions(
+    probes: list[dict[str, Any]],
+    ids: set[tuple[str, str]],
+    universe: str,
+    environment: str,
+) -> list[str]:
+    return [text for _, text in probe_regression_details(probes, ids, universe, environment)]
+
+
+def qualifying_run(
+    runs: list[dict[str, Any]],
+    binding: dict[str, Any],
+    matrix: dict[str, Any] | None,
+    expected_product_revision: str | None = None,
+) -> dict[str, Any] | None:
+    if matrix is None:
+        return None
+    required_cells = {cell.get("id") for cell in matrix.get("cells", [])}
+    candidates = []
+    infrastructure_required = bool((binding.get("requires") or {}).get("infrastructure"))
+    for run in runs:
+        run_cells = {cell.get("id"): cell for cell in run.get("cells", [])}
+        revisions = run.get("revisions") or {}
+        if (
+            run.get("binding_ref") == binding.get("id")
+            and run.get("matrix_ref") == matrix.get("id")
+            and run.get("universe") == binding.get("universe")
+            and run.get("environment") == binding.get("environment")
+            and revisions.get("matrix") == matrix.get("version")
+            and revisions.get("fixture_declaration_hash")
+            and (not infrastructure_required or revisions.get("infrastructure"))
+            and (
+                expected_product_revision is None
+                or revisions.get("product") == expected_product_revision
+            )
+            and run.get("verdict") == "pass"
+            and run.get("evidence_class") == "verified_live"
+            and run.get("human_steps") == 0
+            and set(run_cells) == required_cells
+            and all(cell.get("status") == "pass" for cell in run_cells.values())
+        ):
+            candidates.append(run)
+    return select_latest(candidates, "finished_at")
+
+
+def release_probe_for_run(
+    probes: list[dict[str, Any]],
+    binding_id: str,
+    universe: str,
+    environment: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    matching = [
+        probe for probe in probes
+        if probe.get("subject", {}).get("kind") == "release-gate"
+        and probe.get("subject", {}).get("id") == binding_id
+        and probe.get("probe", {}).get("class") == "release-gate"
+        and probe.get("universe") == universe
+        and probe.get("environment") == environment
+        and (probe.get("evidence") or {}).get("run_id") == run_id
+    ]
+    return select_latest(matching, "observed_at")
+
+
+REGRESSION_STAGE = {
+    "infrastructure": "provisioned",
+    "credential-resolution": "credentialled",
+    "runtime-configuration": "applied",
+    "vendor-positive": "probe_passing",
+    "vendor-negative": "probe_passing",
+    "release-gate": "release_gated",
+}
+
+
+def binding_maturity(
+    binding: dict[str, Any],
+    indexed: dict[str, dict[str, dict[str, Any]]],
+    release_cutoff: datetime,
+    reference_time: datetime,
+    expected_product_revision: str | None = None,
+) -> dict[str, Any]:
+    binding_id = binding["id"]
+    requires = binding.get("requires", {})
+    grant_ids = list(requires.get("connector_grants", []))
+    infra_ids = list(requires.get("infrastructure", []))
+    probes = [
+        probe for probe in indexed.get("probe-receipt", {}).values()
+        if parse_time(str(probe.get("observed_at", ""))) <= reference_time
+    ]
+    runs = [
+        run for run in indexed.get("run-evidence", {}).values()
+        if parse_time(str(run.get("finished_at", ""))) <= reference_time
+    ]
+    universe = binding.get("universe")
+    environment = binding.get("environment")
+    matrix = indexed.get("scenario-matrix", {}).get((binding.get("acceptance") or {}).get("matrix"))
+    autonomous_run = qualifying_run(runs, binding, matrix, expected_product_revision)
+    run_id = str(autonomous_run.get("run_id", "")) if autonomous_run is not None else ""
+    run_finished = (
+        parse_time(str(autonomous_run.get("finished_at", ""))) if autonomous_run is not None else None
+    )
+    release_probe = (
+        release_probe_for_run(probes, binding_id, universe, environment, run_id)
+        if run_id else None
+    )
+    release_observed = (
+        parse_time(str(release_probe.get("observed_at", ""))) if release_probe is not None else None
+    )
+    release_fresh = bool(
+        release_probe
+        and release_probe.get("result") == "pass"
+        and release_observed is not None
+        and release_cutoff <= release_observed <= reference_time
+    )
+
+    subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}
+    subject_ids.update(("connector-grant", grant_id) for grant_id in grant_ids)
+    subject_ids.update(("infrastructure", infra_id) for infra_id in infra_ids)
+    regression_details = probe_regression_details(probes, subject_ids, universe, environment)
+    regressions = [text for _, text in regression_details]
+    checks = {
+        "designed": True,
+        "declared": not validate_references_for_one(binding, indexed),
+        "provisioned": all(
+            probe_passed(probes, "infrastructure", infra_id, "infrastructure", None, universe, environment)
+            for infra_id in infra_ids
+        ),
+        "credentialled": all(
+            probe_passed(probes, "connector-grant", grant_id, "credential-resolution", None, universe, environment)
+            for grant_id in grant_ids
+        ),
+        "applied": probe_passed(
+            probes, "capability-binding", binding_id, "runtime-configuration", None, universe, environment,
+            expected_product_revision,
+        ),
+        "probe_passing": all(
+            probe_passed(
+                probes, "connector-grant", grant_id, "vendor-positive",
+                (indexed.get("connector-grant", {}).get(grant_id) or {}).get("validation", {}).get("probe"),
+                universe,
+                environment,
+            )
+            and probe_passed(
+                probes, "connector-grant", grant_id, "vendor-negative",
+                (indexed.get("connector-grant", {}).get(grant_id) or {}).get("validation", {}).get("negative_probe"),
+                universe,
+                environment,
+            )
+            for grant_id in grant_ids
+        ),
+        "autonomous_verified": autonomous_run is not None,
+        "release_gated": bool(
+            release_fresh and autonomous_run is not None and run_finished is not None
+            and release_observed is not None and release_observed >= run_finished
+        ),
+    }
+
+    # A regression remains active until the same named probe later passes. Do
+    # not advertise a maturity stage whose evidence family still has an
+    # unresolved expired/revoked/drifted receipt, even when a differently named
+    # receipt also passes.
+    for probe_class, _ in regression_details:
+        stage = REGRESSION_STAGE.get(probe_class)
+        if stage is None:
+            continue
+        for affected in MATURITY_ORDER[MATURITY_ORDER.index(stage):]:
+            checks[affected] = False
+
+    state = "designed"
+    next_requirement = None
+    for stage in MATURITY_ORDER[1:]:
+        if checks[stage]:
+            state = stage
+        else:
+            next_requirement = stage
+            break
+
+    return {
+        "id": binding_id,
+        "product": binding.get("product"),
+        "environment": binding.get("environment"),
+        "state": state,
+        "next_requirement": next_requirement or "complete",
+        "checks": checks,
+        "regressions": regressions,
+    }
+
+
+def validate_references_for_one(
+    binding: dict[str, Any], indexed: dict[str, dict[str, dict[str, Any]]]
+) -> list[str]:
+    """Return reference errors affecting one binding, without emitting global duplicates."""
+    errors: list[str] = []
+    fixtures = indexed.get("fixture-identity", {})
+    grants = indexed.get("connector-grant", {})
+    matrices = indexed.get("scenario-matrix", {})
+    runners = indexed.get("meeting-runner", {})
+    requires = binding.get("requires", {})
+    for fixture_id in requires.get("fixture_identities", []):
+        if fixture_id not in fixtures:
+            errors.append(f"unknown fixture identity {fixture_id}")
+        else:
+            same_universe_environment(errors, binding, fixtures[fixture_id], "fixture identity")
+    for grant_id in requires.get("connector_grants", []):
+        if grant_id not in grants:
+            errors.append(f"unknown connector grant {grant_id}")
+        else:
+            grant = grants[grant_id]
+            same_universe_environment(errors, binding, grant, "connector grant")
+            fixture_id = grant.get("resource_scope", {}).get("fixture_identity")
+            if fixture_id not in fixtures:
+                errors.append(f"connector grant {grant_id} references unknown fixture identity {fixture_id}")
+            else:
+                same_universe_environment(errors, grant, fixtures[fixture_id], "fixture identity")
+    for runner_id in requires.get("meeting_runners", []):
+        if runner_id not in runners:
+            errors.append(f"unknown meeting runner {runner_id}")
+        else:
+            same_universe_environment(errors, binding, runners[runner_id], "meeting runner")
+    matrix_id = binding.get("acceptance", {}).get("matrix")
+    if matrix_id not in matrices:
+        errors.append("unknown scenario matrix")
+    else:
+        matrix = matrices[matrix_id]
+        same_universe_environment(errors, binding, matrix, "scenario matrix")
+        if binding.get("product") != matrix.get("product"):
+            errors.append(
+                f"scenario matrix {matrix_id} has product={matrix.get('product')!r}, "
+                f"expected {binding.get('product')!r}"
+            )
+    return errors
+
+
+def validate(
+    root: Path,
+    release_cutoff: datetime,
+    reference_time: datetime,
+    expected_product_revision: str | None = None,
+) -> dict[str, Any]:
+    documents, errors = load_documents(root)
+    indexed, index_errors = index_documents(documents)
+    errors.extend(index_errors)
+    schema_errors, warnings = schema_validate(documents)
+    errors.extend(schema_errors)
+    for doc in documents:
+        source = doc.get("__source", "<unknown>")
+        for error in scan_secret_shapes(doc):
+            errors.append(f"{source}:{error}")
+
+    if schema_errors:
+        bindings = []
+    else:
+        errors.extend(validate_references(indexed))
+        bindings = [
+            binding_maturity(binding, indexed, release_cutoff, reference_time, expected_product_revision)
+            for binding in sorted(indexed.get("capability-binding", {}).values(), key=lambda item: item["id"])
+        ]
+    return {
+        "root": str(root),
+        "documents": len(documents),
+        "errors": errors,
+        "warnings": warnings,
+        "bindings": bindings,
+    }
+
+
+def maturity_rank(state: str) -> int:
+    try:
+        return MATURITY_ORDER.index(state)
+    except ValueError:
+        return -1
+
+
+def print_text(report: dict[str, Any]) -> None:
+    print(f"documents: {report['documents']}")
+    for warning in report["warnings"]:
+        print(f"warning: {warning}")
+    for binding in report["bindings"]:
+        print(
+            f"{binding['id']}: {binding['state']} "
+            f"(next: {binding['next_requirement']})"
+        )
+        for regression in binding["regressions"]:
+            print(f"  regression: {regression}")
+    for error in report["errors"]:
+        print(f"error: {error}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, help="directory containing declaration YAML/JSON files")
+    parser.add_argument("--format", choices=["text", "json"], default="text")
+    parser.add_argument(
+        "--require-state",
+        choices=MATURITY_ORDER,
+        help="exit non-zero unless every capability binding reaches this maturity state",
+    )
+    parser.add_argument(
+        "--release-evidence-max-age-hours",
+        type=float,
+        default=24.0,
+        help="maximum age of passing release-gate evidence; default: 24",
+    )
+    parser.add_argument(
+        "--reference-time",
+        help="ISO timestamp used as 'now' for deterministic evidence freshness validation",
+    )
+    parser.add_argument(
+        "--product-revision",
+        help="exact product revision required in live run evidence; mandatory when requiring release_gated",
+    )
+    args = parser.parse_args()
+
+    if not math.isfinite(args.release_evidence_max_age_hours) or args.release_evidence_max_age_hours <= 0:
+        parser.error("--release-evidence-max-age-hours must be a finite positive number")
+    if args.require_state in {"autonomous_verified", "release_gated"} and not args.product_revision:
+        parser.error(f"--product-revision is required when --require-state {args.require_state}")
+    if args.reference_time:
+        if not RFC3339_DATETIME.fullmatch(args.reference_time):
+            parser.error("--reference-time must be an RFC3339 timestamp with at most microsecond precision")
+        try:
+            reference_time = datetime.fromisoformat(args.reference_time)
+        except ValueError:
+            parser.error("--reference-time must be an ISO timestamp")
+        if reference_time.tzinfo is None:
+            reference_time = reference_time.replace(tzinfo=UTC)
+    else:
+        reference_time = datetime.now(UTC)
+    try:
+        release_cutoff = reference_time - timedelta(hours=args.release_evidence_max_age_hours)
+    except OverflowError:
+        parser.error("--release-evidence-max-age-hours is too large to produce a valid cutoff")
+
+    report = validate(args.root, release_cutoff, reference_time, args.product_revision)
+    report["release_evidence_policy"] = {
+        "max_age_hours": args.release_evidence_max_age_hours,
+        "reference_time": reference_time.isoformat(),
+        "product_revision": args.product_revision,
+    }
+    if args.require_state and not report["bindings"]:
+        report["errors"].append("--require-state requires at least one capability-binding document")
+    if args.format == "json":
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print_text(report)
+
+    if report["errors"]:
+        return 1
+    if args.require_state:
+        required = maturity_rank(args.require_state)
+        immature = [
+            binding for binding in report["bindings"]
+            if maturity_rank(binding["state"]) < required or binding["regressions"]
+        ]
+        if immature:
+            if args.format == "text":
+                print(f"error: {len(immature)} binding(s) below required state {args.require_state}")
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
