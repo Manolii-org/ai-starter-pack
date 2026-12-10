@@ -178,13 +178,15 @@ def watch_installed_mode(plan, logical: str, path: Path):
     plan.validators.append(unchanged)
 
 
-def state(path: Path, *, max_bytes: int | None = None):
+def state(path: Path, *, max_bytes: int | None = None, single_link: bool = False):
     """Identity and content, without following a final symlink."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     identity = (info.st_dev, info.st_ino, info.st_mode)
+    if single_link and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise ValueError("layout recovery journal must be a single-link file")
     if stat.S_ISLNK(info.st_mode):
         return ("link", identity, os.readlink(path))
     if stat.S_ISDIR(info.st_mode):
@@ -193,6 +195,8 @@ def state(path: Path, *, max_bytes: int | None = None):
         raise ValueError(f"non-regular installation path: {path}")
     with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
         after = os.fstat(stream.fileno())
+        if single_link and after.st_nlink != 1:
+            raise ValueError("layout recovery journal must be a single-link file")
         if max_bytes is not None and after.st_size > max_bytes:
             raise ValueError("layout recovery journal exceeds the validation limit and requires reconciliation")
         data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
@@ -290,7 +294,7 @@ class OutputPlan:
 
     def observed(self, path: Path):
         if path == self.journal:
-            return state(path, max_bytes=self.recovery_limit)
+            return state(path, max_bytes=self.recovery_limit, single_link=True)
         return state(path)
 
     def pin_link(self, path: Path, current):
