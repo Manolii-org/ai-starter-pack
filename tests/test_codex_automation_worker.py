@@ -361,6 +361,35 @@ def test_guest_image_closure_has_only_installed_third_party_imports():
     assert "https://deb.debian.org" in dockerfile and "ARG APT_PROXY=DIRECT" in dockerfile
 
 
+def test_a_capacity_refusal_names_its_condition_in_the_result_and_comment(harness):
+    run, events, _, _ = harness
+
+    @contextmanager
+    def exhausted(assignment, repo, role, **_kwargs):
+        raise worker.profiles.ProfileError("profile_capacity_exhausted", {
+            "condition": "window_high", "window": "secondary", "used_percent": 84.0, "resets_at": 1800000000})
+        yield  # pragma: no cover
+
+    result, rows = run(session=exhausted)
+    assert result["state"] == "blocked_quota" and result["reason"] == "profile_capacity_exhausted"
+    assert result["capacity"]["condition"] == "window_high" and rows == []
+    body = worker.comment_body(TARGET, result)
+    assert "**Capacity check:** condition window\\_high · window secondary · used\\_percent 84.0" in body
+
+
+def test_a_bare_profile_refusal_adds_no_capacity_field(harness):
+    run, _, _, _ = harness
+
+    @contextmanager
+    def busy(assignment, repo, role, **_kwargs):
+        raise worker.profiles.ProfileError("profile_session_busy")
+        yield  # pragma: no cover
+
+    result, _ = run(session=busy)
+    assert result["state"] == "blocked_quota" and "capacity" not in result
+    assert "Capacity check" not in worker.comment_body(TARGET, result)
+
+
 def test_held_detail_is_retained_but_never_published():
     body = worker.comment_body(TARGET, {"state": "held", "reason": "stage_failed:run-pr-classifier.py",
                                         "passes": {"assessment": {"detail": "SECRET-LIKE-STDERR"}}})

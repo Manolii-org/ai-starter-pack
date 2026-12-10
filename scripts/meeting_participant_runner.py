@@ -73,11 +73,6 @@ JOIN_BUTTONS = {
         "button:has-text('Join with Computer Audio')",
     ],
 }
-ADMIT_SELECTORS = [
-    "button:has-text('Admit')",
-    "button:has-text('Admit participant')",
-    "button:has-text('Admit everyone')",
-]
 LEAVE_SELECTORS = [
     "button[data-tid='call-hangup']",
     "button:has-text('Leave meeting')",
@@ -566,22 +561,10 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
         require_approved_meeting_page(page, payload)
 
     joined_at = time.time()
-    admissions = 0
     while time.time() < end.timestamp():
         if page_closed(page):
             raise RuntimeError("attendance_incomplete")
         require_approved_meeting_page(page, payload)
-        try:
-            clicked = click_any(page, ADMIT_SELECTORS, 300, end.timestamp(), verify_page=verify_page)
-        except MeetingWindowExpired:
-            # Admission-time expiry is scheduled attendance completion; fall
-            # through to the leave and closure checks below instead of making
-            # main() report a failed run.
-            break
-        if clicked:
-            admissions += 1
-        if time.time() >= end.timestamp():
-            break
         remaining_ms = int((end.timestamp() - time.time()) * 1000)
         if remaining_ms <= 0:
             break
@@ -592,7 +575,7 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
             page.mouse.move(640, 720)
         except Exception:
             pass
-        # The scheduled end drives joining and admission. Once attendance has
+        # The scheduled end drives joining and attendance. Once attendance has
         # been accepted, the final visibility check confirms the in-meeting
         # UI shape on its own bounded observation budget so an exhausted
         # meeting deadline cannot silence the `is_visible` loop via
@@ -617,7 +600,7 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
         "platform": payload["platform"],
         "synthetic_only": True,
         "joined_seconds": max(0, int(time.time() - joined_at)),
-        "admission_actions": admissions,
+        "admission_actions": 0,
         "joined_after_start_seconds": max(0, int(joined_at - start.timestamp())),
         "joined_before_start_seconds": max(0, int(start.timestamp() - joined_at)),
     }
