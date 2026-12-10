@@ -260,7 +260,7 @@ def test_failed_leave_is_not_reported_as_success(monkeypatch):
             return None
 
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None: False)
     try:
         runner.attend_meeting(OpenPage(), parsed)
     except RuntimeError as exc:
@@ -343,10 +343,142 @@ def test_close_during_final_wait_is_attendance_incomplete(monkeypatch):
 
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None: False)
     try:
         runner.attend_meeting(ClosingPage(), parsed)
     except RuntimeError as exc:
         assert str(exc) == "attendance_incomplete"
     else:
         raise AssertionError("pre-end close during final wait reported success")
+
+
+def test_browser_action_timeouts_are_bounded_by_meeting_window(monkeypatch):
+    end = datetime.now(UTC).timestamp() + 0.2
+    monkeypatch.setattr(runner.time, "time", lambda: end - 0.2)
+    clicks = []
+
+    class Locator:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        def is_visible(self, timeout=0):
+            return True
+
+        def click(self, timeout=0):
+            clicks.append(timeout)
+
+    class Page:
+        def locator(self, selector):
+            return Locator()
+
+    assert runner.click_any(Page(), ["button"], 5000, end) is True
+    assert clicks and clicks[0] <= 200
+
+
+def test_no_browser_action_is_dispatched_after_meeting_window(monkeypatch):
+    end = datetime.now(UTC).timestamp() - 0.1
+    monkeypatch.setattr(runner.time, "time", lambda: end + 0.1)
+
+    class Page:
+        def locator(self, selector):
+            raise AssertionError("browser action dispatched after meeting end")
+
+    try:
+        runner.click_any(Page(), ["button"], 100, end)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_window_expired"
+    else:
+        raise AssertionError("browser action dispatched after meeting end")
+
+
+def test_navigation_timeout_at_window_cap_is_meeting_expired(monkeypatch):
+    end = datetime.now(UTC).timestamp() + 0.2
+    now = [end - 0.2]
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+
+    class TimeoutError(Exception):
+        pass
+
+    class Page:
+        def goto(self, *args, **kwargs):
+            raise TimeoutError("vendor navigation timeout")
+
+    try:
+        runner.join_meeting(Page(), payload(), end)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_window_expired"
+    else:
+        raise AssertionError("navigation timeout at meeting end was not classified as expiry")
+
+
+def test_admission_expiry_proceeds_to_scheduled_leave(monkeypatch):
+    parsed = validate_payload(payload())
+    now = [parsed["_end"].timestamp() - 0.001]
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+
+    class OpenPage:
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, milliseconds):
+            return None
+
+    def fake_click(page, selectors, timeout, end_timestamp=None):
+        if selectors is runner.ADMIT_SELECTORS:
+            raise runner.MeetingWindowExpired("meeting_window_expired")
+        if selectors is runner.LEAVE_SELECTORS:
+            return True
+        return False
+
+    monkeypatch.setattr(runner, "click_any", fake_click)
+    result = runner.attend_meeting(OpenPage(), parsed)
+    assert result["status"] == "pass"
+
+
+def test_navigation_failure_inside_window_is_not_rewritten(monkeypatch):
+    end = datetime.now(UTC).timestamp() + 30
+    now = [end - 30]
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+
+    class Page:
+        def goto(self, *args, **kwargs):
+            raise RuntimeError("dns failure")
+
+    try:
+        runner.join_meeting(Page(), payload(), end)
+    except RuntimeError as exc:
+        assert str(exc) == "dns failure"
+    else:
+        raise AssertionError("ordinary navigation failure was hidden")
+
+
+def test_attendance_wait_is_not_dispatched_after_window_end(monkeypatch):
+    parsed = validate_payload(payload())
+    end = parsed["_end"].timestamp()
+    now = [end - 0.001]
+    waits = []
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+
+    class OpenPage:
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, milliseconds):
+            waits.append(milliseconds)
+
+    def fake_click(page, selectors, timeout, end_timestamp=None):
+        if selectors is runner.ADMIT_SELECTORS:
+            now[0] = end + 0.001
+            return False
+        if selectors is runner.LEAVE_SELECTORS:
+            return True
+        return False
+
+    monkeypatch.setattr(runner, "click_any", fake_click)
+    result = runner.attend_meeting(OpenPage(), parsed)
+    assert result["status"] == "pass"
+    assert waits == []

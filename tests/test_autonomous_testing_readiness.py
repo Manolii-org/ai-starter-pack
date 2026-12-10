@@ -353,7 +353,10 @@ def test_reusable_lane_requires_immutable_pack_ref_before_hydration():
     assert "product_revision" in inputs
     validate = steps[names.index("Validate declarations and maturity")]
     assert validate["env"]["PRODUCT_REVISION"] == "${{ inputs.product_revision }}"
-    assert "product_revision is required when require_state is release_gated" in validate["run"]
+    assert "autonomous_verified or release_gated" in inputs["product_revision"]["description"]
+    assert '"$REQUIRE_STATE" == autonomous_verified' in validate["run"]
+    assert '"$REQUIRE_STATE" == release_gated' in validate["run"]
+    assert "product_revision is required when require_state is $REQUIRE_STATE" in validate["run"]
     assert '"${product_args[@]}"' in validate["run"]
 
 
@@ -635,3 +638,167 @@ def test_regression_caps_maturity_even_when_another_probe_name_passes(tmp_path):
     assert '"state": "credentialled"' in result.stdout
     assert '"next_requirement": "applied"' in result.stdout
     assert "retired-runtime-config: revoked" in result.stdout
+
+
+def test_explicit_malformed_yaml_timestamp_is_schema_error_not_crash(tmp_path):
+    text = FIXTURE.read_text(encoding="utf-8").replace(
+        'observed_at: "2026-01-01T00:00:00Z"',
+        'observed_at: !!timestamp 2026-02-30T00:00:00Z',
+        1,
+    )
+    (tmp_path / "docs.yaml").write_text(text, encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "date-time" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_explicit_valid_yaml_timestamp_remains_a_string(tmp_path):
+    text = FIXTURE.read_text(encoding="utf-8").replace(
+        'observed_at: "2026-01-01T00:00:00Z"',
+        'observed_at: !!timestamp "2026-01-01T00:00:00Z"',
+        1,
+    )
+    (tmp_path / "docs.yaml").write_text(text, encoding="utf-8")
+    result = run_validator(
+        tmp_path,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_sub_microsecond_declaration_timestamps_are_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["finished_at"] = "2026-01-01T00:20:00.1234567Z"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "date-time" in result.stdout
+
+
+def test_sub_microsecond_reference_time_is_rejected_before_report():
+    result = run_validator(
+        FIXTURE.parent,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00.1234567Z",
+    )
+    assert result.returncode == 2
+    assert "at most microsecond precision" in result.stderr
+    assert not result.stdout
+
+
+def test_autonomous_verified_requires_product_revision_argument():
+    result = run_validator(
+        FIXTURE.parent,
+        "--require-state", "autonomous_verified",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
+    assert result.returncode == 2
+    assert "--product-revision is required" in result.stderr
+    assert not result.stdout
+
+
+def test_runtime_configuration_must_match_evaluated_product_revision(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "runtime-configuration":
+            doc["evidence"]["product_revision"] = "previous-revision"
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "credentialled"' in result.stdout
+    assert '"applied": false' in result.stdout
+
+
+def test_duplicate_run_id_in_binding_scope_is_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    duplicate = copy.deepcopy(next(doc for doc in docs if doc["kind"] == "run-evidence"))
+    duplicate["id"] = "run-example-duplicate"
+    docs.append(duplicate)
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "duplicate run_id" in result.stdout
+
+
+def test_run_finishing_before_it_started_is_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["started_at"] = "2026-01-01T00:21:00Z"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "finished before it started" in result.stdout
+
+
+def test_regression_survives_later_failure_until_same_probe_passes(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    infra = next(
+        doc for doc in docs
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "infrastructure"
+    )
+    revoked = copy.deepcopy(infra)
+    revoked["id"] = "probe-infra-revoked"
+    revoked["result"] = "revoked"
+    revoked["observed_at"] = "2026-01-01T00:01:00Z"
+    failed = copy.deepcopy(infra)
+    failed["id"] = "probe-infra-failed"
+    failed["result"] = "fail"
+    failed["observed_at"] = "2026-01-01T00:02:00Z"
+    other_pass = copy.deepcopy(infra)
+    other_pass["id"] = "probe-infra-other-pass"
+    other_pass["probe"]["name"] = "other-inventory-probe"
+    other_pass["observed_at"] = "2026-01-01T00:03:00Z"
+    docs.extend([revoked, failed, other_pass])
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "declared"' in result.stdout
+    assert "exact-live-inventory: revoked" in result.stdout
+
+
+def test_same_named_probe_pass_clears_regression_despite_intervening_failure(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    infra = next(
+        doc for doc in docs
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "infrastructure"
+    )
+    revoked = copy.deepcopy(infra)
+    revoked["id"] = "probe-infra-revoked"
+    revoked["result"] = "revoked"
+    revoked["observed_at"] = "2026-01-01T00:01:00Z"
+    failed = copy.deepcopy(infra)
+    failed["id"] = "probe-infra-failed"
+    failed["result"] = "fail"
+    failed["observed_at"] = "2026-01-01T00:02:00Z"
+    recovered = copy.deepcopy(infra)
+    recovered["id"] = "probe-infra-recovered"
+    recovered["observed_at"] = "2026-01-01T00:03:00Z"
+    docs.extend([revoked, failed, recovered])
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"regressions": []' in result.stdout
