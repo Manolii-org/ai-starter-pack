@@ -3295,6 +3295,16 @@ class AgentCheckTests(unittest.TestCase):
         item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/loop/dist"]}
         self.assertIsNone(runner.ready_identity(self.root, item))
 
+    def test_dependency_aliased_build_output_disables_readiness_identity(self):
+        runner = load("agent-check")
+        (self.root / "packages").mkdir()
+        installed = self.root / "node_modules/vendor"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "packages/alias").symlink_to("../node_modules/vendor", target_is_directory=True)
+        item = {"ready_paths": ["node_modules"], "ready_build_outputs": ["packages/alias/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)

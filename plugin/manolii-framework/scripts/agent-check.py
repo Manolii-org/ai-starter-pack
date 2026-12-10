@@ -1346,10 +1346,14 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         build_outputs = set()
         for output in item.get("ready_build_outputs", []):
             resolved = (root / output).resolve()
+            try:
+                relative_output = resolved.relative_to(root)
+            except ValueError:
+                return None
             # A symlink alias can collapse a workspace path into the installed
             # dependency tree; an exclusion inside that tree would silently
             # omit installed dependency bytes from the readiness hash.
-            if "node_modules" in resolved.parts:
+            if "node_modules" in relative_output.parts:
                 return None
             build_outputs.add(resolved)
     except (OSError, RuntimeError):
