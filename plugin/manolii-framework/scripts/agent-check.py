@@ -1325,6 +1325,23 @@ READY_IDENTITY_MAX_BYTES = 2_000_000_000
 READY_IDENTITY_CONTRACT = "agent-ready-content/v3"
 
 
+def output_contains_dependency_root(output: Path) -> bool:
+    """Conservatively detect dependency containers hidden inside generated output."""
+    try:
+        if not output.is_dir():
+            return False
+        entries = 0
+        for _current, dirnames, filenames in os.walk(output, followlinks=False):
+            entries += len(dirnames) + len(filenames)
+            if entries > READY_IDENTITY_MAX_ENTRIES:
+                return True
+            if "node_modules" in dirnames or "node_modules" in filenames:
+                return True
+    except OSError:
+        return True
+    return False
+
+
 def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str | None:
     """Bind owned dependency bytes, or return None to require fresh execution.
 
@@ -1351,13 +1368,16 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
             # Bind the containing dependency container, not a package target
             # inside it. A linked workspace package may legitimately resolve
             # back into the repository while its generated output is excluded.
-            container = Path(*parts[:parts.index("node_modules") + 1])
-            dependency_root = ready_path(root, str(container)).resolve()
-            try:
-                dependency_root.relative_to(root)
-            except ValueError:
-                return None
-            dependency_roots.append(dependency_root)
+            for index, part in enumerate(parts):
+                if part != "node_modules":
+                    continue
+                container = Path(*parts[:index + 1])
+                dependency_root = ready_path(root, str(container)).resolve()
+                try:
+                    dependency_root.relative_to(root)
+                except ValueError:
+                    return None
+                dependency_roots.append(dependency_root)
         build_outputs = set()
         for output in item.get("ready_build_outputs", []):
             resolved = (root / output).resolve()
@@ -1375,6 +1395,9 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                            for dependency_root in dependency_roots)):
                 return None
             build_outputs.add(resolved)
+        for output in build_outputs:
+            if output_contains_dependency_root(output):
+                return None
     except (OSError, RuntimeError, ValueError):
         return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}

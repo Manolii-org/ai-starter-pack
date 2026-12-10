@@ -33,7 +33,7 @@ Declare these public-safe documents in the owning private repository or control 
 
 The versioned JSON Schema is `schemas/autonomous-testing/autonomous-testing.v1.schema.json`. Public examples must use reserved invalid names such as `example.invalid` and fictional IDs.
 
-Timestamps use RFC3339 with at most microsecond precision. Runtime-configuration receipts record the deployed revision in `evidence.product_revision`; release-gate receipts record the consumed execution in `evidence.run_id`. A `run_id` must be unique within its capability binding, universe and environment, and run evidence cannot finish before it starts.
+Timestamps use RFC3339 with at most microsecond precision. Runtime-configuration receipts record the deployed revision in `evidence.product_revision`; release-gate receipts record the consumed execution in `evidence.run_id`. Without an explicit `--product-revision`, the validator uses the passing runtime-configuration receipt revision and withholds revision-bound stages when that evidence is absent or mismatched. A `run_id` must be unique within its capability binding, universe and environment, and run evidence cannot finish before it starts.
 
 ## Secret boundary
 
@@ -73,7 +73,8 @@ Use an installation mode that keeps the validator and schema together: either th
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations --format json
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations --require-state autonomous_verified --product-revision <exact-revision>
+PRODUCT_REVISION="exact-revision"  # set this to the exact deployed product revision
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations --require-state autonomous_verified --product-revision "${PRODUCT_REVISION}"
 ```
 
 When invoking from a canonical or mirrored framework checkout instead of a plugin installation, replace `${CLAUDE_PLUGIN_ROOT}` with the framework root (`registry/platform/framework` in a mirror), never the consumer checkout's `.` unless that checkout itself contains the intact framework `scripts/` and `schemas/` tree.

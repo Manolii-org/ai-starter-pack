@@ -90,6 +90,10 @@ AUDIO_SETUP_BUTTONS = [
     "button:has-text('Join with Computer Audio')",
     "button:has-text('Use computer audio')",
 ]
+TEAMS_CONTINUE_BROWSER_SELECTORS = [
+    "button:has-text('Continue on this browser')",
+    "a:has-text('Continue on this browser')",
+]
 
 
 class RunnerInputError(ValueError):
@@ -122,6 +126,11 @@ def valid_host(platform: str, url: str) -> bool:
     if platform == "meet":
         return host == "meet.google.com"
     return host == "zoom.us" or host.endswith(".zoom.us")
+
+
+def zoom_meeting_identity(url: str) -> str | None:
+    match = re.fullmatch(r"/[js]/(\d+)/?", urlsplit(url).path)
+    return match.group(1) if match else None
 
 
 def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -169,6 +178,11 @@ def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
         or not valid_host(platform, start_url)
     ):
         raise RunnerInputError("invalid_start_url")
+    if start_url is not None:
+        join_identity = zoom_meeting_identity(join_url)
+        start_identity = zoom_meeting_identity(start_url)
+        if join_identity is None or start_identity != join_identity:
+            raise RunnerInputError("invalid_start_url")
     return {**payload, "_start": start, "_end": end}
 
 
@@ -319,6 +333,8 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
         raise
     if time.time() >= end_timestamp:
         raise RuntimeError("meeting_window_expired")
+    if platform == "teams":
+        click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, end_timestamp)
     deadline = time.monotonic() + 180
     display_name = "Synthetic Test Participant"
     while (
@@ -326,6 +342,8 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
         and time.time() < end_timestamp
         and not page_closed(page)
     ):
+        if platform == "teams":
+            click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 250, end_timestamp)
         click_any(page, AUDIO_SETUP_BUTTONS, 250, end_timestamp)
         fill_any(page, JOIN_SELECTORS[platform], display_name, end_timestamp=end_timestamp)
         if click_any(page, JOIN_BUTTONS[platform], 500, end_timestamp):
