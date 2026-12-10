@@ -3401,7 +3401,6 @@ class AgentCheckTests(unittest.TestCase):
 
     def test_generated_output_scan_errors_disable_readiness_identity(self):
         (self.root / "packages/shared/dist").mkdir(parents=True)
-        item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/shared/dist"]}
         output = (self.root / "packages/shared/dist").resolve()
         runner = load("agent-check")
         scandir_mock = mock.Mock(side_effect=PermissionError("denied"))
