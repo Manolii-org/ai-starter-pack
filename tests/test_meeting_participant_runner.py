@@ -644,6 +644,8 @@ def test_meet_navigation_must_keep_the_same_meeting_code():
 def test_unverifiable_meeting_identity_is_rejected():
     for platform, url in (
         ("teams", "https://teams.microsoft.com/l/meetup-join/opaque"),
+        ("teams", "https://teams.microsoft.com/l/meetup-join/opaque?x=19%3Ameeting_alpha%40thread.v2"),
+        ("teams", "https://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/19%3Ameeting_beta%40thread.v2"),
         ("meet", "https://meet.google.com/"),
         ("zoom", "https://example.zoom.us/my/personal-room"),
     ):
@@ -653,3 +655,29 @@ def test_unverifiable_meeting_identity_is_rejected():
             assert str(exc) == "invalid_input"
         else:
             raise AssertionError(f"unverifiable {platform} meeting accepted")
+
+
+def test_teams_query_text_does_not_count_as_current_meeting_identity():
+    class Page:
+        url = "https://teams.microsoft.com/v2/?x=meeting_alpha@thread.v2"
+
+    parsed = runner.validate_payload(payload())
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("query-only Teams identity accepted")
+
+
+def test_downgrade_navigation_is_rejected():
+    class Page:
+        url = "http://teams.microsoft.com/l/meetup-join/19%3Ameeting_alpha%40thread.v2/0"
+
+    parsed = runner.validate_payload(payload())
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("HTTP downgrade accepted")

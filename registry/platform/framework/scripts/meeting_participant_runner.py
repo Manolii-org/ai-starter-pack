@@ -117,7 +117,7 @@ def valid_host(platform: str, url: str) -> bool:
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
-        if parts.username is not None or parts.password is not None:
+        if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None:
             return False
         parts.port
     except ValueError:
@@ -142,8 +142,10 @@ def meeting_identity(platform: str, url: str) -> str | None:
         match = re.fullmatch(r"/([a-z0-9-]+)/?", urlsplit(url).path)
         return match.group(1) if match else None
     if platform == "teams":
-        match = re.search(r"(meeting_[A-Za-z0-9_-]+@thread\.[A-Za-z0-9]+)", unquote(url))
-        return match.group(1) if match else None
+        parts = urlsplit(url)
+        subject = unquote(parts.path + "#" + parts.fragment)
+        matches = set(re.findall(r"meeting_[A-Za-z0-9_-]+@thread\.[A-Za-z0-9]+", subject))
+        return matches.pop() if len(matches) == 1 else None
     return None
 
 
