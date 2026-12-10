@@ -146,12 +146,6 @@
       "severity": "Medium"
     },
     {
-      "fingerprint": "620140e1f77ccdb8",
-      "ident": "excessive-permissions",
-      "path": ".github/workflows/release-tag.yml",
-      "severity": "High"
-    },
-    {
       "fingerprint": "517bed9cf470fc38",
       "ident": "artipacked",
       "path": ".github/workflows/secret-scan.yml",
