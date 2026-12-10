@@ -200,6 +200,17 @@ _exclude:
   - tests/test_codex_automation_receipts.py
   - tests/test_codex_automation_worker.py
   - tests/test_codex_automation_hosted.py
+  # Pack-only product docs and contract tests: they describe and test this
+  # repository (copier.yml, schemas/), which never renders into an instance.
+  - /SECURITY.md
+  - /CONTRIBUTING.md
+  - /docs/install-upgrade-rollback.md
+  - /docs/compatibility-policy.md
+  - /docs/support-boundaries.md
+  - /docs/telemetry.md
+  - /docs/platform-connection.md
+  - tests/test_ai_manifest_schema_minor.py
+  - tests/test_platform_connection_contract.py
   # Pack-only: consumers call these reusables by pinned SHA, never a local copy.
   - .github/workflows/codex-automation-request-reusable.yml
   - .github/workflows/codex-automation-worker-reusable.yml

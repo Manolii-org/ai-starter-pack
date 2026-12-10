@@ -14265,7 +14265,65 @@ def load_manifest(path: Path) -> dict:
             or len(surfaces) != len(set(surfaces))):
         sys.stderr.write("FAIL: surfaces must be unique supported manifest values\n")
         sys.exit(2)
+    problem = manifest_minor_problem(data)
+    if problem:
+        sys.stderr.write(f"FAIL: {problem}\n")
+        sys.exit(2)
     return data
+
+
+# Manifest schema semver: `version` is the MAJOR (1). `schema_version` names
+# the minor; absent means "1.0". Minor additions are optional, backward
+# compatible fields: every 1.0 manifest (e.g. the one rendered by pack 2.0.0)
+# stays valid unchanged. A field from a newer minor requires declaring that
+# minor, and an unknown minor fails closed instead of silently ignoring it.
+MANIFEST_SCHEMA_MINORS = ("1.0", "1.1")
+MANIFEST_1_1_FIELDS = ("channel", "profile", "extension_points", "platform_connection")
+MANIFEST_CHANNELS = ("edge", "stable")
+_MANIFEST_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_EXTENSION_POINT = re.compile(r"[a-z0-9][a-z0-9-]{0,63}(?:\.[a-z0-9][a-z0-9-]{0,63}){0,3}")
+
+
+def manifest_minor_problem(data: dict) -> str | None:
+    """Return why the manifest's minor-version fields are invalid, or None."""
+    minor = data.get("schema_version", "1.0")
+    if type(minor) is not str or minor not in MANIFEST_SCHEMA_MINORS:
+        return (f"unsupported manifest schema_version: {minor!r} "
+                f"(supported: {', '.join(MANIFEST_SCHEMA_MINORS)}; upgrade the pack)")
+    used = [key for key in MANIFEST_1_1_FIELDS if key in data]
+    if used and minor == "1.0":
+        return f"{', '.join(used)} require schema_version: \"1.1\""
+    channel = data.get("channel", "stable")
+    if channel not in MANIFEST_CHANNELS:
+        return f"channel must be one of {', '.join(MANIFEST_CHANNELS)}"
+    profile = data.get("profile")
+    if profile is not None and (type(profile) is not str or not _MANIFEST_SLUG.fullmatch(profile)):
+        return "profile must be a lowercase slug"
+    points = data.get("extension_points", [])
+    if (not isinstance(points, list) or len(points) != len(set(map(str, points)))
+            or not all(type(p) is str and _EXTENSION_POINT.fullmatch(p) for p in points)):
+        return "extension_points must be unique dotted lowercase identifiers"
+    connection = data.get("platform_connection")
+    if connection is not None:
+        if (not isinstance(connection, dict) or set(connection) - {"enabled", "features"}
+                or type(connection.get("enabled")) is not bool):
+            return "platform_connection must map a boolean 'enabled' (and optional 'features')"
+        features = connection.get("features", [])
+        if (not isinstance(features, list) or len(features) != len(set(map(str, features)))
+                or not all(type(f) is str and _MANIFEST_SLUG.fullmatch(f) for f in features)):
+            return "platform_connection.features must be unique lowercase slugs"
+    return None
+
+
+def manifest_channel(data: dict) -> str:
+    """Release channel the consumer follows; stable unless it opts into edge."""
+    return data.get("channel", "stable")
+
+
+def platform_connection_enabled(data: dict) -> bool:
+    """Optional Manolii platform connection: OFF unless explicitly enabled."""
+    connection = data.get("platform_connection")
+    return isinstance(connection, dict) and connection.get("enabled") is True
 
 
 def find_registry_root(path: Path) -> Path:
