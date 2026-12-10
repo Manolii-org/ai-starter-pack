@@ -34,7 +34,22 @@ AUTOMATION_ROLES = frozenset({"assessment", "triage", "critic", "judge", "implem
 
 
 class ProfileError(ValueError):
-    """Only fixed categories, never provider diagnostics or credentials."""
+    """Only fixed categories, never provider diagnostics or credentials.
+
+    ``str(exc)`` is always the bare category. ``detail`` optionally names which
+    capacity condition refused the run, from fixed keys and numeric window
+    figures only, so a ``blocked_quota`` outcome is diagnosable.
+    """
+
+    def __init__(self, reason, detail=None):
+        super().__init__(reason)
+        self.detail = detail if isinstance(detail, dict) else None
+
+
+REACHED_TYPES = frozenset({
+    "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+    "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached",
+})
 
 
 def valid(pattern, value):
@@ -387,10 +402,24 @@ def capacity(account, limits, assignment):
         # starts below that ceiling is bounded by max_requests/max_seconds, not
         # re-checked; keeping the balance untouched beyond that margin relies on
         # the owner's provider-side spend settings.
+        #
+        # Codex documents spendControlReached `null` as "unavailable", and the
+        # backend often omits it. That is not a reached limit: included usage is
+        # already backed by the explicit ordinaryUsageAllowed=true required
+        # above, and the usage windows below must still be under 80%. Treating
+        # null as reached refused every run once the account held a balance.
         if assignment.get("credit_balance_allowed") is not True:
             raise ProfileError("profile_funding_unverified")
-        if raw.get("spendControlReached") is not False or raw.get("rateLimitReachedType") is not None:
-            raise ProfileError("profile_capacity_exhausted")
+        spend = raw.get("spendControlReached")
+        if spend is not None and type(spend) is not bool:
+            raise ProfileError("profile_funding_unverified")
+        if spend is True:
+            raise ProfileError("profile_capacity_exhausted", {"condition": "spend_control_reached"})
+        reached = raw.get("rateLimitReachedType")
+        if reached is not None:
+            raise ProfileError("profile_capacity_exhausted", {
+                "condition": "rate_limit_reached",
+                "type": reached if reached in REACHED_TYPES else "unrecognised"})
     snapshot = {"observed_at": int(time.time()), "windows": {}}
     for key in ("primary", "secondary"):
         window = raw.get(key)
@@ -402,14 +431,15 @@ def capacity(account, limits, assignment):
             raise ProfileError("profile_capacity_unknown")
         used = window.get("usedPercent")
         reset = window.get("resetsAt")
-        if (
-            type(used) not in {int, float}
-            or not math.isfinite(used)
-            or not 0 <= used < 80
-            or type(reset) is not int
-            or reset <= int(time.time())
-        ):
-            raise ProfileError("profile_capacity_exhausted")
+        numeric = type(used) in {int, float} and math.isfinite(used)
+        if not numeric or not 0 <= used < 80:
+            raise ProfileError("profile_capacity_exhausted", {
+                "condition": "window_high" if numeric else "window_usage_unreadable", "window": key,
+                **({"used_percent": round(float(used), 1)} if numeric else {}),
+                **({"resets_at": reset} if type(reset) is int else {})})
+        if type(reset) is not int or reset <= int(time.time()):
+            raise ProfileError("profile_capacity_exhausted", {
+                "condition": "window_reset_invalid", "window": key, "used_percent": round(float(used), 1)})
         snapshot["windows"][key] = {"used_percent": used, "resets_at": reset}
     return snapshot
 
