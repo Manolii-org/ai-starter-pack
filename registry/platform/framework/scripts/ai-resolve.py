@@ -14321,7 +14321,7 @@ def manifest_channel(data: dict) -> str:
 
 
 def platform_connection_enabled(data: dict) -> bool:
-    """Optional Manolii platform connection: OFF unless explicitly enabled."""
+    """Optional hosted platform connection: OFF unless explicitly enabled."""
     connection = data.get("platform_connection")
     return isinstance(connection, dict) and connection.get("enabled") is True
 
