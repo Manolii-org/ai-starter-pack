@@ -1343,6 +1343,16 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     remaining_entries = READY_IDENTITY_MAX_ENTRIES
     remaining_bytes = READY_IDENTITY_MAX_BYTES
     try:
+        dependency_roots = []
+        for name in item.get("ready_paths", []):
+            if "node_modules" not in Path(name).parts:
+                continue
+            dependency_root = ready_path(root, name).resolve()
+            try:
+                dependency_root.relative_to(root)
+            except ValueError:
+                return None
+            dependency_roots.append(dependency_root)
         build_outputs = set()
         for output in item.get("ready_build_outputs", []):
             resolved = (root / output).resolve()
@@ -1352,11 +1362,15 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 return None
             # A symlink alias can collapse a workspace path into the installed
             # dependency tree; an exclusion inside that tree would silently
-            # omit installed dependency bytes from the readiness hash.
-            if "node_modules" in relative_output.parts:
+            # omit installed dependency bytes from the readiness hash. Compare
+            # physical roots as well as lexical names because node_modules may
+            # itself be a link to another in-repository directory.
+            if ("node_modules" in relative_output.parts
+                    or any(resolved.is_relative_to(dependency_root)
+                           for dependency_root in dependency_roots)):
                 return None
             build_outputs.add(resolved)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()

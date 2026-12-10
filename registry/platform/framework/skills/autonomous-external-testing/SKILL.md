@@ -74,11 +74,13 @@ python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/
 python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations --require-state autonomous_verified
 ```
 
-In this pack's own checkout the deterministic conformance command is:
+The deterministic synthetic fixture set ships only in the upstream canonical `ai-starter-pack` checkout. From that upstream checkout, the conformance command is:
 
 ```bash
 python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testing --require-state release_gated --product-revision example-revision --reference-time 2026-01-01T01:00:00Z
 ```
+
+Do not run that fixture command from a private registry mirror: the mirror contains the validator at `registry/platform/framework/scripts/` but not the upstream test fixtures. In a mirror checkout, point the validator at that universe's own approved declaration directory instead.
 
 Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`. Requiring `release_gated` also requires `--product-revision` so stale evidence from another product revision cannot qualify the release. Use `--reference-time` only for deterministic fixture validation, not real release gates.
 

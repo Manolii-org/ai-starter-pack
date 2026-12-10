@@ -235,7 +235,7 @@ def test_early_page_close_is_attendance_failure_not_pass():
             return True
 
     monkeypatch_join = runner.join_meeting
-    runner.join_meeting = lambda page, value: None
+    runner.join_meeting = lambda page, value, end_timestamp: None
     try:
         try:
             runner.attend_meeting(ClosedPage(), parsed)
@@ -259,7 +259,7 @@ def test_failed_leave_is_not_reported_as_success(monkeypatch):
         def wait_for_timeout(self, milliseconds):
             return None
 
-    monkeypatch.setattr(runner, "join_meeting", lambda page, value: None)
+    monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
     monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
     try:
         runner.attend_meeting(OpenPage(), parsed)
@@ -267,3 +267,86 @@ def test_failed_leave_is_not_reported_as_success(monkeypatch):
         assert str(exc) == "leave_incomplete"
     else:
         raise AssertionError("failed leave reported success")
+
+
+def test_join_confirmation_after_end_is_expired(monkeypatch):
+    value = payload()
+    end = datetime.now(UTC).timestamp() + 10
+
+    class Locator:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        def is_visible(self, timeout=0):
+            return True
+
+        def click(self, timeout=0):
+            return None
+
+        def fill(self, value, timeout=0):
+            return None
+
+    class Mouse:
+        def move(self, x, y):
+            return None
+
+    class Page:
+        mouse = Mouse()
+
+        def is_closed(self):
+            return False
+
+        def goto(self, *args, **kwargs):
+            return None
+
+        def locator(self, selector):
+            return Locator()
+
+        def wait_for_timeout(self, milliseconds):
+            return None
+
+    times = iter([end - 1, end + 1])
+    monkeypatch.setattr(runner.time, "time", lambda: next(times))
+    try:
+        runner.join_meeting(Page(), value, end)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_window_expired"
+    else:
+        raise AssertionError("join confirmation at/after end reported success")
+
+
+def test_close_during_final_wait_is_attendance_incomplete(monkeypatch):
+    parsed = validate_payload(payload())
+    now = [parsed["_end"].timestamp() - 2]
+
+    class ClosingPage:
+        def __init__(self):
+            self.closed = False
+            self.callbacks = []
+
+        def on(self, event, callback):
+            self.callbacks.append(callback)
+
+        def is_closed(self):
+            return self.closed
+
+        def locator(self, selector):
+            raise AssertionError("no matching control")
+
+        def wait_for_timeout(self, milliseconds):
+            for callback in self.callbacks:
+                callback(self)
+            self.closed = True
+            now[0] = parsed["_end"].timestamp() + 1
+
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
+    try:
+        runner.attend_meeting(ClosingPage(), parsed)
+    except RuntimeError as exc:
+        assert str(exc) == "attendance_incomplete"
+    else:
+        raise AssertionError("pre-end close during final wait reported success")
