@@ -712,7 +712,7 @@ def private_cache_key(root: Path) -> bytes:
     """Create one ignored private key without exposing inherited secret values."""
     require_source_scope(root)
     path = inside(root, f"{STATE}/environment.key")
-    if subprocess.run(["git", "check-ignore", "-q", str(path.relative_to(root))],
+    if subprocess.run([*EVIDENCE_GIT, "check-ignore", "-q", str(path.relative_to(root))],
                       cwd=root, env=git_environment(), timeout=GIT_TIMEOUT).returncode:
         raise ValueError(f"ignore {STATE}/environment.key before executing")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2009,7 +2009,7 @@ def main(argv=None) -> int:
         require_lock_owner = checkout.require_owner
         # Receipts must be ignored even before first use; never commit local
         # evidence or accidentally add it to its own cache fingerprint.
-        if subprocess.run(["git", "check-ignore", "-q", f"{STATE}/receipt.json"],
+        if subprocess.run([*EVIDENCE_GIT, "check-ignore", "-q", f"{STATE}/receipt.json"],
                           cwd=root, env=git_environment(), timeout=GIT_TIMEOUT).returncode:
             raise ValueError(f"ignore {STATE}/ in .gitignore before executing")
         key = private_cache_key(root)
@@ -2025,7 +2025,7 @@ def main(argv=None) -> int:
         # setup/reuse. A later scan may compare it, never replace this baseline.
         ready_identities: dict[str, str | None] = {}
         setup_input_digests: dict[str, EnvironmentIdentity] = {}
-        results.append(execute(root, {"id": "diff-check", "commands": [["git", "diff", "--check", plan["base"]]]}, inherited))
+        results.append(execute(root, {"id": "diff-check", "commands": [[*EVIDENCE_GIT, "diff", "--check", plan["base"]]]}, inherited))
         for environment in plan["environments"]:
             env_digest = environment_digest(root, environment, tools, key, inherited, plan=plan)
             cache_reusable = cache_reusable and env_digest.reusable

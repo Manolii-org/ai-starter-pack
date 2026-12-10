@@ -242,11 +242,37 @@ class AgentCheckTests(unittest.TestCase):
     def test_evidence_snapshot_does_not_call_filesystem_watcher(self):
         marker = self.root / ".git/fsmonitor-invoked"
         hook = self.root / ".git/fsmonitor-hook"
-        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nprintf 'fixture-clock\\0'\n")
+        variable = "AGENT_CHECK_TEST_FSMONITOR"
+        token = "evidence-snapshot"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"${variable}\" = {shlex.quote(token)} ]; then touch {shlex.quote(str(marker))}; fi\n"
+            "printf 'fixture-clock\\0'\n"
+        )
         hook.chmod(0o755)
         self.git("config", "core.fsmonitor", str(hook))
         self.git("config", "core.fsmonitorHookVersion", "2")
-        load("agent-check").snapshot(self.root)
+        marker.unlink(missing_ok=True)
+        with mock.patch.dict(os.environ, {variable: token}):
+            load("agent-check").snapshot(self.root)
+        self.assertFalse(marker.exists())
+
+    def test_validation_execution_does_not_call_filesystem_watcher(self):
+        marker = self.root / ".git/fsmonitor-invoked"
+        hook = self.root / ".git/fsmonitor-hook"
+        variable = "AGENT_CHECK_TEST_FSMONITOR"
+        token = "validation-execution"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"${variable}\" = {shlex.quote(token)} ]; then touch {shlex.quote(str(marker))}; fi\n"
+            "printf 'fixture-clock\\0'\n"
+        )
+        hook.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(hook))
+        self.git("config", "core.fsmonitorHookVersion", "2")
+        marker.unlink(missing_ok=True)
+        env = {**load("agent-check").git_environment(), variable: token}
+        self.run_check(env=env)
         self.assertFalse(marker.exists())
 
     def test_relaxed_stat_hints_cannot_hide_same_size_failing_bytes(self):
