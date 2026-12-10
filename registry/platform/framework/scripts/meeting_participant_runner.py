@@ -300,11 +300,18 @@ def page_closed(page: Any) -> bool:
 def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> None:
     platform = payload["platform"]
     url = payload.get("start_url") or payload["join_url"]
-    page.goto(
-        url,
-        wait_until="domcontentloaded",
-        timeout=meeting_window_timeout(60000, end_timestamp),
-    )
+    try:
+        page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=meeting_window_timeout(60000, end_timestamp),
+        )
+    except TimeoutError:
+        # If navigation timed out because the meeting window has elapsed,
+        # surface that as the cause rather than a generic join_timeout.
+        if time.time() >= end_timestamp:
+            raise RuntimeError("meeting_window_expired")
+        raise
     if time.time() >= end_timestamp:
         raise RuntimeError("meeting_window_expired")
     deadline = time.monotonic() + 180
@@ -369,7 +376,14 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
     while time.time() < end.timestamp():
         if page_closed(page):
             raise RuntimeError("attendance_incomplete")
-        if click_any(page, ADMIT_SELECTORS, 300, end.timestamp()):
+        try:
+            clicked = click_any(page, ADMIT_SELECTORS, 300, end.timestamp())
+        except MeetingWindowExpired:
+            # Admission-time expiry is scheduled attendance completion; fall
+            # through to the leave and closure checks below instead of making
+            # main() report a failed run.
+            break
+        if clicked:
             admissions += 1
         remaining_ms = max(1, int((end.timestamp() - time.time()) * 1000))
         page.wait_for_timeout(min(5000, remaining_ms))

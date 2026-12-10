@@ -1379,7 +1379,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
-    discovered_dependency_roots: list[Path] = []
+    discovered_dependency_roots: set[Path] = set()
     missing_paths: list[Path] = []
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -1439,8 +1439,8 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 row = [relative, "link", link, "dir", stat.S_IMODE(target.st_mode), target.st_ino] if link is not None else [
                     relative, "dir", stat.S_IMODE(target.st_mode), target.st_ino]
                 directory_states[relative] = (state(target), state(details), resolved)
-                if Path(relative).name == "node_modules" and resolved not in discovered_dependency_roots:
-                    discovered_dependency_roots.append(resolved)
+                if Path(relative).name == "node_modules":
+                    discovered_dependency_roots.add(resolved)
             elif stat.S_ISREG(target.st_mode):
                 if target.st_size > remaining_bytes:
                     return False
