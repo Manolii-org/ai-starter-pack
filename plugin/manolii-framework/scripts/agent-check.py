@@ -1669,10 +1669,11 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         # unrelated stale output cannot disqualify an otherwise exact identity.
         # Parent outputs already cover nested outputs, and one shared entry
         # budget bounds the total post-walk scan rather than each output alone.
+        # Walk each output's own ancestors instead of comparing it against every
+        # other output, which scales as O(n * depth) rather than O(n^2).
         scan_outputs = {
             output for output in reached_build_outputs
-            if not any(output != parent and output.is_relative_to(parent)
-                       for parent in reached_build_outputs)
+            if not any(parent in reached_build_outputs for parent in output.parents)
         }
         for output in scan_outputs:
             if output_contains_dependency_root(root, output, entries_budget=scan_budget):

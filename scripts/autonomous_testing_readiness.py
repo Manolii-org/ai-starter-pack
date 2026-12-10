@@ -259,6 +259,15 @@ def declaration_shape_errors(value: Any) -> list[tuple[str, str]]:
             else:
                 for index, child in enumerate(current):
                     stack.append((child, (*path, str(index)), next_ancestors))
+        elif isinstance(current, int) and not isinstance(current, bool):
+            # Avoid an uncaught ValueError when the canonical JSON encoder
+            # serialises a declaration for the fixture hash; Python's
+            # int-to-decimal conversion refuses integers whose digit count
+            # exceeds sys.get_int_max_str_digits().
+            try:
+                str(current)
+            except ValueError:
+                errors.append((display_path, "integer exceeds canonical serialization limit"))
         elif isinstance(current, float) and not math.isfinite(current):
             errors.append((display_path, "non-finite numbers are forbidden"))
         elif current is not None and not isinstance(current, (str, int, float, bool)):
