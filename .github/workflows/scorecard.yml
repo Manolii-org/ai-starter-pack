@@ -1,0 +1,45 @@
+name: OpenSSF Scorecard
+# Supply-chain posture for this PUBLIC repo. Results go to code scanning
+# (Security → Code scanning) and to the public Scorecard API. Read-only for
+# repository contents; the only write scope is security-events for the SARIF
+# upload and id-token for the signed public result.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: scorecard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    # Scorecard publishes results only for the default branch of the
+    # canonical public repo; forks and copies skip.
+    if: ${{ github.repository == 'Manolii-org/ai-starter-pack' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: true
+      - uses: github/codeql-action/upload-sarif@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard
