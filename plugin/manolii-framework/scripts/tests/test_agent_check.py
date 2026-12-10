@@ -3466,6 +3466,26 @@ class AgentCheckTests(unittest.TestCase):
         self.assertFalse(runner.output_contains_dependency_root(self.root, first, entries_budget=budget))
         self.assertTrue(runner.output_contains_dependency_root(self.root, second, entries_budget=budget))
 
+    def test_generated_output_scan_rejects_hardlinked_files(self):
+        runner = load("agent-check")
+        source = self.root / "node_modules/pkg/index.js"
+        source.parent.mkdir(parents=True)
+        source.write_text("installed dependency")
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        os.link(source, output / "bundle.js")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
+    def test_generated_output_scan_rejects_hardlinked_output_file(self):
+        runner = load("agent-check")
+        source = self.root / "node_modules/pkg/index.js"
+        source.parent.mkdir(parents=True)
+        source.write_text("installed dependency")
+        output = self.root / "packages/shared/bundle.js"
+        output.parent.mkdir(parents=True)
+        os.link(source, output)
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
     def test_generated_output_scan_errors_disable_readiness_identity(self):
         (self.root / "packages/shared/dist").mkdir(parents=True)
         output = (self.root / "packages/shared/dist").resolve()

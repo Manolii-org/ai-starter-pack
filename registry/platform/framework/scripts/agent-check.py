@@ -1368,8 +1368,10 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
         finally:
             os.close(current)
         details = os.fstat(output_fd)
+        if stat.S_ISREG(details.st_mode):
+            return details.st_nlink != 1
         if not stat.S_ISDIR(details.st_mode):
-            return False
+            return True
         frames.append({"fd": output_fd, "children": None, "index": 0})
         output_fd = -1
         if entries_budget is None:
@@ -1394,10 +1396,13 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
                         if entries_budget[0] < 0 or entry.name == "node_modules":
                             return True
                         try:
-                            if entry.is_symlink():
+                            entry_details = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(entry_details.st_mode):
                                 return True
-                            if entry.is_dir(follow_symlinks=False):
+                            if stat.S_ISDIR(entry_details.st_mode):
                                 children.append(entry.name)
+                            elif not stat.S_ISREG(entry_details.st_mode) or entry_details.st_nlink != 1:
+                                return True
                         except OSError:
                             return True
                 frame["children"] = children
