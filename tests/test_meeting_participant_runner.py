@@ -260,7 +260,7 @@ def test_failed_leave_is_not_reported_as_success(monkeypatch):
             return None
 
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None: False)
     try:
         runner.attend_meeting(OpenPage(), parsed)
     except RuntimeError as exc:
@@ -343,10 +343,51 @@ def test_close_during_final_wait_is_attendance_incomplete(monkeypatch):
 
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout: False)
+    monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None: False)
     try:
         runner.attend_meeting(ClosingPage(), parsed)
     except RuntimeError as exc:
         assert str(exc) == "attendance_incomplete"
     else:
         raise AssertionError("pre-end close during final wait reported success")
+
+
+def test_browser_action_timeouts_are_bounded_by_meeting_window(monkeypatch):
+    end = datetime.now(UTC).timestamp() + 0.2
+    monkeypatch.setattr(runner.time, "time", lambda: end - 0.2)
+    clicks = []
+
+    class Locator:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        def is_visible(self, timeout=0):
+            return True
+
+        def click(self, timeout=0):
+            clicks.append(timeout)
+
+    class Page:
+        def locator(self, selector):
+            return Locator()
+
+    assert runner.click_any(Page(), ["button"], 5000, end) is True
+    assert clicks and clicks[0] <= 200
+
+
+def test_no_browser_action_is_dispatched_after_meeting_window(monkeypatch):
+    end = datetime.now(UTC).timestamp() - 0.1
+    monkeypatch.setattr(runner.time, "time", lambda: end + 0.1)
+
+    class Page:
+        def locator(self, selector):
+            raise AssertionError("browser action dispatched after meeting end")
+
+    try:
+        runner.click_any(Page(), ["button"], 100, end)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_window_expired"
+    else:
+        raise AssertionError("browser action dispatched after meeting end")

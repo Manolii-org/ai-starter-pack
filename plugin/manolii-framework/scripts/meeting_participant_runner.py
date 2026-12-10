@@ -228,25 +228,63 @@ def write_tone_wav(path: Path, seconds: int = 45) -> None:
         output.writeframes(bytes(frames))
 
 
-def click_any(page: Any, selectors: list[str], timeout_ms: int = 1500) -> bool:
+class MeetingWindowExpired(RuntimeError):
+    pass
+
+
+def meeting_window_timeout(timeout_ms: int, end_timestamp: float) -> int:
+    remaining_ms = int((end_timestamp - time.time()) * 1000)
+    if remaining_ms <= 0:
+        raise MeetingWindowExpired("meeting_window_expired")
+    return max(1, min(timeout_ms, remaining_ms))
+
+
+def click_any(
+    page: Any,
+    selectors: list[str],
+    timeout_ms: int = 1500,
+    end_timestamp: float | None = None,
+) -> bool:
     for selector in selectors:
+        effective_timeout = (
+            meeting_window_timeout(timeout_ms, end_timestamp)
+            if end_timestamp is not None else timeout_ms
+        )
         try:
             locator = page.locator(selector).first
-            if locator.is_visible(timeout=timeout_ms):
-                locator.click(timeout=timeout_ms)
+            if locator.is_visible(timeout=effective_timeout):
+                if end_timestamp is not None:
+                    effective_timeout = meeting_window_timeout(timeout_ms, end_timestamp)
+                locator.click(timeout=effective_timeout)
                 return True
+        except MeetingWindowExpired:
+            raise
         except Exception:
             continue
     return False
 
 
-def fill_any(page: Any, selectors: list[str], value: str) -> bool:
+def fill_any(
+    page: Any,
+    selectors: list[str],
+    value: str,
+    timeout_ms: int = 1500,
+    end_timestamp: float | None = None,
+) -> bool:
     for selector in selectors:
+        effective_timeout = (
+            meeting_window_timeout(timeout_ms, end_timestamp)
+            if end_timestamp is not None else timeout_ms
+        )
         try:
             locator = page.locator(selector).first
-            if locator.is_visible(timeout=1500):
-                locator.fill(value, timeout=1500)
+            if locator.is_visible(timeout=effective_timeout):
+                if end_timestamp is not None:
+                    effective_timeout = meeting_window_timeout(timeout_ms, end_timestamp)
+                locator.fill(value, timeout=effective_timeout)
                 return True
+        except MeetingWindowExpired:
+            raise
         except Exception:
             continue
     return False
@@ -262,32 +300,50 @@ def page_closed(page: Any) -> bool:
 def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> None:
     platform = payload["platform"]
     url = payload.get("start_url") or payload["join_url"]
-    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    page.goto(
+        url,
+        wait_until="domcontentloaded",
+        timeout=meeting_window_timeout(60000, end_timestamp),
+    )
     if time.time() >= end_timestamp:
         raise RuntimeError("meeting_window_expired")
     deadline = time.monotonic() + 180
     display_name = "Synthetic Test Participant"
-    while time.monotonic() < deadline and not page_closed(page):
-        click_any(page, AUDIO_SETUP_BUTTONS, 250)
-        fill_any(page, JOIN_SELECTORS[platform], display_name)
-        if click_any(page, JOIN_BUTTONS[platform], 500):
+    while (
+        time.monotonic() < deadline
+        and time.time() < end_timestamp
+        and not page_closed(page)
+    ):
+        click_any(page, AUDIO_SETUP_BUTTONS, 250, end_timestamp)
+        fill_any(page, JOIN_SELECTORS[platform], display_name, end_timestamp=end_timestamp)
+        if click_any(page, JOIN_BUTTONS[platform], 500, end_timestamp):
             confirm_deadline = time.monotonic() + (90 if platform == "zoom" else 45)
-            while time.monotonic() < confirm_deadline and not page_closed(page):
+            while (
+                time.monotonic() < confirm_deadline
+                and time.time() < end_timestamp
+                and not page_closed(page)
+            ):
                 try:
                     page.mouse.move(640, 720)
                 except Exception:
                     pass
-                click_any(page, AUDIO_SETUP_BUTTONS, 300)
+                click_any(page, AUDIO_SETUP_BUTTONS, 300, end_timestamp)
                 if any(
-                    page.locator(selector).first.is_visible(timeout=100)
+                    page.locator(selector).first.is_visible(
+                        timeout=meeting_window_timeout(100, end_timestamp)
+                    )
                     for selector in LEAVE_SELECTORS
                 ):
                     if time.time() >= end_timestamp:
                         raise RuntimeError("meeting_window_expired")
                     return
-                page.wait_for_timeout(1000)
+                page.wait_for_timeout(meeting_window_timeout(1000, end_timestamp))
+            if time.time() >= end_timestamp:
+                raise RuntimeError("meeting_window_expired")
             raise TimeoutError("join_confirmation_timeout")
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(meeting_window_timeout(1000, end_timestamp))
+    if time.time() >= end_timestamp:
+        raise RuntimeError("meeting_window_expired")
     raise TimeoutError("join_timeout")
 
 
@@ -313,7 +369,7 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
     while time.time() < end.timestamp():
         if page_closed(page):
             raise RuntimeError("attendance_incomplete")
-        if click_any(page, ADMIT_SELECTORS, 300):
+        if click_any(page, ADMIT_SELECTORS, 300, end.timestamp()):
             admissions += 1
         remaining_ms = max(1, int((end.timestamp() - time.time()) * 1000))
         page.wait_for_timeout(min(5000, remaining_ms))

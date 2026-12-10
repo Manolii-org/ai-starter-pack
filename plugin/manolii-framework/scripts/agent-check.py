@@ -1379,6 +1379,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
+    discovered_dependency_roots: list[Path] = []
     missing_paths: list[Path] = []
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -1438,6 +1439,8 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 row = [relative, "link", link, "dir", stat.S_IMODE(target.st_mode), target.st_ino] if link is not None else [
                     relative, "dir", stat.S_IMODE(target.st_mode), target.st_ino]
                 directory_states[relative] = (state(target), state(details), resolved)
+                if Path(relative).name == "node_modules" and resolved not in discovered_dependency_roots:
+                    discovered_dependency_roots.append(resolved)
             elif stat.S_ISREG(target.st_mode):
                 if target.st_size > remaining_bytes:
                     return False
@@ -1528,6 +1531,16 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                         children.append((full, relative, None, None, None))
                 stack.extend(reversed(children))
         if state(root.lstat())[:3] != root_identity or any(os.path.lexists(path) for path in missing_paths):
+            return None
+        # A linked workspace can expose a nested dependency container that is
+        # not named in ready_paths. If a declared build-output exclusion
+        # resolves inside any dependency container reached during the walk,
+        # that exclusion could omit installed dependency bytes; decline reuse.
+        if any(
+            output.is_relative_to(dependency_root)
+            for output in build_outputs
+            for dependency_root in discovered_dependency_roots
+        ):
             return None
         return digest.hexdigest()
     except SourceScopeError:

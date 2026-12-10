@@ -47,6 +47,13 @@ if yaml is not None:
         for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
     }
 
+    def construct_timestamp_as_scalar(loader, node):
+        return loader.construct_scalar(node)
+
+    DeclarationLoader.add_constructor(
+        "tag:yaml.org,2002:timestamp", construct_timestamp_as_scalar
+    )
+
 try:
     import jsonschema
 except ImportError:  # pragma: no cover - environment dependent
@@ -83,7 +90,7 @@ FORBIDDEN_EXACT_KEYS = {
 ALLOWED_METADATA_SUFFIXES = ("_name", "_ref", "_id", "_ids", "_store", "_type", "_policy")
 ALLOWED_SECRET_REF_KEYS = {"store", "name", "version"}
 PARSE_ERRORS = (json.JSONDecodeError,) + ((yaml.YAMLError,) if yaml is not None else ())
-RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
+RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
 KIND_BRANCHES = {
     "fixture-identity": 0,
     "connector-grant": 1,
@@ -384,6 +391,7 @@ def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[s
                 errors.append(f"{matrix.get('__source')}: duplicate scenario matrix cell id {cell_id}")
             cell_ids.add(cell_id)
 
+    run_ids: dict[tuple[str, str, str, str], str] = {}
     for evidence in indexed.get("run-evidence", {}).values():
         binding_id = evidence.get("binding_ref")
         matrix_id = evidence.get("matrix_ref")
@@ -391,6 +399,23 @@ def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[s
             errors.append(f"{evidence.get('__source')}: unknown capability binding {binding_id}")
         if matrix_id not in matrices:
             errors.append(f"{evidence.get('__source')}: unknown scenario matrix {matrix_id}")
+        started = parse_time(str(evidence.get("started_at", "")))
+        finished = parse_time(str(evidence.get("finished_at", "")))
+        if started > finished:
+            errors.append(f"{evidence.get('__source')}: run evidence finished before it started")
+        scope = (
+            str(binding_id),
+            str(evidence.get("universe")),
+            str(evidence.get("environment")),
+            str(evidence.get("run_id")),
+        )
+        if all(scope) and scope in run_ids:
+            errors.append(
+                f"{evidence.get('__source')}: duplicate run_id {evidence.get('run_id')} "
+                f"for capability binding {binding_id}; first declared in {run_ids[scope]}"
+            )
+        else:
+            run_ids[scope] = str(evidence.get("__source"))
         run_cell_ids: set[str] = set()
         for cell in evidence.get("cells", []):
             cell_id = cell.get("id")
@@ -441,9 +466,15 @@ def probe_passed(
     probe_name: str | None = None,
     universe: str | None = None,
     environment: str | None = None,
+    expected_product_revision: str | None = None,
 ) -> bool:
     latest = latest_probe(probes, subject_kind, subject_id, probe_class, probe_name, universe, environment)
-    return bool(latest and latest.get("result") == "pass")
+    if not latest or latest.get("result") != "pass":
+        return False
+    if expected_product_revision is not None:
+        evidence = latest.get("evidence") or {}
+        return evidence.get("product_revision") == expected_product_revision
+    return True
 
 
 def probe_regression_details(
@@ -471,11 +502,21 @@ def probe_regression_details(
             continue
         seen.setdefault(key, []).append(probe)
     for (kind, subject_id, probe_class, probe_name), candidates in seen.items():
-        probe = select_latest(candidates, "observed_at")
-        if probe is None:
+        regression_candidates = [
+            probe for probe in candidates
+            if probe.get("result") in REGRESSION_RESULTS
+        ]
+        regression = select_latest(regression_candidates, "observed_at")
+        if regression is None:
             continue
-        result = probe.get("result")
-        if result in REGRESSION_RESULTS:
+        regression_time = parse_time(str(regression.get("observed_at", "")))
+        recovered = any(
+            probe.get("result") == "pass"
+            and parse_time(str(probe.get("observed_at", ""))) > regression_time
+            for probe in candidates
+        )
+        if not recovered:
+            result = regression.get("result")
             regressions.append((probe_class, f"{kind}/{subject_id}/{probe_class}/{probe_name}: {result}"))
     return regressions
 
@@ -612,7 +653,8 @@ def binding_maturity(
             for grant_id in grant_ids
         ),
         "applied": probe_passed(
-            probes, "capability-binding", binding_id, "runtime-configuration", None, universe, environment
+            probes, "capability-binding", binding_id, "runtime-configuration", None, universe, environment,
+            expected_product_revision,
         ),
         "probe_passing": all(
             probe_passed(
@@ -794,9 +836,11 @@ def main() -> int:
 
     if not math.isfinite(args.release_evidence_max_age_hours) or args.release_evidence_max_age_hours <= 0:
         parser.error("--release-evidence-max-age-hours must be a finite positive number")
-    if args.require_state == "release_gated" and not args.product_revision:
-        parser.error("--product-revision is required when --require-state release_gated")
+    if args.require_state in {"autonomous_verified", "release_gated"} and not args.product_revision:
+        parser.error(f"--product-revision is required when --require-state {args.require_state}")
     if args.reference_time:
+        if not RFC3339_DATETIME.fullmatch(args.reference_time):
+            parser.error("--reference-time must be an RFC3339 timestamp with at most microsecond precision")
         try:
             reference_time = datetime.fromisoformat(args.reference_time)
         except ValueError:

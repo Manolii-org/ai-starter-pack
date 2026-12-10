@@ -3329,6 +3329,24 @@ class AgentCheckTests(unittest.TestCase):
         }
         self.assertIsNotNone(runner.ready_identity(self.root, item))
 
+    def test_nested_dependency_container_blocks_aliased_build_output_exclusion(self):
+        runner = load("agent-check")
+        workspace = self.root / "packages/shared"
+        workspace.mkdir(parents=True)
+        (workspace / "index.js").write_text("workspace source")
+        dependency_store = self.root / "deps/vendor/dist"
+        dependency_store.mkdir(parents=True)
+        (dependency_store / "index.js").write_text("installed dependency")
+        (workspace / "node_modules").symlink_to("../../deps", target_is_directory=True)
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules/shared").symlink_to("../packages/shared", target_is_directory=True)
+        (self.root / "packages/alias").symlink_to("../deps/vendor", target_is_directory=True)
+        item = {
+            "ready_paths": ["node_modules"],
+            "ready_build_outputs": ["packages/alias/dist"],
+        }
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)

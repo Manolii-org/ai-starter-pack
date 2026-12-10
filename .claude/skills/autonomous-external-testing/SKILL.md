@@ -33,6 +33,8 @@ Declare these public-safe documents in the owning private repository or control 
 
 The versioned JSON Schema is `schemas/autonomous-testing/autonomous-testing.v1.schema.json`. Public examples must use reserved invalid names such as `example.invalid` and fictional IDs.
 
+Timestamps use RFC3339 with at most microsecond precision. Runtime-configuration receipts record the deployed revision in `evidence.product_revision`; release-gate receipts record the consumed execution in `evidence.run_id`. A `run_id` must be unique within its capability binding, universe and environment, and run evidence cannot finish before it starts.
+
 ## Secret boundary
 
 Never write credential values into declarations, evidence, prompts, commits, tickets or logs. Use only:
@@ -66,13 +68,15 @@ Promote a capability only through observed evidence:
 
 Local validation requires Python 3.11 or newer, PyYAML for YAML documents, and `jsonschema` for schema validation. Installing PyYAML alone does not enable schema checks.
 
-From a consumer checkout that has this framework installed:
+Use an installation mode that keeps the validator and schema together: either the marketplace plugin installation that provides `CLAUDE_PLUGIN_ROOT`, or an intact framework checkout containing both `scripts/` and `schemas/`. The registry resolver's component materialisation does not install those validator paths. From that intact framework root, point the validator at the consumer's approved declaration directory:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations
-python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations --format json
-python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/autonomous_testing_readiness.py" path/to/declarations --require-state autonomous_verified
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations --format json
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/autonomous_testing_readiness.py" path/to/declarations --require-state autonomous_verified --product-revision <exact-revision>
 ```
+
+When invoking from a canonical or mirrored framework checkout instead of a plugin installation, replace `${CLAUDE_PLUGIN_ROOT}` with the framework root (`registry/platform/framework` in a mirror), never the consumer checkout's `.` unless that checkout itself contains the intact framework `scripts/` and `schemas/` tree.
 
 The deterministic synthetic fixture set ships only in the upstream canonical `ai-starter-pack` checkout. From that upstream checkout, the conformance command is:
 
@@ -82,7 +86,7 @@ python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testin
 
 Do not run that fixture command from a private registry mirror: the mirror contains the validator at `registry/platform/framework/scripts/` but not the upstream test fixtures. In a mirror checkout, point the validator at that universe's own approved declaration directory instead.
 
-Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`. Requiring `release_gated` also requires `--product-revision` so stale evidence from another product revision cannot qualify the release. Use `--reference-time` only for deterministic fixture validation, not real release gates.
+Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`. Requiring `autonomous_verified` or `release_gated` also requires `--product-revision` so stale evidence from another product revision cannot qualify the assertion. Use `--reference-time` only for deterministic fixture validation, not real release gates.
 
 Use `--require-state` in CI/release lanes only when the target environment is expected to have reached that state. A newly declared integration should honestly report `designed` or `declared`; do not fabricate probes.
 

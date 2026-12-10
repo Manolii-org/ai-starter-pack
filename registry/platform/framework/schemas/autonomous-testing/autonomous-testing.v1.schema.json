@@ -777,6 +777,10 @@
             },
             "run_id": {
               "type": "string"
+            },
+            "product_revision": {
+              "type": "string",
+              "description": "Exact deployed product revision bound to a runtime-configuration receipt."
             }
           }
         }

@@ -134,6 +134,8 @@
     name: exact-revision-config
   result: pass
   observed_at: "2026-01-01T00:02:00Z"
+  evidence:
+    product_revision: example-revision
 
 - kind: probe-receipt
   id: probe-vendor-positive-pass
