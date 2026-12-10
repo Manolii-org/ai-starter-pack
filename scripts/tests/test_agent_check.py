@@ -746,8 +746,12 @@ class AgentCheckTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         replacement = self.git("rev-parse", "HEAD").decode().strip()
         (self.root / "module").rmdir()
-        self.git("update-index", "--skip-worktree", "module")
+        # Apply --skip-worktree after --cacheinfo so the flag survives:
+        # update-index --cacheinfo replaces the index entry wholesale and
+        # would otherwise clear the skip-worktree bit set on the prior entry.
         self.git("update-index", "--cacheinfo", "160000," + replacement + ",module")
+        self.git("update-index", "--skip-worktree", "module")
+        self.assertTrue(self.git("ls-files", "-t", "module").decode().startswith("S "))
         plan = json.loads(self.run_check("--plan", "--select-only").stdout)
         self.assertEqual(plan["staged_worktree_mismatches"], [])
         self.run_check()

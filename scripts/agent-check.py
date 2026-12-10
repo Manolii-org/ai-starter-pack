@@ -1343,7 +1343,15 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     remaining_entries = READY_IDENTITY_MAX_ENTRIES
     remaining_bytes = READY_IDENTITY_MAX_BYTES
     try:
-        build_outputs = {(root / output).resolve() for output in item.get("ready_build_outputs", [])}
+        build_outputs = set()
+        for output in item.get("ready_build_outputs", []):
+            resolved = (root / output).resolve()
+            # A symlink alias can collapse a workspace path into the installed
+            # dependency tree; an exclusion inside that tree would silently
+            # omit installed dependency bytes from the readiness hash.
+            if "node_modules" in resolved.parts:
+                return None
+            build_outputs.add(resolved)
     except (OSError, RuntimeError):
         return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
