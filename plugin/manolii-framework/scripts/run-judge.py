@@ -302,10 +302,29 @@ _LOWERCASE_ENV_REFERENCE = (
     rf"|process\.env\.{_LOWERCASE_ENV_NAME}"
     rf"|process\.env\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\])"
 )
+# Identifier is bounded once with `+` so the regex engine cannot partition a
+# long run of identifier characters across the keyword at many boundaries
+# (which produced quadratic backtracking on inputs like
+# `"token".repeat(4000)`). The credential keyword membership is verified
+# separately against the captured `ident` group by
+# `_lowercase_assignment_identifier` after the match.
+_LOWERCASE_CREDENTIAL_KEYWORD = re.compile(r"(?i:api[_-]?key|secret|token|password|passwd)")
 _LOWERCASE_ENV_ASSIGNMENT = re.compile(
-    r"(?i:\b[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*)"
-    rf"\s*(?::=|[:=])\s*\(?\s*{_LOWERCASE_ENV_REFERENCE}"
+    rf"\b(?P<ident>[A-Za-z0-9_]+)\s*(?::=|[:=])\s*\(?\s*{_LOWERCASE_ENV_REFERENCE}"
 )
+
+
+def _lowercase_assignment_identifier(name: str) -> bool:
+    return _LOWERCASE_CREDENTIAL_KEYWORD.search(name) is not None
+
+
+def _lowercase_credential_assignment(text: str) -> bool:
+    for match in _LOWERCASE_ENV_ASSIGNMENT.finditer(text):
+        if _lowercase_assignment_identifier(match.group("ident")):
+            return True
+    return False
+
+
 _REFERENCE_TARGET_ASSIGNMENT = re.compile(
     r"(?P<head>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)"
     r"(?P<target>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?P<rhs>.*)$"
@@ -651,9 +670,10 @@ def _require_safe_packet(value) -> None:
                 offset = b
             pieces.append(item[offset:])
             generic_text = "".join(pieces)
+
             if (any(pattern.search(item) for pattern in patterns)
                     or _CREDENTIAL_ASSIGNMENT.search(generic_text)
-                    or _LOWERCASE_ENV_ASSIGNMENT.search(item)):
+                    or _lowercase_credential_assignment(item)):
                 raise ValueError("sensitive review material requires approved sanitized evidence")
         elif isinstance(item, dict):
             for key, child in item.items():

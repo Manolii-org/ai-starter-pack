@@ -154,16 +154,17 @@ def parse_time(value: str) -> datetime:
     return parsed
 
 
-def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
+def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str], bool]:
     documents: list[dict[str, Any]] = []
     errors: list[str] = []
+    shape_error_seen = False
     paths = sorted(
         path for path in root.rglob("*")
         if path.is_file() and path.suffix.lower() in {".json", ".yaml", ".yml"}
     )
     if not paths:
         errors.append(f"no .json/.yaml/.yml documents found under {root}")
-        return documents, errors
+        return documents, errors, shape_error_seen
     for path in paths:
         rel = path.relative_to(root)
         try:
@@ -188,18 +189,23 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
         for index, item in enumerate(items):
             if not isinstance(item, dict):
                 errors.append(f"{rel}#{index + 1}: document must be an object")
+                shape_error_seen = True
                 continue
             shape_errors = declaration_shape_errors(item)
             for invalid_path, reason in shape_errors:
                 errors.append(f"{rel}#{index + 1}:{invalid_path}: {reason}")
             if shape_errors:
+                # Discard the entire item when shape errors are observed so
+                # borrower/receipt evidence tied to a binding never reaches
+                # maturity evaluation with incomplete items.
+                shape_error_seen = True
                 continue
             item = dict(item)
             item["__source"] = str(rel)
             documents.append(item)
     if not documents:
         errors.append(f"no declaration documents loaded under {root}")
-    return documents, errors
+    return documents, errors, shape_error_seen
 
 
 def parse_error_summary(exc: Exception) -> str:
@@ -897,7 +903,7 @@ def validate(
     reference_time: datetime,
     expected_product_revision: str | None = None,
 ) -> dict[str, Any]:
-    documents, errors = load_documents(root)
+    documents, errors, shape_error_seen = load_documents(root)
     indexed, index_errors = index_documents(documents)
     errors.extend(index_errors)
     schema_errors, warnings = schema_validate(documents)
@@ -907,7 +913,14 @@ def validate(
         for error in scan_secret_shapes(doc):
             errors.append(f"{source}:{error}")
 
-    if schema_errors:
+    # Declaration-shape failures silently drop the offending items before they
+    # can be indexed, so receipts tied to a binding (e.g. a later `drifted`
+    # receipt whose YAML carried an extra `!!binary` metadata field) would
+    # disappear from maturity evidence without the binding itself flipping to a
+    # below-threshold state. Suppress maturity evaluation whenever any shape
+    # error was observed; the CLI gate still rejects the run with a non-zero
+    # exit code, and the entry-point validation surfaces the shape errors.
+    if schema_errors or shape_error_seen:
         bindings = []
     else:
         errors.extend(validate_references(indexed))

@@ -206,8 +206,30 @@ def require_approved_document_url(payload: dict[str, Any], url: str) -> None:
         raise MeetingNavigationEscape("meeting_navigation_escape")
     expected_url = payload.get("start_url") or payload["join_url"]
     expected_identity = meeting_identity(platform, expected_url)
-    if expected_identity is not None and meeting_identity(platform, url) != expected_identity:
-        raise MeetingNavigationEscape("meeting_navigation_escape")
+    if expected_identity is not None and meeting_identity(platform, url) == expected_identity:
+        return
+    if expected_identity is None:
+        return
+    # Bootstrap document request: hash-routed meetings whose identity lives in
+    # the URL fragment lose the fragment when Playwright routes the request, so
+    # the routed URL no longer matches the expected thread identity. Accept the
+    # request when the routed URL's origin (scheme, host, path) matches the
+    # expected URL; full identity validation still runs in
+    # require_approved_meeting_page once the page has loaded.
+    try:
+        expected_parts = urlsplit(expected_url)
+        routed_parts = urlsplit(url)
+    except ValueError:
+        raise MeetingNavigationEscape("meeting_navigation_escape") from None
+    if (
+        (routed_parts.scheme or "").lower() == (expected_parts.scheme or "").lower()
+        and (routed_parts.hostname or "").lower() == (expected_parts.hostname or "").lower()
+        and routed_parts.path == expected_parts.path
+        and not routed_parts.query
+        and not routed_parts.fragment
+    ):
+        return
+    raise MeetingNavigationEscape("meeting_navigation_escape")
 
 
 def enforce_document_boundary(route: Any, payload: dict[str, Any], page: Any | None = None) -> None:
@@ -570,7 +592,13 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
             page.mouse.move(640, 720)
         except Exception:
             pass
-        if not in_meeting_visible(page, payload["platform"], end.timestamp()):
+        # The scheduled end drives joining and admission. Once attendance has
+        # been accepted, the final visibility check confirms the in-meeting
+        # UI shape on its own bounded observation budget so an exhausted
+        # meeting deadline cannot silence the `is_visible` loop via
+        # `meeting_window_timeout` and skip the leave attempt.
+        visibility_budget_end = time.time() + 1.0
+        if not in_meeting_visible(page, payload["platform"], visibility_budget_end):
             raise RuntimeError("attendance_incomplete")
     left = click_any(page, LEAVE_SELECTORS, 1000, verify_page=verify_page)
     if not left:
