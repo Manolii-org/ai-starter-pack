@@ -364,7 +364,7 @@ class AgentCheckTests(unittest.TestCase):
         for change in ("populate", "replace"):
             with self.subTest(change=change):
                 def concurrent_read(root, *args):
-                    if args[:2] == ("ls-files", "--stage"):
+                    if args[:2] == ("ls-files", "--stage") and args[-2:] == ("--", "module"):
                         if change == "populate":
                             (module / "unvalidated").write_text("changed during Git read")
                         else:
@@ -3323,12 +3323,12 @@ class AgentCheckTests(unittest.TestCase):
         real_scan = runner.output_contains_dependency_root
         calls = []
 
-        def scan_then_create(root, target):
+        def scan_then_create(root, target, *, entries_budget=None):
             calls.append(target)
             if len(calls) == 1:
                 (target / "node_modules").mkdir()
                 return False
-            return real_scan(root, target)
+            return real_scan(root, target, entries_budget=entries_budget)
 
         with mock.patch.object(runner, "output_contains_dependency_root", side_effect=scan_then_create):
             self.assertIsNone(runner.ready_identity(self.root, item))
@@ -3435,6 +3435,64 @@ class AgentCheckTests(unittest.TestCase):
         item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/shared/dist"]}
         self.assertIsNone(runner.ready_identity(self.root, item))
 
+
+    def test_unrelated_build_output_does_not_disable_readiness_identity(self):
+        runner = load("agent-check")
+        used = self.root / "packages/used"
+        used.mkdir(parents=True)
+        (used / "index.js").write_text("used dependency input")
+        unrelated = self.root / "packages/unused/dist"
+        (unrelated / "node_modules/vendor").mkdir(parents=True)
+        (unrelated / "node_modules/vendor/index.js").write_text("unrelated persistent bytes")
+        item = {"ready_paths": ["packages/used"], "ready_build_outputs": ["packages/unused/dist"]}
+        self.assertIsNotNone(runner.ready_identity(self.root, item))
+
+    def test_source_scope_hold_propagates_from_build_output_qualification(self):
+        runner = load("agent-check")
+        item = {"ready_paths": ["node_modules/pkg"], "ready_build_outputs": ["packages/alias/dist"]}
+        with mock.patch.object(runner, "ready_path", side_effect=runner.SourceScopeError("held")):
+            with self.assertRaises(runner.SourceScopeError):
+                runner.ready_identity(self.root, item)
+
+    def test_generated_output_scan_entry_budget_is_shared(self):
+        runner = load("agent-check")
+        first = self.root / "packages/one/dist"
+        second = self.root / "packages/two/dist"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+        (first / "index.js").write_text("one")
+        (second / "index.js").write_text("two")
+        budget = [1]
+        self.assertFalse(runner.output_contains_dependency_root(self.root, first, entries_budget=budget))
+        self.assertTrue(runner.output_contains_dependency_root(self.root, second, entries_budget=budget))
+
+    def test_generated_output_scan_rejects_hardlinked_files(self):
+        runner = load("agent-check")
+        source = self.root / "node_modules/pkg/index.js"
+        source.parent.mkdir(parents=True)
+        source.write_text("installed dependency")
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        os.link(source, output / "bundle.js")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
+    def test_generated_output_scan_rejects_hardlinked_output_file(self):
+        runner = load("agent-check")
+        source = self.root / "node_modules/pkg/index.js"
+        source.parent.mkdir(parents=True)
+        source.write_text("installed dependency")
+        output = self.root / "packages/shared/bundle.js"
+        output.parent.mkdir(parents=True)
+        os.link(source, output)
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
+    def test_outermost_output_selection_handles_many_flat_outputs_and_nested_outputs(self):
+        runner = load("agent-check")
+        flat = {self.root / f"packages/p{index:04}/dist" for index in range(2000)}
+        assert runner.outermost_outputs(flat) == flat
+        nested = flat | {self.root / "packages/p0000/dist/nested"}
+        assert self.root / "packages/p0000/dist/nested" not in runner.outermost_outputs(nested)
+        assert self.root / "packages/p0000/dist" in runner.outermost_outputs(nested)
 
     def test_generated_output_scan_errors_disable_readiness_identity(self):
         (self.root / "packages/shared/dist").mkdir(parents=True)

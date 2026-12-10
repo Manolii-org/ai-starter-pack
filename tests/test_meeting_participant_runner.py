@@ -551,7 +551,7 @@ def test_navigation_timeout_at_window_cap_is_meeting_expired(monkeypatch):
         raise AssertionError("navigation timeout at meeting end was not classified as expiry")
 
 
-def test_admission_expiry_proceeds_to_scheduled_leave(monkeypatch):
+def test_attendance_expiry_proceeds_to_scheduled_leave(monkeypatch):
     parsed = validate_payload(payload())
     now = [parsed["_end"].timestamp() - 0.001]
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
@@ -563,18 +563,19 @@ def test_admission_expiry_proceeds_to_scheduled_leave(monkeypatch):
             return False
 
         def wait_for_timeout(self, milliseconds):
-            return None
+            now[0] += milliseconds / 1000
+
+    clicked_selectors = []
 
     def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
-        if selectors is runner.ADMIT_SELECTORS:
-            raise runner.MeetingWindowExpired("meeting_window_expired")
-        if selectors is runner.LEAVE_SELECTORS:
-            return True
-        return False
+        clicked_selectors.append(selectors)
+        return selectors is runner.LEAVE_SELECTORS
 
     monkeypatch.setattr(runner, "click_any", fake_click)
     result = runner.attend_meeting(OpenPage(), parsed)
     assert result["status"] == "pass"
+    assert result["admission_actions"] == 0
+    assert clicked_selectors == [runner.LEAVE_SELECTORS]
 
 
 def test_successful_attendance_uses_post_window_observation_budget(monkeypatch):
@@ -601,7 +602,7 @@ def test_successful_attendance_uses_post_window_observation_budget(monkeypatch):
             return False
 
         def wait_for_timeout(self, milliseconds):
-            return None
+            now[0] += milliseconds / 1000
 
         def locator(self, selector):
             return Locator()
@@ -613,9 +614,6 @@ def test_successful_attendance_uses_post_window_observation_budget(monkeypatch):
         mouse = Mouse()
 
     def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
-        if selectors is runner.ADMIT_SELECTORS:
-            now[0] = end + 0.001
-            raise runner.MeetingWindowExpired("meeting_window_expired")
         if selectors is runner.LEAVE_SELECTORS:
             leave_clicks.append(timeout)
             return True
@@ -642,36 +640,6 @@ def test_navigation_failure_inside_window_is_not_rewritten(monkeypatch):
         assert str(exc) == "dns failure"
     else:
         raise AssertionError("ordinary navigation failure was hidden")
-
-
-def test_attendance_wait_is_not_dispatched_after_window_end(monkeypatch):
-    parsed = validate_payload(payload())
-    end = parsed["_end"].timestamp()
-    now = [end - 0.001]
-    waits = []
-    monkeypatch.setattr(runner.time, "time", lambda: now[0])
-    monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
-    monkeypatch.setattr(runner, "in_meeting_visible", lambda page, platform, end_timestamp: True)
-
-    class OpenPage:
-        def is_closed(self):
-            return False
-
-        def wait_for_timeout(self, milliseconds):
-            waits.append(milliseconds)
-
-    def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
-        if selectors is runner.ADMIT_SELECTORS:
-            now[0] = end + 0.001
-            return False
-        if selectors is runner.LEAVE_SELECTORS:
-            return True
-        return False
-
-    monkeypatch.setattr(runner, "click_any", fake_click)
-    result = runner.attend_meeting(OpenPage(), parsed)
-    assert result["status"] == "pass"
-    assert waits == []
 
 
 def test_zoom_start_url_must_identify_the_same_meeting():
