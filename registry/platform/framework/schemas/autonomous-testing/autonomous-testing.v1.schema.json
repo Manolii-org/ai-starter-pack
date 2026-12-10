@@ -1,0 +1,912 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/autonomous-testing.v1.schema.json",
+  "title": "Autonomous external-system testing document v1",
+  "description": "Public-safe contract for synthetic fixture identities, connector grants, capability bindings, meeting runners, probe receipts, scenario matrices and run evidence. Documents carry references and metadata only, never credential values.",
+  "type": "object",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/fixtureIdentity"
+    },
+    {
+      "$ref": "#/$defs/connectorGrant"
+    },
+    {
+      "$ref": "#/$defs/capabilityBinding"
+    },
+    {
+      "$ref": "#/$defs/scenarioMatrix"
+    },
+    {
+      "$ref": "#/$defs/meetingRunner"
+    },
+    {
+      "$ref": "#/$defs/provisioningReceipt"
+    },
+    {
+      "$ref": "#/$defs/probeReceipt"
+    },
+    {
+      "$ref": "#/$defs/runEvidence"
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._/-]{1,127}$"
+    },
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "environment": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,63}$"
+    },
+    "isoDateTime": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "secretRef": {
+      "type": "object",
+      "required": [
+        "store",
+        "name"
+      ],
+      "properties": {
+        "store": {
+          "type": "string",
+          "enum": [
+            "azure-keyvault",
+            "doppler",
+            "aws-secrets-manager",
+            "gcp-secret-manager",
+            "github-actions",
+            "vendor-native",
+            "other"
+          ]
+        },
+        "name": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "subjectRef": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "fixture-identity",
+            "connector-grant",
+            "capability-binding",
+            "scenario-matrix",
+            "meeting-runner",
+            "infrastructure",
+            "release-gate",
+            "vendor-application"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "fixtureIdentity": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "environment",
+        "purpose",
+        "identity",
+        "lifecycle",
+        "constraints"
+      ],
+      "properties": {
+        "kind": {
+          "const": "fixture-identity"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "purpose": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "identity": {
+          "type": "object",
+          "required": [
+            "email"
+          ],
+          "properties": {
+            "email": {
+              "type": "string",
+              "format": "email"
+            },
+            "display_name": {
+              "type": "string"
+            },
+            "vendor_subjects": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "lifecycle": {
+          "type": "object",
+          "required": [
+            "state",
+            "owner"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "proposed",
+                "active",
+                "suspended",
+                "retired"
+              ]
+            },
+            "owner": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "created_by": {
+              "type": "string"
+            },
+            "review_after": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        },
+        "constraints": {
+          "type": "object",
+          "required": [
+            "synthetic_only",
+            "allowed_environments"
+          ],
+          "properties": {
+            "synthetic_only": {
+              "const": true
+            },
+            "allowed_environments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/environment"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "forbidden_uses": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            }
+          }
+        }
+      }
+    },
+    "connectorGrant": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "environment",
+        "vendor",
+        "auth",
+        "resource_scope",
+        "validation",
+        "rotation"
+      ],
+      "properties": {
+        "kind": {
+          "const": "connector-grant"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "vendor": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "auth": {
+          "type": "object",
+          "required": [
+            "type",
+            "scopes"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "oauth-refresh-token",
+                "oauth-delegated",
+                "client-credentials",
+                "managed-identity",
+                "api-key",
+                "webhook-signing",
+                "other"
+              ]
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          }
+        },
+        "resource_scope": {
+          "type": "object",
+          "required": [
+            "fixture_identity"
+          ],
+          "properties": {
+            "fixture_identity": {
+              "$ref": "#/$defs/id"
+            },
+            "approved_resources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "secret_ref": {
+          "$ref": "#/$defs/secretRef"
+        },
+        "additional_secret_refs": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/secretRef"
+          },
+          "description": "Named supplementary secret references for vendors whose credential material is deliberately split across multiple store entries. Values remain forbidden."
+        },
+        "validation": {
+          "type": "object",
+          "required": [
+            "probe",
+            "negative_probe"
+          ],
+          "properties": {
+            "probe": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "negative_probe": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        "rotation": {
+          "type": "object",
+          "required": [
+            "owner",
+            "expiry_policy"
+          ],
+          "properties": {
+            "owner": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "expiry_policy": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "review_after": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        }
+      }
+    },
+    "capabilityBinding": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "product",
+        "environment",
+        "requires",
+        "acceptance"
+      ],
+      "properties": {
+        "kind": {
+          "const": "capability-binding"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "product": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "requires": {
+          "type": "object",
+          "required": [
+            "fixture_identities",
+            "connector_grants"
+          ],
+          "properties": {
+            "fixture_identities": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            "connector_grants": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            "meeting_runners": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              },
+              "uniqueItems": true
+            },
+            "infrastructure": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              },
+              "uniqueItems": true
+            }
+          }
+        },
+        "acceptance": {
+          "type": "object",
+          "required": [
+            "matrix",
+            "evidence_retention"
+          ],
+          "properties": {
+            "matrix": {
+              "$ref": "#/$defs/id"
+            },
+            "evidence_retention": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        }
+      }
+    },
+    "scenarioMatrix": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "product",
+        "environment",
+        "version",
+        "cells"
+      ],
+      "properties": {
+        "kind": {
+          "const": "scenario-matrix"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "product": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cells": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "action",
+              "expected"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "title": {
+                "type": "string"
+              },
+              "starting_state": {
+                "type": "string"
+              },
+              "action": {
+                "$ref": "#/$defs/nonEmptyString"
+              },
+              "expected": {
+                "$ref": "#/$defs/nonEmptyString"
+              },
+              "negative_control": {
+                "type": "string"
+              },
+              "isolation_control": {
+                "type": "string"
+              },
+              "cleanup": {
+                "type": "string"
+              },
+              "direct_inspection": {
+                "type": "string",
+                "enum": [
+                  "forbidden",
+                  "corroborating",
+                  "required"
+                ]
+              },
+              "evidence_assertions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "description": "Scenario acceptance matrix. Cell ids must be unique; the readiness validator enforces uniqueness because JSON Schema uniqueItems compares whole objects rather than cell ids."
+    },
+    "meetingRunner": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "environment",
+        "runner_type",
+        "allowed_vendors",
+        "identity_policy",
+        "capabilities",
+        "constraints"
+      ],
+      "properties": {
+        "kind": {
+          "const": "meeting-runner"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "runner_type": {
+          "type": "string",
+          "enum": [
+            "isolated-browser",
+            "mobile-emulator",
+            "device-farm",
+            "vendor-bot",
+            "other"
+          ]
+        },
+        "allowed_vendors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "identity_policy": {
+          "type": "object",
+          "required": [
+            "synthetic_profiles_only",
+            "persistent_profile_storage",
+            "credential_injection"
+          ],
+          "properties": {
+            "synthetic_profiles_only": {
+              "const": true
+            },
+            "persistent_profile_storage": {
+              "type": "boolean"
+            },
+            "credential_injection": {
+              "type": "string",
+              "enum": [
+                "brokered-runtime-only",
+                "interactive-setup-only",
+                "none"
+              ]
+            }
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "join_meeting": {
+              "type": "boolean"
+            },
+            "admit_participant": {
+              "type": "boolean"
+            },
+            "generate_audio": {
+              "type": "boolean"
+            },
+            "capture_screenshot": {
+              "type": "boolean"
+            },
+            "leave_meeting": {
+              "type": "boolean"
+            }
+          }
+        },
+        "constraints": {
+          "type": "object",
+          "required": [
+            "forbidden_profile_sources",
+            "evidence_recording_notice_required"
+          ],
+          "properties": {
+            "forbidden_profile_sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1
+            },
+            "evidence_recording_notice_required": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "provisioningReceipt": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "environment",
+        "vendor",
+        "trust_surface",
+        "decision",
+        "approved_by_role",
+        "approved_at",
+        "validation"
+      ],
+      "properties": {
+        "kind": {
+          "const": "provisioning-receipt"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "vendor": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "trust_surface": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "rejected",
+            "revoked",
+            "expired"
+          ]
+        },
+        "approved_by_role": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "approved_at": {
+          "$ref": "#/$defs/isoDateTime"
+        },
+        "application_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "restrictions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "validation": {
+          "type": "object",
+          "required": [
+            "probe",
+            "result"
+          ],
+          "properties": {
+            "probe": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "result": {
+              "type": "string",
+              "enum": [
+                "pass",
+                "fail",
+                "not_run"
+              ]
+            },
+            "evidence_ref": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "probeReceipt": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "environment",
+        "subject",
+        "probe",
+        "result",
+        "observed_at"
+      ],
+      "properties": {
+        "kind": {
+          "const": "probe-receipt"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "subject": {
+          "$ref": "#/$defs/subjectRef"
+        },
+        "probe": {
+          "type": "object",
+          "required": [
+            "class",
+            "name"
+          ],
+          "properties": {
+            "class": {
+              "type": "string",
+              "enum": [
+                "infrastructure",
+                "credential-resolution",
+                "runtime-configuration",
+                "vendor-positive",
+                "vendor-negative",
+                "release-gate"
+              ]
+            },
+            "name": {
+              "$ref": "#/$defs/nonEmptyString"
+            }
+          }
+        },
+        "result": {
+          "type": "string",
+          "enum": [
+            "pass",
+            "fail",
+            "expired",
+            "revoked",
+            "drifted"
+          ]
+        },
+        "observed_at": {
+          "$ref": "#/$defs/isoDateTime"
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "summary": {
+              "type": "string"
+            },
+            "artifact_ref": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "runEvidence": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "universe",
+        "environment",
+        "binding_ref",
+        "matrix_ref",
+        "run_id",
+        "started_at",
+        "finished_at",
+        "revisions",
+        "evidence_class",
+        "human_steps",
+        "cells",
+        "verdict"
+      ],
+      "properties": {
+        "kind": {
+          "const": "run-evidence"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "universe": {
+          "$ref": "#/$defs/id"
+        },
+        "environment": {
+          "$ref": "#/$defs/environment"
+        },
+        "binding_ref": {
+          "$ref": "#/$defs/id"
+        },
+        "matrix_ref": {
+          "$ref": "#/$defs/id"
+        },
+        "run_id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "started_at": {
+          "$ref": "#/$defs/isoDateTime"
+        },
+        "finished_at": {
+          "$ref": "#/$defs/isoDateTime"
+        },
+        "revisions": {
+          "type": "object",
+          "required": [
+            "product",
+            "matrix"
+          ],
+          "properties": {
+            "product": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "infrastructure": {
+              "type": "string"
+            },
+            "matrix": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fixture_declaration_hash": {
+              "type": "string"
+            }
+          }
+        },
+        "evidence_class": {
+          "type": "string",
+          "enum": [
+            "verified_live",
+            "partial_service",
+            "provisioned_unverified"
+          ]
+        },
+        "human_steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cells": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "status"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "pass",
+                  "fail",
+                  "blocked",
+                  "skipped"
+                ]
+              },
+              "summary": {
+                "type": "string"
+              },
+              "artifact_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "pass",
+            "fail",
+            "blocked",
+            "partial"
+          ]
+        }
+      },
+      "description": "Evidence for one matrix execution. Partial evidence may omit optional revision fields, but verified-live qualification requires fixture_declaration_hash and infrastructure revision metadata whenever the binding declares infrastructure dependencies."
+    }
+  }
+}

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 
 import pytest
 import yaml
@@ -182,6 +183,21 @@ def test_guarded_publisher_uses_fresh_config_and_remote_readback(candidate,monke
     monitor.write_text('#!/bin/sh\ntouch '+str(tmp_path/'untrusted-monitor-ran')+'\n')
     monitor.chmod(0o755)
     git('config','core.fsmonitor',str(monitor))
+    # Configuring the monitor can itself refresh the index and invoke the hook.
+    # Drain that setup invocation before measuring the publisher's isolated commands.
+    git('status','--porcelain')
+    assert (tmp_path/'untrusted-monitor-ran').exists()
+    marker = tmp_path/'untrusted-monitor-ran'
+    quiet_since = time.monotonic()
+    deadline = quiet_since + 1
+    while time.monotonic() < deadline:
+        if marker.exists():
+            marker.unlink()
+            quiet_since = time.monotonic()
+        elif time.monotonic() - quiet_since >= 0.05:
+            break
+        time.sleep(0.005)
+    assert not marker.exists()
     hooks=work/'.git/hooks';(hooks/'pre-push').write_text('#!/bin/sh\ntouch '+str(tmp_path/'untrusted-hook-ran')+'\n');(hooks/'pre-push').chmod(0o755)
     monkeypatch.setenv('PUBLISH_TOKEN','fixture-write-only')
     def run(args,cwd,**kw):

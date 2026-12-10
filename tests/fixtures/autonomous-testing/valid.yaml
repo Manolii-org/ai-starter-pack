@@ -1,0 +1,197 @@
+- kind: fixture-identity
+  id: fixture-organiser
+  universe: example-universe
+  environment: uat
+  purpose: synthetic calendar organiser
+  identity:
+    email: organiser@example.invalid
+    display_name: Synthetic Organiser
+    vendor_subjects:
+      example-vendor: example-subject
+  lifecycle:
+    state: active
+    owner: platform-quality
+    review_after: "2027-01-01"
+  constraints:
+    synthetic_only: true
+    allowed_environments: [uat]
+    forbidden_uses: [production-traffic, customer-data]
+
+- kind: connector-grant
+  id: example-calendar-grant
+  universe: example-universe
+  environment: uat
+  vendor: example-vendor
+  auth:
+    type: oauth-refresh-token
+    scopes:
+      - https://example.invalid/auth/calendar.events
+  resource_scope:
+    fixture_identity: fixture-organiser
+    approved_resources: [example-calendar]
+  secret_ref:
+    store: azure-keyvault
+    name: EXAMPLE--CALENDAR--UAT
+  additional_secret_refs:
+    webhook_signing:
+      store: azure-keyvault
+      name: EXAMPLE--WEBHOOK--UAT
+  validation:
+    probe: example-create-update-cancel
+    negative_probe: example-unapproved-resource-denied
+  rotation:
+    owner: platform-quality
+    expiry_policy: vendor-policy
+
+- kind: meeting-runner
+  id: isolated-browser-uat
+  universe: example-universe
+  environment: uat
+  runner_type: isolated-browser
+  allowed_vendors: [example-vendor]
+  identity_policy:
+    synthetic_profiles_only: true
+    persistent_profile_storage: false
+    credential_injection: brokered-runtime-only
+  capabilities:
+    join_meeting: true
+    admit_participant: true
+    generate_audio: true
+    capture_screenshot: true
+    leave_meeting: true
+  constraints:
+    forbidden_profile_sources: [personal-browser, operator-browser]
+    evidence_recording_notice_required: true
+
+- kind: scenario-matrix
+  id: example-calendar-matrix
+  universe: example-universe
+  product: example-product
+  environment: uat
+  version: 1
+  cells:
+    - id: create-update-cancel
+      title: Create update cancel
+      action: create, update and cancel a synthetic external invitation
+      expected: product observes each state transition
+      negative_control: unrelated organiser remains unverified
+      isolation_control: second fixture cannot read results
+      cleanup: cancel the run-scoped invitation
+      direct_inspection: corroborating
+      evidence_assertions:
+        - normal product interface observed final state
+        - sanitised evidence contains no raw message body
+
+- kind: capability-binding
+  id: example-product-uat
+  universe: example-universe
+  product: example-product
+  environment: uat
+  requires:
+    fixture_identities: [fixture-organiser]
+    connector_grants: [example-calendar-grant]
+    meeting_runners: [isolated-browser-uat]
+    infrastructure: [example-worker]
+  acceptance:
+    matrix: example-calendar-matrix
+    evidence_retention: approved-uat-policy
+
+- kind: probe-receipt
+  id: probe-infra-pass
+  universe: example-universe
+  environment: uat
+  subject:
+    kind: infrastructure
+    id: example-worker
+  probe:
+    class: infrastructure
+    name: exact-live-inventory
+  result: pass
+  observed_at: "2026-01-01T00:00:00Z"
+
+- kind: probe-receipt
+  id: probe-credential-pass
+  universe: example-universe
+  environment: uat
+  subject:
+    kind: connector-grant
+    id: example-calendar-grant
+  probe:
+    class: credential-resolution
+    name: metadata-resolution
+  result: pass
+  observed_at: "2026-01-01T00:01:00Z"
+
+- kind: probe-receipt
+  id: probe-runtime-pass
+  universe: example-universe
+  environment: uat
+  subject:
+    kind: capability-binding
+    id: example-product-uat
+  probe:
+    class: runtime-configuration
+    name: exact-revision-config
+  result: pass
+  observed_at: "2026-01-01T00:02:00Z"
+
+- kind: probe-receipt
+  id: probe-vendor-positive-pass
+  universe: example-universe
+  environment: uat
+  subject:
+    kind: connector-grant
+    id: example-calendar-grant
+  probe:
+    class: vendor-positive
+    name: example-create-update-cancel
+  result: pass
+  observed_at: "2026-01-01T00:03:00Z"
+
+- kind: probe-receipt
+  id: probe-vendor-negative-pass
+  universe: example-universe
+  environment: uat
+  subject:
+    kind: connector-grant
+    id: example-calendar-grant
+  probe:
+    class: vendor-negative
+    name: example-unapproved-resource-denied
+  result: pass
+  observed_at: "2026-01-01T00:04:00Z"
+
+- kind: run-evidence
+  id: run-example-pass
+  universe: example-universe
+  environment: uat
+  binding_ref: example-product-uat
+  matrix_ref: example-calendar-matrix
+  run_id: run-2026-01-01-example
+  started_at: "2026-01-01T00:10:00Z"
+  finished_at: "2026-01-01T00:20:00Z"
+  revisions:
+    product: example-revision
+    infrastructure: example-infra-revision
+    matrix: 1
+    fixture_declaration_hash: examplehash
+  evidence_class: verified_live
+  human_steps: 0
+  cells:
+    - id: create-update-cancel
+      status: pass
+      summary: synthetic lifecycle verified
+  verdict: pass
+
+- kind: probe-receipt
+  id: probe-release-gate-pass
+  universe: example-universe
+  environment: uat
+  subject:
+    kind: release-gate
+    id: example-product-uat
+  probe:
+    class: release-gate
+    name: release-evidence-consumed
+  result: pass
+  observed_at: "2026-01-01T00:30:00Z"

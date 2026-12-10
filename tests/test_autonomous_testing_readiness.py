@@ -1,0 +1,536 @@
+from __future__ import annotations
+
+import copy
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "autonomous_testing_readiness.py"
+FIXTURE = REPO / "tests" / "fixtures" / "autonomous-testing" / "valid.yaml"
+
+
+def load_docs():
+    return yaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+
+
+def write_docs(tmp_path: Path, docs):
+    (tmp_path / "docs.yaml").write_text(yaml.safe_dump(docs), encoding="utf-8")
+
+
+def run_validator(root: Path, *args: str):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), str(root), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_valid_fixture_reaches_release_gated(tmp_path):
+    result = run_validator(
+        FIXTURE.parent,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "release_gated"' in result.stdout
+    assert '"errors": []' in result.stdout
+
+
+def test_unknown_connector_reference_is_an_error(tmp_path):
+    docs = load_docs()
+    for doc in docs:
+        if doc["kind"] == "capability-binding":
+            doc["requires"]["connector_grants"] = ["missing-grant"]
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "unknown connector grant missing-grant" in result.stdout
+
+
+def test_secret_material_key_is_rejected(tmp_path):
+    docs = load_docs()
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["client_secret"] = "not-a-real-secret-but-forbidden-shape"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "credential material key is forbidden" in result.stdout
+
+
+def test_secret_ref_metadata_is_allowed(tmp_path):
+    write_docs(tmp_path, load_docs())
+    result = run_validator(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "credential material key is forbidden" not in result.stdout
+
+
+def test_missing_probe_evidence_stops_at_declared(tmp_path):
+    docs = [
+        doc for doc in load_docs()
+        if doc["kind"] not in {"probe-receipt", "run-evidence"}
+    ]
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--require-state", "provisioned")
+    assert result.returncode == 2
+    assert "example-product-uat: declared" in result.stdout
+    assert "below required state provisioned" in result.stdout
+
+
+def test_latest_drift_probe_regresses_binding(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    drifted = copy.deepcopy(docs[5])
+    drifted["id"] = "probe-infra-drifted"
+    drifted["result"] = "drifted"
+    drifted["observed_at"] = "2026-01-02T00:00:00Z"
+    docs.append(drifted)
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--require-state", "release_gated", "--product-revision", "example-revision")
+    assert result.returncode == 2
+    assert "infrastructure/example-worker/infrastructure/exact-live-inventory: drifted" in result.stdout
+
+
+def test_service_layer_evidence_does_not_count_as_autonomous(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["evidence_class"] = "partial_service"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0
+    assert '"state": "probe_passing"' in result.stdout
+    assert '"autonomous_verified": false' in result.stdout
+
+
+def test_vendor_probe_names_must_match_declared_validation_contract(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "vendor-positive":
+            doc["probe"]["name"] = "unexpected-positive-probe"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "applied"' in result.stdout
+    assert '"probe_passing": false' in result.stdout
+
+
+def test_capability_binding_requires_at_least_one_connector_grant(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "capability-binding":
+            doc["requires"]["connector_grants"] = []
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "connector_grants" in result.stdout
+
+
+def test_non_managed_identity_grant_requires_secret_ref(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc.pop("secret_ref")
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "requires secret_ref unless auth.type is managed-identity" in result.stdout
+
+
+def test_managed_identity_grant_may_omit_secret_ref(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["auth"]["type"] = "managed-identity"
+            doc.pop("secret_ref")
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_malformed_observed_at_is_schema_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "infrastructure":
+            doc["observed_at"] = "unknown"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "date-time" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_schema_errors_do_not_print_rejected_values_in_text_or_json(tmp_path):
+    marker = "synthetic-rejected-value-not-a-secret"
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["secret_ref"]["version"] = {"nested": marker}
+    write_docs(tmp_path, docs)
+    for fmt in ("text", "json"):
+        result = run_validator(tmp_path, "--format", fmt)
+        assert result.returncode == 1
+        assert marker not in result.stdout
+        assert marker not in result.stderr
+
+
+def test_fixture_allowed_environments_are_enforced(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "fixture-identity":
+            doc["constraints"]["allowed_environments"] = ["staging"]
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "does not allow environment 'uat'" in result.stdout
+    assert '"declared": false' in result.stdout
+
+
+def test_require_state_rejects_empty_binding_set(tmp_path):
+    fixture_only = [doc for doc in load_docs() if doc["kind"] == "fixture-identity"]
+    write_docs(tmp_path, fixture_only)
+    result = run_validator(tmp_path, "--require-state", "release_gated", "--product-revision", "example-revision", "--format", "json")
+    assert result.returncode == 1
+    assert "requires at least one capability-binding document" in result.stdout
+
+
+def test_invalid_document_shape_returns_schema_report_without_traceback(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["auth"] = None
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert '"bindings": []' in result.stdout
+    assert "violates" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_same_timestamp_non_passing_probe_wins_conflict(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    conflict = copy.deepcopy(docs[5])
+    conflict["id"] = "probe-infra-conflict"
+    conflict["result"] = "drifted"
+    docs.append(conflict)
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "infrastructure/example-worker/infrastructure/exact-live-inventory: drifted" in result.stdout
+    assert '"provisioned": false' in result.stdout
+
+
+def test_foreign_environment_probe_does_not_advance_or_regress_binding(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "infrastructure":
+            doc["environment"] = "staging"
+            doc["result"] = "revoked"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "declared"' in result.stdout
+    assert '"provisioned": false' in result.stdout
+    assert '"regressions": []' in result.stdout
+
+
+def test_run_must_match_accepted_matrix_id_and_revision(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    matrix = next(doc for doc in docs if doc["kind"] == "scenario-matrix")
+    other_matrix = copy.deepcopy(matrix)
+    other_matrix["id"] = "other-matrix"
+    docs.append(other_matrix)
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["matrix_ref"] = "other-matrix"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+    assert '"state": "probe_passing"' in result.stdout
+
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["revisions"]["matrix"] = 2
+    (tmp_path / "revision").mkdir()
+    (tmp_path / "revision" / "docs.yaml").write_text(yaml.safe_dump(docs), encoding="utf-8")
+    result = run_validator(tmp_path / "revision", "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+
+
+def test_every_matrix_cell_must_pass_in_run_evidence(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    matrix = next(doc for doc in docs if doc["kind"] == "scenario-matrix")
+    matrix["cells"].append({
+        "id": "negative-control",
+        "action": "attempt an unapproved operation",
+        "expected": "vendor denies access",
+    })
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+
+
+def test_additional_secret_reference_role_names_are_allowed(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            refs = doc.pop("additional_secret_refs")
+            doc["additional_secret_refs"] = {"refresh_token": refs["webhook_signing"]}
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_nested_extension_credential_keys_are_scanned(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    docs[0]["x_extension"] = {"__nested": {"client_secret": "forbidden-shape"}}
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "client_secret" in result.stdout
+    assert "credential material key is forbidden" in result.stdout
+
+
+def test_invalid_utf8_is_reported_as_a_declaration_error(tmp_path):
+    (tmp_path / "bad.yaml").write_bytes(b"kind: fixture-identity\n\xff\xfe\n")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "bad.yaml" in result.stdout
+    assert "unreadable" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_non_string_yaml_keys_are_reported_without_crashing(tmp_path):
+    (tmp_path / "bad.yaml").write_text("1: not-a-string-key\n", encoding="utf-8")
+    result = run_validator(tmp_path)
+    assert result.returncode == 1
+    assert "mapping keys must be strings" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_out_of_scope_reference_prevents_declared_maturity(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["environment"] = "staging"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "connector grant example-calendar-grant has environment" in result.stdout
+    assert '"state": "designed"' in result.stdout
+    assert '"declared": false' in result.stdout
+
+
+def test_stale_release_evidence_is_not_release_gated(tmp_path):
+    result = run_validator(FIXTURE.parent, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "autonomous_verified"' in result.stdout
+    assert '"release_gated": false' in result.stdout
+
+
+def test_reusable_lane_requires_immutable_pack_ref_before_hydration():
+    workflow = yaml.safe_load(
+        (REPO / ".github/workflows/autonomous-testing-readiness-reusable.yml").read_text(encoding="utf-8")
+    )
+    inputs = workflow.get("on", workflow.get(True))["workflow_call"]["inputs"]
+    assert "full 40-character" in inputs["pack_ref"]["description"]
+    steps = workflow["jobs"]["readiness"]["steps"]
+    names = [step.get("name", "") for step in steps]
+    assert names.index("Require immutable validator revision") < names.index("Hydrate pinned validator")
+    gate = steps[names.index("Require immutable validator revision")]
+    assert gate["env"]["PACK_REF"] == "${{ inputs.pack_ref }}"
+    assert "^[0-9a-f]{40}$" in gate["run"]
+    assert "product_revision" in inputs
+    validate = steps[names.index("Validate declarations and maturity")]
+    assert validate["env"]["PRODUCT_REVISION"] == "${{ inputs.product_revision }}"
+    assert "product_revision is required when require_state is release_gated" in validate["run"]
+    assert '"${product_args[@]}"' in validate["run"]
+
+
+def test_recursive_yaml_collection_is_rejected_without_source_excerpt(tmp_path):
+    (tmp_path / "bad.yaml").write_text("a: &x\n  kind: fixture-identity\n  self: *x\n", encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "recursive collections are forbidden" in result.stdout
+    assert "Traceback" not in result.stderr
+    assert "fixture-identity" not in result.stdout
+
+
+def test_yaml_parse_report_omits_source_line_content(tmp_path):
+    marker = "credential-looking-line-must-not-appear"
+    (tmp_path / "bad.yaml").write_text(f"kind: [unclosed\n{marker}\n", encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "parse error" in result.stdout
+    assert marker not in result.stdout
+    assert marker not in result.stderr
+
+
+def test_invalid_datetime_offset_minutes_are_schema_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt":
+            doc["observed_at"] = "2026-01-01T00:30:00+01:99"
+            break
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "date-time" in result.stdout
+
+
+def test_non_string_kind_does_not_crash_schema_diagnostics(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    docs[0]["kind"] = ["fixture-identity"]
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "violates" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_non_fixture_constraints_extension_does_not_crash_or_apply_allowlist(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "scenario-matrix":
+            doc["constraints"] = "extension-string"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json", "--reference-time", "2026-01-01T01:00:00Z", "--product-revision", "example-revision")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "does not allow environment" not in result.stdout
+
+
+def test_same_time_revocation_beats_generic_failure(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    base = next(doc for doc in docs if doc["kind"] == "probe-receipt")
+    failure = copy.deepcopy(base)
+    failure["id"] = "probe-infra-failure-same-time"
+    failure["result"] = "fail"
+    revoked = copy.deepcopy(base)
+    revoked["id"] = "probe-infra-revoked-same-time"
+    revoked["result"] = "revoked"
+    docs.extend([failure, revoked])
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "infrastructure/example-worker/infrastructure/exact-live-inventory: revoked" in result.stdout
+    assert '"provisioned": false' in result.stdout
+
+
+def test_duplicate_matrix_cell_ids_are_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    matrix = next(doc for doc in docs if doc["kind"] == "scenario-matrix")
+    matrix["cells"].append({
+        "id": matrix["cells"][0]["id"],
+        "action": "different unexecuted action",
+        "expected": "different outcome",
+    })
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "duplicate scenario matrix cell id" in result.stdout
+
+
+def test_live_run_requires_fixture_and_infrastructure_revision_metadata(tmp_path):
+    for missing in ("fixture_declaration_hash", "infrastructure"):
+        docs = copy.deepcopy(load_docs())
+        for doc in docs:
+            if doc["kind"] == "run-evidence":
+                doc["revisions"].pop(missing)
+        target = tmp_path / missing
+        target.mkdir()
+        write_docs(target, docs)
+        result = run_validator(target, "--format", "json", "--reference-time", "2026-01-01T01:00:00Z", "--product-revision", "example-revision")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert '"autonomous_verified": false' in result.stdout
+
+
+def test_wrong_product_revision_does_not_release_gate(tmp_path):
+    result = run_validator(
+        FIXTURE.parent,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "newer-revision",
+    )
+    assert result.returncode == 2
+    assert '"autonomous_verified": false' in result.stdout
+    assert '"release_gated": false' in result.stdout
+
+
+def test_release_gated_requires_product_revision_argument():
+    result = run_validator(
+        FIXTURE.parent,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
+    assert result.returncode == 2
+    assert "--product-revision is required" in result.stderr
+    assert not result.stdout
+
+
+def test_future_run_and_probe_evidence_do_not_count_at_reference_time(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["finished_at"] = "2026-01-01T02:00:00Z"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json", "--reference-time", "2026-01-01T01:00:00Z", "--product-revision", "example-revision")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": false' in result.stdout
+
+
+def test_future_regression_does_not_hide_current_pass(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    regression = copy.deepcopy(next(doc for doc in docs if doc["kind"] == "probe-receipt"))
+    regression["id"] = "probe-future-revoked"
+    regression["result"] = "revoked"
+    regression["observed_at"] = "2026-01-01T02:00:00Z"
+    docs.append(regression)
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json", "--reference-time", "2026-01-01T01:00:00Z", "--product-revision", "example-revision")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"provisioned": true' in result.stdout
+    assert '"regressions": []' in result.stdout
+
+
+def test_overflowing_release_window_is_rejected_before_report():
+    result = run_validator(FIXTURE.parent, "--release-evidence-max-age-hours", "1e12", "--format", "json")
+    assert result.returncode == 2
+    assert "too large" in result.stderr
+    assert not result.stdout
+
+
+def test_grant_fixture_dependency_error_prevents_declared_state(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["resource_scope"]["fixture_identity"] = "missing-fixture"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "unknown fixture identity missing-fixture" in result.stdout
+    assert '"declared": false' in result.stdout
+    assert '"state": "designed"' in result.stdout
+
+
+def test_acceptance_matrix_product_must_match_binding_product(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "scenario-matrix":
+            doc["product"] = "other-product"
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "has product='other-product', expected 'example-product'" in result.stdout
+    assert '"declared": false' in result.stdout

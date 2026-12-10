@@ -5,6 +5,7 @@
 ### Added
 
 - Shared skills for retry-safe writes and evaluation of AI product changes.
+- Autonomous external-system testing contracts, maturity validation, reusable readiness workflow, synthetic conformance fixtures and adoption skill.
 
 ### Improved
 
@@ -12,6 +13,10 @@
   device acceptance.
 - Browser QA, staged cutovers, verification of unattended outcomes, and
   analysis of CI cost and automation value.
+- Autonomous external-testing readiness validation now fails closed on recursive
+  YAML, ambiguous same-time evidence, future evidence, duplicate matrix cells,
+  cross-product matrices, stale product revisions, and incomplete synthetic
+  meeting attendance.
 
 ## [2.0.0] — pending qualification
 
