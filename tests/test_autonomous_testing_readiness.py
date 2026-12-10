@@ -1090,3 +1090,16 @@ def test_yaml_ordered_map_tuple_values_are_rejected_as_non_json_types(tmp_path):
     assert result.returncode == 1
     assert "unsupported declaration value type tuple" in result.stdout
     assert "Traceback" not in result.stderr
+
+
+def test_declaration_shape_failure_suppresses_maturity_evaluation(tmp_path):
+    write_docs(tmp_path, load_docs())
+    (tmp_path / "bad.yaml").write_text(
+        "kind: probe-receipt\nid: malformed-receipt\nmetadata: !!binary aGVsbG8=\n",
+        encoding="utf-8",
+    )
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert "unsupported declaration value type bytes" in json.dumps(report["errors"])
+    assert report["bindings"] == []

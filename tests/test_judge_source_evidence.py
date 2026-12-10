@@ -873,6 +873,15 @@ def test_many_unicode_references_preserve_exact_projection_and_other_secrets():
         j._require_safe_packet(j._numbered_source(mixed))
 
 
+
+
+def test_lowercase_assignment_probe_does_not_backtrack_quadratically():
+    source = "token" * 4000 + "\n"
+    started = time.perf_counter()
+    assert j._lowercase_credential_assignment(source) is False
+    assert time.perf_counter() - started < 0.5
+
+
 def test_unresolved_group_is_not_a_survivor(repo):
     _, head = repo
     f = finding()

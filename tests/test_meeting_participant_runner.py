@@ -177,6 +177,42 @@ def test_document_navigation_boundary_aborts_host_or_meeting_escape():
     assert calls == ["continue", "abort", "abort", "continue"]
 
 
+def test_teams_fragment_identity_bootstrap_request_is_allowed_then_page_identity_enforced():
+    value = payload(
+        join_url="https://teams.microsoft.com/v2/#/meetings/19:meeting_alpha@thread.v2/0",
+    )
+    calls = []
+
+    class Request:
+        def __init__(self, url):
+            self.url = url
+            self.resource_type = "document"
+
+    class Route:
+        def __init__(self, url):
+            self.request = Request(url)
+
+        def abort(self):
+            calls.append("abort")
+
+        def continue_(self):
+            calls.append("continue")
+
+    runner.enforce_document_boundary(Route("https://teams.microsoft.com/v2/"), value)
+    runner.enforce_document_boundary(Route("https://teams.microsoft.com/v2/#/meetings/19:meeting_beta@thread.v2/0"), value)
+    assert calls == ["continue", "abort"]
+
+    class Page:
+        url = "https://teams.microsoft.com/v2/#/meetings/19:meeting_beta@thread.v2/0"
+
+    try:
+        runner.require_approved_meeting_page(Page(), value)
+    except RuntimeError as exc:
+        assert str(exc) == "meeting_navigation_escape"
+    else:
+        raise AssertionError("wrong Teams meeting identity accepted before interaction")
+
+
 def test_document_navigation_boundary_applies_only_to_the_main_frame():
     value = payload(
         platform="zoom",
@@ -539,6 +575,56 @@ def test_admission_expiry_proceeds_to_scheduled_leave(monkeypatch):
     monkeypatch.setattr(runner, "click_any", fake_click)
     result = runner.attend_meeting(OpenPage(), parsed)
     assert result["status"] == "pass"
+
+
+def test_successful_attendance_uses_post_window_observation_budget(monkeypatch):
+    parsed = validate_payload(payload())
+    end = parsed["_end"].timestamp()
+    now = [end - 0.001]
+    monkeypatch.setattr(runner.time, "time", lambda: now[0])
+    monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+    leave_clicks = []
+
+    class Locator:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        def is_visible(self, timeout=0):
+            return True
+
+    class OpenPage:
+        url = parsed["join_url"]
+
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, milliseconds):
+            return None
+
+        def locator(self, selector):
+            return Locator()
+
+        class Mouse:
+            def move(self, x, y):
+                return None
+
+        mouse = Mouse()
+
+    def fake_click(page, selectors, timeout, end_timestamp=None, verify_page=None):
+        if selectors is runner.ADMIT_SELECTORS:
+            now[0] = end + 0.001
+            raise runner.MeetingWindowExpired("meeting_window_expired")
+        if selectors is runner.LEAVE_SELECTORS:
+            leave_clicks.append(timeout)
+            return True
+        return False
+
+    monkeypatch.setattr(runner, "click_any", fake_click)
+    result = runner.attend_meeting(OpenPage(), parsed)
+    assert result["status"] == "pass"
+    assert leave_clicks == [1000]
 
 
 def test_navigation_failure_inside_window_is_not_rewritten(monkeypatch):
