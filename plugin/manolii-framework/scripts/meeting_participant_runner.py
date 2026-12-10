@@ -259,10 +259,12 @@ def page_closed(page: Any) -> bool:
         return True
 
 
-def join_meeting(page: Any, payload: dict[str, Any]) -> None:
+def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> None:
     platform = payload["platform"]
     url = payload.get("start_url") or payload["join_url"]
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    if time.time() >= end_timestamp:
+        raise RuntimeError("meeting_window_expired")
     deadline = time.monotonic() + 180
     display_name = "Synthetic Test Participant"
     while time.monotonic() < deadline and not page_closed(page):
@@ -280,6 +282,8 @@ def join_meeting(page: Any, payload: dict[str, Any]) -> None:
                     page.locator(selector).first.is_visible(timeout=100)
                     for selector in LEAVE_SELECTORS
                 ):
+                    if time.time() >= end_timestamp:
+                        raise RuntimeError("meeting_window_expired")
                     return
                 page.wait_for_timeout(1000)
             raise TimeoutError("join_confirmation_timeout")
@@ -298,7 +302,12 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
         time.sleep(wait_seconds)
     if time.time() >= end.timestamp():
         raise RuntimeError("meeting_window_expired")
-    join_meeting(page, payload)
+    closed_at: list[float] = []
+    try:
+        page.on("close", lambda _page: closed_at.append(time.time()))
+    except Exception:
+        pass
+    join_meeting(page, payload, end.timestamp())
     joined_at = time.time()
     admissions = 0
     while time.time() < end.timestamp():
@@ -306,10 +315,18 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("attendance_incomplete")
         if click_any(page, ADMIT_SELECTORS, 300):
             admissions += 1
-        page.wait_for_timeout(5000)
+        remaining_ms = max(1, int((end.timestamp() - time.time()) * 1000))
+        page.wait_for_timeout(min(5000, remaining_ms))
     left = click_any(page, LEAVE_SELECTORS, 1000)
-    if not left and not page_closed(page):
-        raise RuntimeError("leave_incomplete")
+    if not left:
+        if not page_closed(page):
+            raise RuntimeError("leave_incomplete")
+        # Browser closure is acceptable only when the close event itself is
+        # known to have happened at or after the scheduled end. A close seen
+        # after the fact cannot prove that it did not happen during the final
+        # bounded attendance wait.
+        if not closed_at or closed_at[0] < end.timestamp():
+            raise RuntimeError("attendance_incomplete")
     return {
         "status": "pass",
         "run_id": payload["run_id"],

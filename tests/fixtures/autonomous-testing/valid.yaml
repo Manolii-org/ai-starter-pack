@@ -195,3 +195,5 @@
     name: release-evidence-consumed
   result: pass
   observed_at: "2026-01-01T00:30:00Z"
+  evidence:
+    run_id: run-2026-01-01-example

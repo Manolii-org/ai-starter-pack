@@ -21,8 +21,31 @@ from typing import Any
 
 try:
     import yaml
+    from yaml.composer import ComposerError
+    from yaml.events import AliasEvent
 except ImportError:  # pragma: no cover - environment dependent
     yaml = None
+
+if yaml is not None:
+    class DeclarationLoader(yaml.SafeLoader):
+        """Declaration YAML: timestamps stay strings and aliases stay forbidden."""
+
+        def compose_node(self, parent, index):
+            if self.check_event(AliasEvent):
+                event = self.get_event()
+                raise ComposerError(
+                    "while composing a declaration", None,
+                    "YAML aliases are forbidden", event.start_mark,
+                )
+            return super().compose_node(parent, index)
+
+    DeclarationLoader.yaml_implicit_resolvers = {
+        key: [
+            (tag, regexp) for tag, regexp in resolvers
+            if tag != "tag:yaml.org,2002:timestamp"
+        ]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
 
 try:
     import jsonschema
@@ -108,7 +131,7 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 if yaml is None:
                     errors.append(f"{rel}: PyYAML is required for YAML documents")
                     continue
-                items = [doc for doc in yaml.safe_load_all(text) if doc is not None]
+                items = [doc for doc in yaml.load_all(text, Loader=DeclarationLoader) if doc is not None]
                 if len(items) == 1 and isinstance(items[0], list):
                     items = items[0]
         except PARSE_ERRORS as exc:
@@ -368,6 +391,12 @@ def validate_references(indexed: dict[str, dict[str, dict[str, Any]]]) -> list[s
             errors.append(f"{evidence.get('__source')}: unknown capability binding {binding_id}")
         if matrix_id not in matrices:
             errors.append(f"{evidence.get('__source')}: unknown scenario matrix {matrix_id}")
+        run_cell_ids: set[str] = set()
+        for cell in evidence.get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in run_cell_ids:
+                errors.append(f"{evidence.get('__source')}: duplicate run evidence cell id {cell_id}")
+            run_cell_ids.add(cell_id)
     return errors
 
 
@@ -417,13 +446,13 @@ def probe_passed(
     return bool(latest and latest.get("result") == "pass")
 
 
-def probe_regressions(
+def probe_regression_details(
     probes: list[dict[str, Any]],
     ids: set[tuple[str, str]],
     universe: str,
     environment: str,
-) -> list[str]:
-    regressions: list[str] = []
+) -> list[tuple[str, str]]:
+    regressions: list[tuple[str, str]] = []
     seen: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     for probe in probes:
         subject = probe.get("subject", {})
@@ -447,8 +476,17 @@ def probe_regressions(
             continue
         result = probe.get("result")
         if result in REGRESSION_RESULTS:
-            regressions.append(f"{kind}/{subject_id}/{probe_class}/{probe_name}: {result}")
+            regressions.append((probe_class, f"{kind}/{subject_id}/{probe_class}/{probe_name}: {result}"))
     return regressions
+
+
+def probe_regressions(
+    probes: list[dict[str, Any]],
+    ids: set[tuple[str, str]],
+    universe: str,
+    environment: str,
+) -> list[str]:
+    return [text for _, text in probe_regression_details(probes, ids, universe, environment)]
 
 
 def qualifying_run(
@@ -487,6 +525,35 @@ def qualifying_run(
     return select_latest(candidates, "finished_at")
 
 
+def release_probe_for_run(
+    probes: list[dict[str, Any]],
+    binding_id: str,
+    universe: str,
+    environment: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    matching = [
+        probe for probe in probes
+        if probe.get("subject", {}).get("kind") == "release-gate"
+        and probe.get("subject", {}).get("id") == binding_id
+        and probe.get("probe", {}).get("class") == "release-gate"
+        and probe.get("universe") == universe
+        and probe.get("environment") == environment
+        and (probe.get("evidence") or {}).get("run_id") == run_id
+    ]
+    return select_latest(matching, "observed_at")
+
+
+REGRESSION_STAGE = {
+    "infrastructure": "provisioned",
+    "credential-resolution": "credentialled",
+    "runtime-configuration": "applied",
+    "vendor-positive": "probe_passing",
+    "vendor-negative": "probe_passing",
+    "release-gate": "release_gated",
+}
+
+
 def binding_maturity(
     binding: dict[str, Any],
     indexed: dict[str, dict[str, dict[str, Any]]],
@@ -509,8 +576,14 @@ def binding_maturity(
     universe = binding.get("universe")
     environment = binding.get("environment")
     matrix = indexed.get("scenario-matrix", {}).get((binding.get("acceptance") or {}).get("matrix"))
-    release_probe = latest_probe(
-        probes, "release-gate", binding_id, "release-gate", None, universe, environment
+    autonomous_run = qualifying_run(runs, binding, matrix, expected_product_revision)
+    run_id = str(autonomous_run.get("run_id", "")) if autonomous_run is not None else ""
+    run_finished = (
+        parse_time(str(autonomous_run.get("finished_at", ""))) if autonomous_run is not None else None
+    )
+    release_probe = (
+        release_probe_for_run(probes, binding_id, universe, environment, run_id)
+        if run_id else None
     )
     release_observed = (
         parse_time(str(release_probe.get("observed_at", ""))) if release_probe is not None else None
@@ -522,7 +595,11 @@ def binding_maturity(
         and release_cutoff <= release_observed <= reference_time
     )
 
-    autonomous_run = qualifying_run(runs, binding, matrix, expected_product_revision)
+    subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}
+    subject_ids.update(("connector-grant", grant_id) for grant_id in grant_ids)
+    subject_ids.update(("infrastructure", infra_id) for infra_id in infra_ids)
+    regression_details = probe_regression_details(probes, subject_ids, universe, environment)
+    regressions = [text for _, text in regression_details]
     checks = {
         "designed": True,
         "declared": not validate_references_for_one(binding, indexed),
@@ -553,8 +630,22 @@ def binding_maturity(
             for grant_id in grant_ids
         ),
         "autonomous_verified": autonomous_run is not None,
-        "release_gated": release_fresh and autonomous_run is not None,
+        "release_gated": bool(
+            release_fresh and autonomous_run is not None and run_finished is not None
+            and release_observed is not None and release_observed >= run_finished
+        ),
     }
+
+    # A regression remains active until the same named probe later passes. Do
+    # not advertise a maturity stage whose evidence family still has an
+    # unresolved expired/revoked/drifted receipt, even when a differently named
+    # receipt also passes.
+    for probe_class, _ in regression_details:
+        stage = REGRESSION_STAGE.get(probe_class)
+        if stage is None:
+            continue
+        for affected in MATURITY_ORDER[MATURITY_ORDER.index(stage):]:
+            checks[affected] = False
 
     state = "designed"
     next_requirement = None
@@ -565,10 +656,6 @@ def binding_maturity(
             next_requirement = stage
             break
 
-    subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}
-    subject_ids.update(("connector-grant", grant_id) for grant_id in grant_ids)
-    subject_ids.update(("infrastructure", infra_id) for infra_id in infra_ids)
-    regressions = probe_regressions(probes, subject_ids, universe, environment)
     return {
         "id": binding_id,
         "product": binding.get("product"),

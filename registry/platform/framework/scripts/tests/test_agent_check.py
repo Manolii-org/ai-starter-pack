@@ -3305,6 +3305,30 @@ class AgentCheckTests(unittest.TestCase):
         item = {"ready_paths": ["node_modules"], "ready_build_outputs": ["packages/alias/dist"]}
         self.assertIsNone(runner.ready_identity(self.root, item))
 
+    def test_symlinked_dependency_root_still_blocks_aliased_build_output_exclusion(self):
+        runner = load("agent-check")
+        installed = self.root / "deps/vendor"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "node_modules").symlink_to("deps", target_is_directory=True)
+        (self.root / "packages").mkdir()
+        (self.root / "packages/alias").symlink_to("../node_modules/vendor", target_is_directory=True)
+        item = {"ready_paths": ["node_modules"], "ready_build_outputs": ["packages/alias/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_linked_workspace_build_output_can_be_excluded_from_dependency_identity(self):
+        runner = load("agent-check")
+        (self.root / "node_modules").mkdir()
+        workspace = self.root / "packages/shared"
+        workspace.mkdir(parents=True)
+        (workspace / "index.js").write_text("workspace source")
+        (self.root / "node_modules/shared").symlink_to("../packages/shared", target_is_directory=True)
+        item = {
+            "ready_paths": ["node_modules", "node_modules/shared"],
+            "ready_build_outputs": ["packages/shared/dist"],
+        }
+        self.assertIsNotNone(runner.ready_identity(self.root, item))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)

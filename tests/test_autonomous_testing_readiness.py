@@ -361,7 +361,7 @@ def test_recursive_yaml_collection_is_rejected_without_source_excerpt(tmp_path):
     (tmp_path / "bad.yaml").write_text("a: &x\n  kind: fixture-identity\n  self: *x\n", encoding="utf-8")
     result = run_validator(tmp_path, "--format", "json")
     assert result.returncode == 1
-    assert "recursive collections are forbidden" in result.stdout
+    assert "parse error" in result.stdout
     assert "Traceback" not in result.stderr
     assert "fixture-identity" not in result.stdout
 
@@ -534,3 +534,104 @@ def test_acceptance_matrix_product_must_match_binding_product(tmp_path):
     assert result.returncode == 1
     assert "has product='other-product', expected 'example-product'" in result.stdout
     assert '"declared": false' in result.stdout
+
+
+def test_unquoted_yaml_timestamps_remain_declaration_strings(tmp_path):
+    text = FIXTURE.read_text(encoding="utf-8").replace(
+        '"2026-01-01T00:30:00Z"', '2026-01-01T00:30:00Z'
+    )
+    (tmp_path / "docs.yaml").write_text(text, encoding="utf-8")
+    result = run_validator(
+        tmp_path,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "release_gated"' in result.stdout
+
+
+def test_yaml_aliases_are_rejected_before_validation(tmp_path):
+    (tmp_path / "bad.yaml").write_text(
+        "base: &base\n  kind: fixture-identity\ncopy: *base\n",
+        encoding="utf-8",
+    )
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "parse error" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_duplicate_run_cell_ids_are_rejected(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["cells"].append({
+                "id": doc["cells"][0]["id"],
+                "status": "fail",
+                "summary": "conflicting duplicate result",
+            })
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "duplicate run evidence cell id" in result.stdout
+
+
+def test_release_receipt_must_identify_the_qualifying_run(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "release-gate":
+            doc["evidence"]["run_id"] = "run-from-another-matrix-execution"
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "autonomous_verified"' in result.stdout
+    assert '"release_gated": false' in result.stdout
+
+
+def test_release_receipt_must_follow_run_completion(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "release-gate":
+            doc["observed_at"] = "2026-01-01T00:19:00Z"
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "autonomous_verified"' in result.stdout
+    assert '"release_gated": false' in result.stdout
+
+
+def test_regression_caps_maturity_even_when_another_probe_name_passes(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    runtime = next(
+        doc for doc in docs
+        if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == "runtime-configuration"
+    )
+    revoked = copy.deepcopy(runtime)
+    revoked["id"] = "probe-runtime-revoked-old-name"
+    revoked["probe"]["name"] = "retired-runtime-config"
+    revoked["result"] = "revoked"
+    revoked["observed_at"] = "2026-01-01T00:01:30Z"
+    docs.append(revoked)
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "credentialled"' in result.stdout
+    assert '"next_requirement": "applied"' in result.stdout
+    assert "retired-runtime-config: revoked" in result.stdout
