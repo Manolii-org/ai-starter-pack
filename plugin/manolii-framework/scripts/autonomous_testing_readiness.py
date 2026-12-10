@@ -131,6 +131,7 @@ def unique_object_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 PARSE_ERRORS = (json.JSONDecodeError, DuplicateObjectMemberError) + ((yaml.YAMLError,) if yaml is not None else ())
 RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
+MAX_DECLARATION_DEPTH = 64
 KIND_BRANCHES = {
     "fixture-identity": 0,
     "connector-grant": 1,
@@ -178,23 +179,20 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 if yaml is None:
                     errors.append(f"{rel}: PyYAML is required for YAML documents")
                     continue
-                items = [doc for doc in yaml.load_all(text, Loader=DeclarationLoader) if doc is not None]
+                items = list(yaml.load_all(text, Loader=DeclarationLoader))
                 if len(items) == 1 and isinstance(items[0], list):
                     items = items[0]
-        except PARSE_ERRORS + (ValueError,) as exc:
+        except PARSE_ERRORS + (ValueError, RecursionError) as exc:
             errors.append(f"{rel}: {parse_error_summary(exc)}")
             continue
         for index, item in enumerate(items):
             if not isinstance(item, dict):
                 errors.append(f"{rel}#{index + 1}: document must be an object")
                 continue
-            invalid_paths = invalid_key_paths(item)
-            for invalid_path in invalid_paths:
-                if "<recursive>" in invalid_path:
-                    errors.append(f"{rel}#{index + 1}:{invalid_path}: recursive collections are forbidden")
-                else:
-                    errors.append(f"{rel}#{index + 1}:{invalid_path}: mapping keys must be strings")
-            if any("<recursive>" in invalid_path for invalid_path in invalid_paths):
+            shape_errors = declaration_shape_errors(item)
+            for invalid_path, reason in shape_errors:
+                errors.append(f"{rel}#{index + 1}:{invalid_path}: {reason}")
+            if shape_errors:
                 continue
             item = dict(item)
             item["__source"] = str(rel)
@@ -216,32 +214,35 @@ def parse_error_summary(exc: Exception) -> str:
     return f"parse error ({type(exc).__name__}){location}"
 
 
-def invalid_key_paths(
-    value: Any,
-    path: tuple[str, ...] = (),
-    ancestors: set[int] | None = None,
-) -> list[str]:
-    invalid: list[str] = []
-    if not isinstance(value, (dict, list)):
-        return invalid
-    if ancestors is None:
-        ancestors = set()
-    identity = id(value)
-    if identity in ancestors:
-        return [".".join((*path, "<recursive>")) or "<recursive>"]
-    ancestors.add(identity)
-    if isinstance(value, dict):
-        for key, child in value.items():
-            key_text = key if isinstance(key, str) else f"<{type(key).__name__}>"
-            child_path = (*path, str(key_text))
-            if not isinstance(key, str):
-                invalid.append(".".join(child_path) or "<root>")
-            invalid.extend(invalid_key_paths(child, child_path, ancestors))
-    else:
-        for index, child in enumerate(value):
-            invalid.extend(invalid_key_paths(child, (*path, str(index)), ancestors))
-    ancestors.remove(identity)
-    return invalid
+def declaration_shape_errors(value: Any) -> list[tuple[str, str]]:
+    """Return JSON-compatibility and recursion errors without recursive descent."""
+    errors: list[tuple[str, str]] = []
+    stack: list[tuple[Any, tuple[str, ...], frozenset[int]]] = [(value, (), frozenset())]
+    while stack:
+        current, path, ancestors = stack.pop()
+        display_path = ".".join(path) or "<root>"
+        if len(path) > MAX_DECLARATION_DEPTH:
+            errors.append((display_path, "excessive nesting is forbidden"))
+            continue
+        if isinstance(current, (dict, list)):
+            identity = id(current)
+            if identity in ancestors:
+                errors.append((".".join((*path, "<recursive>")) or "<recursive>", "recursive collections are forbidden"))
+                continue
+            next_ancestors = ancestors | {identity}
+            if isinstance(current, dict):
+                for key, child in current.items():
+                    key_text = key if isinstance(key, str) else f"<{type(key).__name__}>"
+                    child_path = (*path, str(key_text))
+                    if not isinstance(key, str):
+                        errors.append((".".join(child_path) or "<root>", "mapping keys must be strings"))
+                    stack.append((child, child_path, next_ancestors))
+            else:
+                for index, child in enumerate(current):
+                    stack.append((child, (*path, str(index)), next_ancestors))
+        elif current is not None and not isinstance(current, (str, int, float, bool)):
+            errors.append((display_path, f"unsupported declaration value type {type(current).__name__}"))
+    return errors
 
 
 def secret_key_forbidden(key: str, in_secret_ref: bool) -> bool:
@@ -650,12 +651,24 @@ def release_evidence_pair(
     release_cutoff: datetime,
     reference_time: datetime,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    probes_by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for probe in probes:
+        if (
+            probe.get("subject", {}).get("kind") == "release-gate"
+            and probe.get("subject", {}).get("id") == binding_id
+            and probe.get("probe", {}).get("class") == "release-gate"
+            and probe.get("universe") == universe
+            and probe.get("environment") == environment
+        ):
+            run_id = str((probe.get("evidence") or {}).get("run_id", ""))
+            if run_id:
+                probes_by_run[run_id].append(probe)
     pairs: list[tuple[datetime, datetime, dict[str, Any], dict[str, Any]]] = []
     for run in runs:
         run_id = str(run.get("run_id", ""))
         if not run_id:
             continue
-        probe = release_probe_for_run(probes, binding_id, universe, environment, run_id)
+        probe = select_latest(probes_by_run.get(run_id, []), "observed_at")
         if probe is None or probe.get("result") != "pass":
             continue
         observed = parse_time(str(probe.get("observed_at", "")))
@@ -846,6 +859,35 @@ def validate_references_for_one(
                 f"scenario matrix {matrix_id} has product={matrix.get('product')!r}, "
                 f"expected {binding.get('product')!r}"
             )
+        cell_ids: set[str] = set()
+        for cell in matrix.get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in cell_ids:
+                errors.append(f"duplicate scenario matrix cell id {cell_id}")
+            cell_ids.add(cell_id)
+    run_ids: set[tuple[str, str, str]] = set()
+    for evidence in indexed.get("run-evidence", {}).values():
+        if evidence.get("binding_ref") != binding.get("id"):
+            continue
+        started = parse_time(str(evidence.get("started_at", "")))
+        finished = parse_time(str(evidence.get("finished_at", "")))
+        if started > finished:
+            errors.append("run evidence finished before it started")
+        scope = (
+            str(evidence.get("universe")),
+            str(evidence.get("environment")),
+            str(evidence.get("run_id")),
+        )
+        if all(scope):
+            if scope in run_ids:
+                errors.append(f"duplicate run_id {evidence.get('run_id')} for capability binding")
+            run_ids.add(scope)
+        run_cell_ids: set[str] = set()
+        for cell in evidence.get("cells", []):
+            cell_id = cell.get("id")
+            if cell_id in run_cell_ids:
+                errors.append(f"duplicate run evidence cell id {cell_id}")
+            run_cell_ids.add(cell_id)
     return errors
 
 
@@ -957,6 +999,25 @@ def main() -> int:
     }
     if args.require_state and not report["bindings"]:
         report["errors"].append("--require-state requires at least one capability-binding document")
+    require_state_failed = False
+    if args.require_state and not report["errors"]:
+        required = maturity_rank(args.require_state)
+        below = [
+            binding["id"] for binding in report["bindings"]
+            if maturity_rank(binding["state"]) < required
+        ]
+        regressed = [
+            binding["id"] for binding in report["bindings"]
+            if binding["regressions"]
+        ]
+        if below or regressed:
+            require_state_failed = True
+            report["require_state_failure"] = {
+                "required_state": args.require_state,
+                "below_required_state": below,
+                "active_regressions": regressed,
+            }
+
     if args.format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -964,16 +1025,20 @@ def main() -> int:
 
     if report["errors"]:
         return 1
-    if args.require_state:
-        required = maturity_rank(args.require_state)
-        immature = [
-            binding for binding in report["bindings"]
-            if maturity_rank(binding["state"]) < required or binding["regressions"]
-        ]
-        if immature:
-            if args.format == "text":
-                print(f"error: {len(immature)} binding(s) below required state {args.require_state}")
-            return 2
+    if require_state_failed:
+        if args.format == "text":
+            failure = report["require_state_failure"]
+            if failure["below_required_state"]:
+                print(
+                    f"error: {len(failure['below_required_state'])} binding(s) below required state "
+                    f"{args.require_state}: {', '.join(failure['below_required_state'])}"
+                )
+            if failure["active_regressions"]:
+                print(
+                    f"error: {len(failure['active_regressions'])} binding(s) have active regressions: "
+                    f"{', '.join(failure['active_regressions'])}"
+                )
+        return 2
     return 0
 
 

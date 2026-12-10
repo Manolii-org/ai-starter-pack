@@ -144,6 +144,107 @@ def test_join_confirmation_selectors_include_platform_hangup_controls():
     assert "button[data-tid='call-hangup']" in source
     assert "Leave call" in source
     assert "join_confirmation_timeout" in source
+    assert "Join from your browser" in source
+    assert "waiting_room_visible" in source
+
+
+def test_document_navigation_boundary_aborts_host_or_meeting_escape():
+    value = payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/wc/123456789/join",
+    )
+    calls = []
+
+    class Request:
+        def __init__(self, url, resource_type="document"):
+            self.url = url
+            self.resource_type = resource_type
+
+    class Route:
+        def __init__(self, url, resource_type="document"):
+            self.request = Request(url, resource_type)
+
+        def abort(self):
+            calls.append("abort")
+
+        def continue_(self):
+            calls.append("continue")
+
+    runner.enforce_document_boundary(Route("https://example.zoom.us/wc/123456789/join"), value)
+    runner.enforce_document_boundary(Route("https://example.zoom.us/wc/987654321/join"), value)
+    runner.enforce_document_boundary(Route("https://evil.example/"), value)
+    runner.enforce_document_boundary(Route("https://evil.example/tracker.js", "script"), value)
+    assert calls == ["continue", "abort", "abort", "continue"]
+
+
+def test_document_navigation_boundary_applies_only_to_the_main_frame():
+    value = payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/wc/123456789/join",
+    )
+    calls = []
+    main_frame = type("Frame", (), {"parent_frame": None})()
+    child_frame = type("Frame", (), {"parent_frame": main_frame})()
+    page = type("Page", (), {"main_frame": main_frame})()
+
+    class Request:
+        def __init__(self, url, frame):
+            self.url = url
+            self.resource_type = "document"
+            self.frame = frame
+
+    class Route:
+        def __init__(self, url, frame):
+            self.request = Request(url, frame)
+
+        def abort(self):
+            calls.append("abort")
+
+        def continue_(self):
+            calls.append("continue")
+
+    runner.enforce_document_boundary(Route("https://evil.example/embed", child_frame), value, page)
+    runner.enforce_document_boundary(Route("https://evil.example/main", main_frame), value, page)
+    assert calls == ["continue", "abort"]
+
+
+def test_waiting_room_controls_are_not_positive_join_evidence():
+    end = datetime.now(UTC).timestamp() + 5
+
+    class Locator:
+        def __init__(self, visible):
+            self.first = self
+            self.visible = visible
+
+        def is_visible(self, timeout=0):
+            return self.visible
+
+    class Page:
+        admitted = False
+
+        def locator(self, selector):
+            visible = "waiting room" in selector or "Leave" in selector
+            if self.admitted and "Mute" in selector:
+                visible = True
+            if self.admitted and "waiting room" in selector:
+                visible = False
+            return Locator(visible)
+
+    page = Page()
+    assert runner.waiting_room_visible(page, end)
+    assert runner.any_visible(page, runner.LEAVE_SELECTORS, 100, end)
+    assert not runner.in_meeting_visible(page, "zoom", end)
+    assert not (
+        not runner.waiting_room_visible(page, end)
+        and runner.in_meeting_visible(page, "zoom", end)
+        and runner.any_visible(page, runner.LEAVE_SELECTORS, 100, end)
+    )
+    page.admitted = True
+    assert (
+        not runner.waiting_room_visible(page, end)
+        and runner.in_meeting_visible(page, "zoom", end)
+        and runner.any_visible(page, runner.LEAVE_SELECTORS, 100, end)
+    )
 
 
 def test_flite_speech_requires_bounded_speech_text():
@@ -260,6 +361,7 @@ def test_failed_leave_is_not_reported_as_success(monkeypatch):
             return None
 
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+    monkeypatch.setattr(runner, "in_meeting_visible", lambda page, platform, end_timestamp: True)
     monkeypatch.setattr(runner, "click_any", lambda page, selectors, timeout, end_timestamp=None, verify_page=None: False)
     try:
         runner.attend_meeting(OpenPage(), parsed)
@@ -418,6 +520,7 @@ def test_admission_expiry_proceeds_to_scheduled_leave(monkeypatch):
     now = [parsed["_end"].timestamp() - 0.001]
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+    monkeypatch.setattr(runner, "in_meeting_visible", lambda page, platform, end_timestamp: True)
 
     class OpenPage:
         def is_closed(self):
@@ -462,6 +565,7 @@ def test_attendance_wait_is_not_dispatched_after_window_end(monkeypatch):
     waits = []
     monkeypatch.setattr(runner.time, "time", lambda: now[0])
     monkeypatch.setattr(runner, "join_meeting", lambda page, value, end_timestamp: None)
+    monkeypatch.setattr(runner, "in_meeting_visible", lambda page, platform, end_timestamp: True)
 
     class OpenPage:
         def is_closed(self):
@@ -500,8 +604,20 @@ def test_zoom_start_url_must_identify_the_same_meeting():
         join_url="https://example.zoom.us/j/123456789",
         start_url="https://example.zoom.us/wc/123456789/join",
     ))
+    validate_payload(payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/wc/join/123456789",
+        start_url="https://example.zoom.us/wc/123456789/start",
+    ))
+    validate_payload(payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/wc/123456789/start",
+        start_url="https://example.zoom.us/j/123456789",
+    ))
     for start_url in (
         "https://example.zoom.us/s/987654321",
+        "https://example.zoom.us/wc/join/987654321",
+        "https://example.zoom.us/wc/987654321/start",
         "https://example.zoom.us/my/personal-room",
     ):
         try:
@@ -514,6 +630,28 @@ def test_zoom_start_url_must_identify_the_same_meeting():
             assert str(exc) == "invalid_start_url"
         else:
             raise AssertionError("mismatched Zoom start_url accepted")
+
+
+def test_numeric_teams_meeting_identity_is_verifiable():
+    validate_payload(payload(
+        join_url="https://teams.microsoft.com/meet/1234567890123?p=synthetic",
+    ))
+
+    class Page:
+        url = "https://teams.microsoft.com/v2/#/meet/1234567890123"
+
+    parsed = runner.validate_payload(payload(
+        join_url="https://teams.microsoft.com/meet/1234567890123?p=synthetic",
+    ))
+    runner.require_approved_meeting_page(Page(), parsed)
+
+    Page.url = "https://teams.microsoft.com/v2/#/meet/9876543210987"
+    try:
+        runner.require_approved_meeting_page(Page(), parsed)
+    except runner.MeetingNavigationEscape:
+        pass
+    else:
+        raise AssertionError("different numeric Teams meeting accepted")
 
 
 def test_teams_browser_prompt_is_dismissed_before_prejoin(monkeypatch):

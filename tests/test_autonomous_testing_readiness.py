@@ -972,3 +972,121 @@ def test_oversized_integer_conversion_is_a_per_file_parse_error(tmp_path):
         assert result.returncode == 1
         assert "parse error" in result.stdout
         assert "Traceback" not in result.stderr
+
+
+def test_explicit_null_yaml_document_is_rejected(tmp_path):
+    (tmp_path / "bad.yaml").write_text("---\n...\n", encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "document must be an object" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_non_json_yaml_value_type_is_rejected_before_schema_validation(tmp_path):
+    (tmp_path / "bad.yaml").write_text(
+        "kind: fixture-identity\nid: bad-binary\npayload: !!binary aGVsbG8=\n",
+        encoding="utf-8",
+    )
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "unsupported declaration value type bytes" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_deep_yaml_nesting_is_rejected_without_recursive_scan_crash(tmp_path):
+    value = "leaf"
+    for _ in range(80):
+        value = "[" + value + "]"
+    (tmp_path / "bad.yaml").write_text("kind: fixture-identity\nid: deep\npayload: " + value + "\n", encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "excessive nesting is forbidden" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_invalid_duplicate_run_cells_do_not_yield_autonomous_maturity(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["cells"].append(copy.deepcopy(doc["cells"][0]))
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert "duplicate run evidence cell id" in json.dumps(report["errors"])
+    assert report["bindings"][0]["state"] == "designed"
+    assert report["bindings"][0]["checks"]["declared"] is False
+
+
+def test_require_state_json_distinguishes_low_maturity_and_active_regressions(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    drifted = copy.deepcopy(docs[5])
+    drifted["id"] = "probe-infra-drifted"
+    drifted["result"] = "drifted"
+    drifted["observed_at"] = "2026-01-02T00:00:00Z"
+    docs.append(drifted)
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--require-state", "release_gated",
+        "--product-revision", "example-revision",
+        "--format", "json",
+    )
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    failure = report["require_state_failure"]
+    assert failure["below_required_state"] == ["example-product-uat"]
+    assert failure["active_regressions"] == ["example-product-uat"]
+
+
+def test_active_regression_is_not_misreported_as_below_satisfied_required_state(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    regressed = copy.deepcopy(docs[-1])
+    regressed["id"] = "probe-release-gate-drifted"
+    regressed["result"] = "drifted"
+    regressed["observed_at"] = "2026-01-02T00:00:00Z"
+    docs.append(regressed)
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--require-state", "applied",
+        "--format", "json",
+    )
+    assert result.returncode == 2
+    failure = json.loads(result.stdout)["require_state_failure"]
+    assert failure["below_required_state"] == []
+    assert failure["active_regressions"] == ["example-product-uat"]
+
+
+def test_top_level_meeting_runners_is_rejected_as_misplaced_dependency(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "capability-binding":
+            runners = doc["requires"].pop("meeting_runners")
+            doc["meeting_runners"] = runners
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "violates additionalProperties False" in result.stdout
+
+
+def test_resource_scope_rejects_misspelled_unknown_keys(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc["resource_scope"]["approved_resource"] = doc["resource_scope"].pop("approved_resources")
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "violates additionalProperties False" in result.stdout
+
+
+def test_yaml_ordered_map_tuple_values_are_rejected_as_non_json_types(tmp_path):
+    (tmp_path / "bad.yaml").write_text(
+        "kind: fixture-identity\nid: tuple-value\npayload: !!omap\n  - a: 1\n",
+        encoding="utf-8",
+    )
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "unsupported declaration value type tuple" in result.stdout
+    assert "Traceback" not in result.stderr

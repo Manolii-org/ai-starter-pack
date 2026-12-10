@@ -295,6 +295,17 @@ _JS_ENV_REFERENCE = re.compile(
     rf"(?:process\.env\.{_ENV_NAME}|process\.env\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
 )
 _JS_DECLARATION = re.compile(r"(?:(?:export[ \t]+)?(?:const|let|var)[ \t]+)")
+_LOWERCASE_ENV_NAME = r"[a-z][A-Za-z0-9_]*"
+_LOWERCASE_ENV_REFERENCE = (
+    rf"(?:(?:os\.getenv|os\.environ\.get)\(\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\)"
+    rf"|os\.environ\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\]"
+    rf"|process\.env\.{_LOWERCASE_ENV_NAME}"
+    rf"|process\.env\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\])"
+)
+_LOWERCASE_ENV_ASSIGNMENT = re.compile(
+    r"(?i:\b[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*)"
+    rf"\s*(?::=|[:=])\s*\(?\s*{_LOWERCASE_ENV_REFERENCE}"
+)
 _REFERENCE_TARGET_ASSIGNMENT = re.compile(
     r"(?P<head>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)"
     r"(?P<target>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?P<rhs>.*)$"
@@ -641,7 +652,8 @@ def _require_safe_packet(value) -> None:
             pieces.append(item[offset:])
             generic_text = "".join(pieces)
             if (any(pattern.search(item) for pattern in patterns)
-                    or _CREDENTIAL_ASSIGNMENT.search(generic_text)):
+                    or _CREDENTIAL_ASSIGNMENT.search(generic_text)
+                    or _LOWERCASE_ENV_ASSIGNMENT.search(item)):
                 raise ValueError("sensitive review material requires approved sanitized evidence")
         elif isinstance(item, dict):
             for key, child in item.items():
