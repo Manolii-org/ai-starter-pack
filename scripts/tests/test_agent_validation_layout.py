@@ -40,6 +40,8 @@ def commit(root, message="fixture"):
 def snapshot(root):
     result = {}
     for path in root.rglob("*"):
+        if str(path.relative_to(root)) == ".git/objects/maintenance.lock":
+            continue
         if path.is_symlink():
             result[str(path.relative_to(root))] = ("link", path.lstat().st_mode, os.readlink(path))
         elif path.is_file():

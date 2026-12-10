@@ -764,6 +764,21 @@ class AgentCheckTests(unittest.TestCase):
         self.assertNotIn("Git index flags hide", result.stderr)
         self.assertNotIn("src/value.py", json.loads(result.stdout)["paths"])
 
+    def test_unchanged_absent_sparse_gitlink_does_not_select_checks(self):
+        self.git("update-index", "--add", "--cacheinfo", "160000," + self.git("rev-parse", "HEAD").decode().strip() + ",module")
+        (self.root / "module").mkdir()
+        self.git("commit", "-qm", "empty gitlink")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.root / "module").rmdir()
+        self.git("update-index", "--skip-worktree", "module")
+        self.assertTrue(self.git("ls-files", "-t", "module").decode().startswith("S "))
+        runner = load("agent-check")
+        index_identity = self.git("ls-files", "--stage", "module").decode().split()[1]
+        self.assertEqual(runner.raw_tracked_inputs(self.root)["module"], ("160000-sparse", index_identity))
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertNotIn("module", plan["paths"])
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+
     def test_absent_sparse_gitlink_matches_stage_zero_index_without_reuse(self):
         initial = self.git("rev-parse", "HEAD").decode().strip()
         self.git("update-index", "--add", "--cacheinfo", "160000," + initial + ",module")
@@ -3297,6 +3312,28 @@ class AgentCheckTests(unittest.TestCase):
         output.symlink_to(installed, target_is_directory=True)
         self.assertNotEqual(changed_source, runner.ready_identity(self.root, item))
 
+    def test_build_output_dependency_appearing_during_walk_disables_identity(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        output = package / "dist"
+        output.mkdir(parents=True)
+        (output / "index.js").write_text("generated output")
+        item = {"ready_paths": ["packages"],
+                "ready_build_outputs": ["packages/shared/dist"]}
+        real_scan = runner.output_contains_dependency_root
+        calls = []
+
+        def scan_then_create(root, target):
+            calls.append(target)
+            if len(calls) == 1:
+                (target / "node_modules").mkdir()
+                return False
+            return real_scan(root, target)
+
+        with mock.patch.object(runner, "output_contains_dependency_root", side_effect=scan_then_create):
+            self.assertIsNone(runner.ready_identity(self.root, item))
+        self.assertGreaterEqual(len(calls), 2)
+
     def test_symlinked_workspace_alias_excludes_the_same_declared_build_output(self):
         runner = load("agent-check")
         package = self.root / "packages/shared"
@@ -3413,6 +3450,36 @@ class AgentCheckTests(unittest.TestCase):
         self.assertFalse(runner.output_contains_dependency_root(self.root, output))
         missing = (self.root / "packages/shared/missing").resolve()
         self.assertFalse(runner.output_contains_dependency_root(self.root, missing))
+
+    def test_generated_output_scan_descriptor_usage_is_width_independent(self):
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        for index in range(120):
+            (output / f"child-{index}").mkdir()
+        runner = load("agent-check")
+        real_open, real_close = os.open, os.close
+        active: set[int] = set()
+        maximum = 0
+
+        def counting_open(*args, **kwargs):
+            nonlocal maximum
+            descriptor = real_open(*args, **kwargs)
+            active.add(descriptor)
+            maximum = max(maximum, len(active))
+            return descriptor
+
+        def counting_close(descriptor):
+            active.discard(descriptor)
+            return real_close(descriptor)
+
+        open_mock = mock.Mock(side_effect=counting_open)
+        with (
+            mock.patch.object(runner.os, "open", open_mock),
+            mock.patch.object(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {open_mock}),
+            mock.patch.object(runner.os, "close", side_effect=counting_close),
+        ):
+            self.assertFalse(runner.output_contains_dependency_root(self.root, output))
+        self.assertLess(maximum, 30)
 
     def test_generated_output_nested_symlink_fails_closed(self):
         output = self.root / "packages/shared/dist"

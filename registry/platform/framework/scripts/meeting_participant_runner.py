@@ -95,6 +95,35 @@ TEAMS_CONTINUE_BROWSER_SELECTORS = [
     "button:has-text('Continue on this browser')",
     "a:has-text('Continue on this browser')",
 ]
+ZOOM_BROWSER_JOIN_SELECTORS = [
+    "a:has-text('Join from your browser')",
+    "button:has-text('Join from your browser')",
+]
+WAITING_ROOM_SELECTORS = [
+    "text=/waiting room/i",
+    "text=/waiting for the host/i",
+    "text=/host will let you in/i",
+    "text=/please wait/i",
+    "text=/let you in soon/i",
+]
+IN_MEETING_SELECTORS = {
+    "teams": [
+        "button[data-tid='microphone-button']",
+        "button[aria-label*='Mute' i]",
+        "button[aria-label*='Unmute' i]",
+    ],
+    "meet": [
+        "[role='button'][aria-label*='microphone' i]",
+        "[role='button'][aria-label*='camera' i]",
+    ],
+    "zoom": [
+        "button[aria-label*='Mute' i]",
+        "button[aria-label*='Unmute' i]",
+        "button[aria-label*='Start Video' i]",
+        "button[aria-label*='Stop Video' i]",
+        "button[aria-label*='Participants' i]",
+    ],
+}
 
 
 class RunnerInputError(ValueError):
@@ -131,8 +160,21 @@ def valid_host(platform: str, url: str) -> bool:
 
 def zoom_meeting_identity(url: str) -> str | None:
     path = urlsplit(url).path
-    match = re.fullmatch(r"/[js]/(\d+)/?", path) or re.fullmatch(r"/wc/(\d+)/join/?", path)
-    return match.group(1) if match else None
+    for pattern in (r"/[js]/(\d+)/?", r"/wc/(\d+)/(join|start)/?", r"/wc/join/(\d+)/?"):
+        match = re.fullmatch(pattern, path)
+        if match:
+            return match.group(1)
+    return None
+
+
+def teams_meeting_identity(url: str) -> str | None:
+    parts = urlsplit(url)
+    subject = unquote(parts.path + "#" + parts.fragment)
+    matches = set(re.findall(r"meeting_[A-Za-z0-9_-]+@thread\.[A-Za-z0-9]+", subject))
+    if len(matches) == 1:
+        return matches.pop()
+    numeric = set(re.findall(r"(?:^|#)/meet/(\d+)(?:[/?#]|$)", subject))
+    return f"meet:{numeric.pop()}" if len(numeric) == 1 else None
 
 
 def meeting_identity(platform: str, url: str) -> str | None:
@@ -142,10 +184,7 @@ def meeting_identity(platform: str, url: str) -> str | None:
         match = re.fullmatch(r"/([a-z0-9-]+)/?", urlsplit(url).path)
         return match.group(1) if match else None
     if platform == "teams":
-        parts = urlsplit(url)
-        subject = unquote(parts.path + "#" + parts.fragment)
-        matches = set(re.findall(r"meeting_[A-Za-z0-9_-]+@thread\.[A-Za-z0-9]+", subject))
-        return matches.pop() if len(matches) == 1 else None
+        return teams_meeting_identity(url)
     return None
 
 
@@ -159,6 +198,51 @@ def require_approved_meeting_page(page: Any, payload: dict[str, Any]) -> None:
     expected_identity = meeting_identity(platform, expected_url)
     if expected_identity is not None and meeting_identity(platform, current_url) != expected_identity:
         raise MeetingNavigationEscape("meeting_navigation_escape")
+
+
+def require_approved_document_url(payload: dict[str, Any], url: str) -> None:
+    platform = payload["platform"]
+    if not valid_host(platform, url):
+        raise MeetingNavigationEscape("meeting_navigation_escape")
+    expected_url = payload.get("start_url") or payload["join_url"]
+    expected_identity = meeting_identity(platform, expected_url)
+    if expected_identity is not None and meeting_identity(platform, url) == expected_identity:
+        return
+    if expected_identity is None:
+        return
+    # Bootstrap document request: hash-routed meetings whose identity lives in
+    # the URL fragment lose the fragment when Playwright routes the request, so
+    # the routed URL no longer matches the expected thread identity. Accept the
+    # request when the routed URL's origin (scheme, host, path) matches the
+    # expected URL; full identity validation still runs in
+    # require_approved_meeting_page once the page has loaded.
+    try:
+        expected_parts = urlsplit(expected_url)
+        routed_parts = urlsplit(url)
+    except ValueError:
+        raise MeetingNavigationEscape("meeting_navigation_escape") from None
+    if (
+        (routed_parts.scheme or "").lower() == (expected_parts.scheme or "").lower()
+        and (routed_parts.hostname or "").lower() == (expected_parts.hostname or "").lower()
+        and routed_parts.path == expected_parts.path
+        and not routed_parts.query
+        and not routed_parts.fragment
+    ):
+        return
+    raise MeetingNavigationEscape("meeting_navigation_escape")
+
+
+def enforce_document_boundary(route: Any, payload: dict[str, Any], page: Any | None = None) -> None:
+    request = route.request
+    frame = getattr(request, "frame", None)
+    is_main_document = page is None or getattr(frame, "parent_frame", None) is None
+    if getattr(request, "resource_type", None) == "document" and is_main_document:
+        try:
+            require_approved_document_url(payload, request.url)
+        except MeetingNavigationEscape:
+            route.abort()
+            return
+    route.continue_()
 
 
 def validate_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -359,11 +443,35 @@ def page_closed(page: Any) -> bool:
         return True
 
 
+def any_visible(page: Any, selectors: list[str], timeout_ms: int, end_timestamp: float) -> bool:
+    for selector in selectors:
+        try:
+            if page.locator(selector).first.is_visible(
+                timeout=meeting_window_timeout(timeout_ms, end_timestamp)
+            ):
+                return True
+        except MeetingWindowExpired:
+            raise
+        except Exception:
+            continue
+    return False
+
+
+def waiting_room_visible(page: Any, end_timestamp: float) -> bool:
+    return any_visible(page, WAITING_ROOM_SELECTORS, 100, end_timestamp)
+
+
+def in_meeting_visible(page: Any, platform: str, end_timestamp: float) -> bool:
+    return any_visible(page, IN_MEETING_SELECTORS[platform], 100, end_timestamp)
+
+
 def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> None:
     platform = payload["platform"]
     url = payload.get("start_url") or payload["join_url"]
     navigation_timeout = meeting_window_timeout(60000, end_timestamp)
     try:
+        if hasattr(page, "route"):
+            page.route("**/*", lambda route: enforce_document_boundary(route, payload, page))
         page.goto(
             url,
             wait_until="domcontentloaded",
@@ -388,6 +496,8 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
 
     if platform == "teams":
         click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, end_timestamp, verify_page=verify_page)
+    if platform == "zoom":
+        click_any(page, ZOOM_BROWSER_JOIN_SELECTORS, 1500, end_timestamp, verify_page=verify_page)
     deadline = time.monotonic() + 180
     display_name = "Synthetic Test Participant"
     while (
@@ -398,6 +508,8 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
         require_approved_meeting_page(page, payload)
         if platform == "teams":
             click_any(page, TEAMS_CONTINUE_BROWSER_SELECTORS, 250, end_timestamp, verify_page=verify_page)
+        if platform == "zoom":
+            click_any(page, ZOOM_BROWSER_JOIN_SELECTORS, 250, end_timestamp, verify_page=verify_page)
         click_any(page, AUDIO_SETUP_BUTTONS, 250, end_timestamp, verify_page=verify_page)
         fill_any(page, JOIN_SELECTORS[platform], display_name, end_timestamp=end_timestamp, verify_page=verify_page)
         if click_any(page, JOIN_BUTTONS[platform], 500, end_timestamp, verify_page=verify_page):
@@ -413,11 +525,10 @@ def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> No
                 except Exception:
                     pass
                 click_any(page, AUDIO_SETUP_BUTTONS, 300, end_timestamp, verify_page=verify_page)
-                if any(
-                    page.locator(selector).first.is_visible(
-                        timeout=meeting_window_timeout(100, end_timestamp)
-                    )
-                    for selector in LEAVE_SELECTORS
+                if (
+                    not waiting_room_visible(page, end_timestamp)
+                    and in_meeting_visible(page, platform, end_timestamp)
+                    and any_visible(page, LEAVE_SELECTORS, 100, end_timestamp)
                 ):
                     if time.time() >= end_timestamp:
                         raise RuntimeError("meeting_window_expired")
@@ -476,6 +587,19 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
             break
         page.wait_for_timeout(min(5000, remaining_ms))
     require_approved_meeting_page(page, payload)
+    if not page_closed(page):
+        try:
+            page.mouse.move(640, 720)
+        except Exception:
+            pass
+        # The scheduled end drives joining and admission. Once attendance has
+        # been accepted, the final visibility check confirms the in-meeting
+        # UI shape on its own bounded observation budget so an exhausted
+        # meeting deadline cannot silence the `is_visible` loop via
+        # `meeting_window_timeout` and skip the leave attempt.
+        visibility_budget_end = time.time() + 1.0
+        if not in_meeting_visible(page, payload["platform"], visibility_budget_end):
+            raise RuntimeError("attendance_incomplete")
     left = click_any(page, LEAVE_SELECTORS, 1000, verify_page=verify_page)
     if not left:
         if not page_closed(page):

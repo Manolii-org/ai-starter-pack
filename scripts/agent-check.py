@@ -877,9 +877,9 @@ def raw_tracked_inputs(root: Path) -> dict:
     for index_entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
         if index_entry:
             metadata, index_name = index_entry.split(b"\t", 1)
-            mode, _, index_stage = metadata.decode("ascii").split()
-            index_modes[os.fsdecode(index_name)] = (mode, index_stage)
-    result = {}
+            mode, index_identity, index_stage = metadata.decode("ascii").split()
+            index_modes[os.fsdecode(index_name)] = (mode, index_stage, index_identity)
+    result: dict[str, tuple[str, str]] = {}
     for entry in git(root, "ls-files", "-t", "-z").split(b"\0"):
         if not entry:
             continue
@@ -891,7 +891,10 @@ def raw_tracked_inputs(root: Path) -> dict:
             require_content_path_scope(path)
             raise ValueError(f"linked tracked parent: {name}")
         if not os.path.lexists(path):
-            if entry[:1] != b"S" or index_modes.get(name) == ("160000", "0"):
+            index_state = index_modes.get(name)
+            if entry[:1] == b"S" and index_state is not None and index_state[:2] == ("160000", "0"):
+                result[name] = ("160000-sparse", index_state[2])
+            elif entry[:1] != b"S":
                 result[name] = ("missing", "")
             continue
         if path.is_symlink():
@@ -1056,7 +1059,7 @@ def working_tree_matches_base(root: Path, name: str, actual: tuple, baseline: tu
         return False
     mode, identity = baseline
     if mode == "160000":
-        return actual == baseline
+        return actual[1] == identity and actual[0] in {"160000", "160000-sparse"}
     if actual[0] != mode:
         regular = {"100644", "100755"}
         file_mode = git(root, "config", "--type=bool", "--default=true", "--get", "core.filemode").strip()
@@ -1123,7 +1126,8 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
                 # An uninitialized Gitlink may have no working directory.
                 # Preserve the existing rule to bind its index and avoid reuse.
                 matches_working = actual is not None and (
-                    (index[name][0] == "160000" and actual[0] == "missing")
+                    (index[name][0] == "160000" and actual[0] in {"missing", "160000-sparse"}
+                     and (actual[0] == "missing" or actual[1] == index[name][1]))
                     or (actual == index[name] and name not in conversion_paths and not global_conversion)
                     or working_tree_matches_base(root, name, actual, index[name]))
             if not matches_working:
@@ -1338,7 +1342,14 @@ def output_contains_dependency_root(root: Path, output: Path) -> bool:
     leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     root_fd = -1
     output_fd = -1
-    pending: list[int] = []
+    frames: list[dict[str, int | list[str] | None]] = []
+
+    def close_frame(frame: dict[str, int | list[str] | None]) -> None:
+        descriptor = frame["fd"]
+        if isinstance(descriptor, int) and descriptor != -1:
+            os.close(descriptor)
+            frame["fd"] = -1
+
     try:
         root_fd = os.open(root, directory_flags)
         current = os.dup(root_fd)
@@ -1359,16 +1370,20 @@ def output_contains_dependency_root(root: Path, output: Path) -> bool:
         details = os.fstat(output_fd)
         if not stat.S_ISDIR(details.st_mode):
             return False
-        pending.append(output_fd)
+        frames.append({"fd": output_fd, "children": None, "index": 0})
         output_fd = -1
         entries = 0
         visited: set[tuple[int, int]] = set()
-        while pending:
-            descriptor = pending.pop()
-            try:
+        while frames:
+            frame = frames[-1]
+            descriptor = frame["fd"]
+            assert isinstance(descriptor, int)
+            if frame["children"] is None:
                 target = os.fstat(descriptor)
                 identity = (target.st_dev, target.st_ino)
                 if identity in visited:
+                    close_frame(frame)
+                    frames.pop()
                     continue
                 visited.add(identity)
                 children = []
@@ -1384,15 +1399,23 @@ def output_contains_dependency_root(root: Path, output: Path) -> bool:
                                 children.append(entry.name)
                         except OSError:
                             return True
-                for child in children:
-                    pending.append(os.open(child, directory_flags, dir_fd=descriptor))
-            finally:
-                os.close(descriptor)
+                frame["children"] = children
+            frame_children = frame["children"]
+            assert isinstance(frame_children, list)
+            index = frame["index"]
+            assert isinstance(index, int)
+            if index >= len(frame_children):
+                close_frame(frame)
+                frames.pop()
+                continue
+            frame["index"] = index + 1
+            child_fd = os.open(frame_children[index], directory_flags, dir_fd=descriptor)
+            frames.append({"fd": child_fd, "children": None, "index": 0})
     except (OSError, RuntimeError, ValueError):
         return True
     finally:
-        for descriptor in pending:
-            os.close(descriptor)
+        for frame in frames:
+            close_frame(frame)
         if output_fd != -1:
             os.close(output_fd)
         if root_fd != -1:
@@ -1438,7 +1461,8 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 dependency_roots.append(dependency_root)
         build_outputs = set()
         for output in item.get("ready_build_outputs", []):
-            resolved = (root / output).resolve()
+            declared_output = root / output
+            resolved = declared_output.parent.resolve() / declared_output.name
             try:
                 relative_output = resolved.relative_to(root)
             except ValueError:
@@ -1623,6 +1647,9 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
             for dependency_root in discovered_dependency_roots
         ):
             return None
+        for output in build_outputs:
+            if output_contains_dependency_root(root, output):
+                return None
         return digest.hexdigest()
     except SourceScopeError:
         raise  # A scope hold is not an unknown identity that permits execution.

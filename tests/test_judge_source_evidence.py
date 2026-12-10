@@ -763,6 +763,15 @@ def test_python_reference_inside_enclosing_call_cannot_hide_next_line_fallback()
         j._require_safe_packet(multiline)
 
 
+def test_lowercase_multiline_environment_reference_is_refused():
+    multiline = 'api_key = (\n    os.getenv("lowercase_name")\n)'
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(multiline)
+    multiline_js = 'const password =\n  process.env.lowercase_name;'
+    with pytest.raises(ValueError, match="sensitive review material"):
+        j._require_safe_packet(multiline_js)
+
+
 def test_environment_reference_exemption_does_not_hide_later_assignments_or_catalog():
     mixed = 'token = os.getenv("TOKEN");\npassword = offline_fixture_value'
     with pytest.raises(ValueError, match="sensitive review material"):
@@ -862,6 +871,15 @@ def test_many_unicode_references_preserve_exact_projection_and_other_secrets():
     mixed = j._source_text(source + "password = offline_fixture_value\n", "source.py")
     with pytest.raises(ValueError, match="sensitive review material"):
         j._require_safe_packet(j._numbered_source(mixed))
+
+
+
+
+def test_lowercase_assignment_probe_does_not_backtrack_quadratically():
+    source = "token" * 4000 + "\n"
+    started = time.perf_counter()
+    assert j._lowercase_credential_assignment(source) is False
+    assert time.perf_counter() - started < 0.5
 
 
 def test_unresolved_group_is_not_a_survivor(repo):
