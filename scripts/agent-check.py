@@ -1345,9 +1345,14 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     try:
         dependency_roots = []
         for name in item.get("ready_paths", []):
-            if "node_modules" not in Path(name).parts:
+            parts = Path(name).parts
+            if "node_modules" not in parts:
                 continue
-            dependency_root = ready_path(root, name).resolve()
+            # Bind the containing dependency container, not a package target
+            # inside it. A linked workspace package may legitimately resolve
+            # back into the repository while its generated output is excluded.
+            container = Path(*parts[:parts.index("node_modules") + 1])
+            dependency_root = ready_path(root, str(container)).resolve()
             try:
                 dependency_root.relative_to(root)
             except ValueError:

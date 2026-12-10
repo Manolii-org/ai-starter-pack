@@ -144,11 +144,14 @@ recognised rather than rejected. Unterminated raw lines remain refused because
 line-oriented evidence cannot prove that an enclosing expression or automatic
 semicolon insertion does not continue the assignment on the next line. Complete
 tracked Python source may still be proved by the existing AST/source binding.
-Catalog matches and every other unproved diff text remain strict. The screen is
-file-wide: one non-exempt assignment anywhere in a file refuses that file's
-complete serialized review input, so unrelated windows from that file must not
-be adjudicated as safely admitted context. Refusal is unavailable remote
-coverage, never a clean review.
+Catalog matches and every other unproved diff text remain strict. Judge's
+complete-source-file evidence screen is file-wide: one non-exempt assignment
+anywhere in a file refuses that file's complete serialized review input, so
+unrelated windows from that file must not be adjudicated as safely admitted
+source evidence. Specialist diff-window review is narrower: it screens the
+actual serialized diff window, so a safe window can remain admissible even
+when unsafe text exists elsewhere in the same file. Either refusal is
+unavailable remote coverage, never a clean review.
 
 Classifier, specialist, broad-agent and Judge calls default to the owner's
 configured HTTPS review router (`SECURITY_REVIEW_MODE=governed`). A Messages
