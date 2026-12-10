@@ -16,6 +16,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
 STEPS = {s.get("name"): s for s in WORKFLOW["jobs"]["tag"]["steps"]}
+APP_TOKEN_STEP = {
+    "name": "Mint release App token",
+    "id": "app",
+    "uses": "actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510",
+    "with": {"app-id": "${{ vars.RELEASE_APP_ID }}",
+             "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+             "permission-contents": "write"},
+}
 
 
 def _validate(tag: str) -> int:
@@ -140,11 +148,15 @@ def _publish(root: Path, repo: Path, tag: str, *, sha: str = "", notes: str = ""
            "GITHUB_OUTPUT": str(output), "FIXTURE_REPO": str(repo),
            "FIXTURE_CALLS": str(calls), "FIXTURE_RESPONSES": json.dumps(responses or {}),
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_TERMINAL_PROMPT": "0"}
+           "GIT_TERMINAL_PROMPT": "0", "APP_ID": "123456", "HAS_KEY": "true"}
     results = []
     for step in (WORKFLOW if workflow is None else workflow)["jobs"]["tag"]["steps"]:
         if "run" not in step:
-            raise AssertionError("unreviewed non-shell tag writer")
+            # The only reviewed non-shell step mints the release App token,
+            # which the fixture supplies as GH_TOKEN.
+            if step != APP_TOKEN_STEP:
+                raise AssertionError("unreviewed non-shell tag writer")
+            continue
         proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True,
                               text=True, timeout=15)
         results.append(proc)
@@ -253,19 +265,40 @@ def test_ambiguous_ref_response_never_becomes_pass_or_overwrite_recovery(tmp_pat
     assert not any(c["method"] in {"PATCH", "DELETE"} for c in first["calls"] + second["calls"])
 
 
+def test_missing_release_app_fails_before_any_api_call(tmp_path):
+    repo, _retained, _selected = _repository(tmp_path)
+    gate = STEPS["Require the release App"]["run"]
+    for app_id, has_key in (("", "true"), ("123456", "false"), ("", "false")):
+        proc = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, timeout=10,
+                              env={"PATH": os.defpath, "APP_ID": app_id, "HAS_KEY": has_key})
+        assert proc.returncode != 0
+        assert "Release App not configured" in proc.stderr
+    assert STEPS["Require the release App"]["env"] == {
+        "APP_ID": "${{ vars.RELEASE_APP_ID }}",
+        "HAS_KEY": "${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}"}
+
+
 def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"tag", "sha", "notes"}
     assert inputs["tag"]["required"] is True
     assert inputs["sha"]["default"] == inputs["notes"]["default"] == ""
     tag = WORKFLOW["jobs"]["tag"]
-    assert set(WORKFLOW["jobs"]) == {"tag", "security-diff", "outcome"}
+    assert set(WORKFLOW["jobs"]) == {"tag", "publish", "security-diff", "outcome"}
     assert tag["concurrency"]["cancel-in-progress"] is False
     assert tag["concurrency"]["group"].endswith("inputs.tag }}")
     assert tag["timeout-minutes"] == 5
-    assert [s["name"] for s in tag["steps"]] == ["Validate tag format", "Create tag ref"]
+    assert [s["name"] for s in tag["steps"]] == [
+        "Validate tag format", "Require the release App", "Mint release App token", "Create tag ref"]
     assert "env" not in tag and "GH_TOKEN" not in STEPS["Validate tag format"]["env"]
-    assert "secrets.GITHUB_TOKEN" in STEPS["Create tag ref"]["env"]["GH_TOKEN"]
+    # Release identity: tags are written with the release App token only.
+    assert STEPS["Create tag ref"]["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
+    assert "secrets.GITHUB_TOKEN" not in yaml.safe_dump(tag)
+    assert WORKFLOW["permissions"] == {"contents": "read"}
+    assert tag["environment"] == WORKFLOW["jobs"]["publish"]["environment"] == "release"
+    publish = WORKFLOW["jobs"]["publish"]
+    assert publish["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
+    assert publish["if"] == "${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}"
     assert WORKFLOW["jobs"]["security-diff"]["permissions"] == {"contents": "read"}
     assert WORKFLOW["jobs"]["outcome"]["needs"] == "tag"
     assert "FAILED: 'failure'" in WORKFLOW["jobs"]["outcome"]["steps"][0]["with"]["script"]
