@@ -923,12 +923,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--product-revision",
-        help="exact product revision required in live run evidence; when omitted, use the passing runtime-configuration receipt",
+        help="exact product revision required in live run evidence; optional only below release_gated, where a passing runtime-configuration receipt may infer it",
     )
     args = parser.parse_args()
 
     if not math.isfinite(args.release_evidence_max_age_hours) or args.release_evidence_max_age_hours <= 0:
         parser.error("--release-evidence-max-age-hours must be a finite positive number")
+    if args.require_state == "release_gated" and not args.product_revision:
+        parser.error("--product-revision is required when --require-state release_gated")
     if args.reference_time:
         if not RFC3339_DATETIME.fullmatch(args.reference_time):
             parser.error("--reference-time must be an RFC3339 timestamp with at most microsecond precision")

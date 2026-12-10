@@ -1325,58 +1325,77 @@ READY_IDENTITY_MAX_BYTES = 2_000_000_000
 READY_IDENTITY_CONTRACT = "agent-ready-content/v3"
 
 
-def output_contains_dependency_root(output: Path) -> bool:
-    """Conservatively detect dependency containers hidden inside generated output.
-
-    A missing or non-directory output is a fresh build path that simply has no
-    declared dependency walk yet, so the caller should not lose readiness over
-    it. Listing errors during the scan, by contrast, propagate to a hit so a
-    redirected entry cannot widen the walk outside the owning repository.
-    """
-    try:
-        if not output.is_dir():
-            return False
-    except OSError:
+def output_contains_dependency_root(root: Path, output: Path) -> bool:
+    """Fail closed when generated output cannot be scanned inside the owner root."""
+    if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
+            or os.open not in os.supports_dir_fd or os.scandir not in os.supports_fd):
         return True
-    bounded = READY_IDENTITY_MAX_ENTRIES
-    directory_flags = (
-        os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    )
-
-    def scan(descriptor: int, counter: list[int]) -> bool:
+    try:
+        relative = output.relative_to(root)
+    except ValueError:
+        return True
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    root_fd = -1
+    output_fd = -1
+    pending: list[int] = []
+    try:
+        root_fd = os.open(root, directory_flags)
+        current = os.dup(root_fd)
         try:
-            with os.scandir(descriptor) as stream:
-                for entry in stream:
-                    counter[0] += 1
-                    if counter[0] > bounded:
-                        return True
-                    if entry.name == "node_modules":
-                        return True
-                    if entry.is_dir(follow_symlinks=False):
-                        try:
-                            child = os.open(entry.name, directory_flags, dir_fd=descriptor)
-                        except OSError:
-                            # Cannot re-open this child as a nofollow directory;
-                            # treat as a hit so a redirected entry cannot pass
-                            # silently.
+            try:
+                for part in relative.parts[:-1]:
+                    following = os.open(part, directory_flags, dir_fd=current)
+                    os.close(current)
+                    current = following
+                if relative.parts:
+                    output_fd = os.open(relative.parts[-1], leaf_flags, dir_fd=current)
+                else:
+                    output_fd = os.dup(current)
+            except FileNotFoundError:
+                return False
+        finally:
+            os.close(current)
+        details = os.fstat(output_fd)
+        if not stat.S_ISDIR(details.st_mode):
+            return False
+        pending.append(output_fd)
+        output_fd = -1
+        entries = 0
+        visited: set[tuple[int, int]] = set()
+        while pending:
+            descriptor = pending.pop()
+            try:
+                target = os.fstat(descriptor)
+                identity = (target.st_dev, target.st_ino)
+                if identity in visited:
+                    continue
+                visited.add(identity)
+                children = []
+                with os.scandir(descriptor) as stream:
+                    for entry in stream:
+                        entries += 1
+                        if entries > READY_IDENTITY_MAX_ENTRIES or entry.name == "node_modules":
                             return True
                         try:
-                            if scan(child, counter):
-                                return True
-                        finally:
-                            os.close(child)
-        except OSError:
-            return True
-        return False
-
-    try:
-        anchor = os.open(str(output), directory_flags)
-    except OSError:
+                            if entry.is_dir(follow_symlinks=False):
+                                children.append(entry.name)
+                        except OSError:
+                            return True
+                for child in children:
+                    pending.append(os.open(child, directory_flags, dir_fd=descriptor))
+            finally:
+                os.close(descriptor)
+    except (OSError, RuntimeError, ValueError):
         return True
-    try:
-        return scan(anchor, [0])
     finally:
-        os.close(anchor)
+        for descriptor in pending:
+            os.close(descriptor)
+        if output_fd != -1:
+            os.close(output_fd)
+        if root_fd != -1:
+            os.close(root_fd)
+    return False
 
 
 def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str | None:
@@ -1433,7 +1452,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 return None
             build_outputs.add(resolved)
         for output in build_outputs:
-            if output_contains_dependency_root(output):
+            if output_contains_dependency_root(root, output):
                 return None
     except (OSError, RuntimeError, ValueError):
         return None

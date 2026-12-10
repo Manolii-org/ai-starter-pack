@@ -33,7 +33,7 @@ Declare these public-safe documents in the owning private repository or control 
 
 The versioned JSON Schema is `schemas/autonomous-testing/autonomous-testing.v1.schema.json`. Public examples must use reserved invalid names such as `example.invalid` and fictional IDs.
 
-Timestamps use RFC3339 with at most microsecond precision. Runtime-configuration receipts record the deployed revision in `evidence.product_revision`; release-gate receipts record the consumed execution in `evidence.run_id`. Without an explicit `--product-revision`, the validator uses the passing runtime-configuration receipt revision and withholds revision-bound stages when that evidence is absent or mismatched. A `run_id` must be unique within its capability binding, universe and environment, and run evidence cannot finish before it starts.
+Timestamps use RFC3339 with at most microsecond precision. Runtime-configuration receipts record the deployed revision in `evidence.product_revision`; release-gate receipts record the consumed execution in `evidence.run_id`. Below `release_gated`, an omitted `--product-revision` uses the passing runtime-configuration receipt revision and revision-bound stages are withheld when that evidence is absent or mismatched. `release_gated` always requires an explicit `--product-revision` because protected release evidence must bind the exact revision being released. A `run_id` must be unique within its capability binding, universe and environment, and run evidence cannot finish before it starts.
 
 ## Secret boundary
 
@@ -87,7 +87,7 @@ python3 scripts/autonomous_testing_readiness.py tests/fixtures/autonomous-testin
 
 Do not run that fixture command from a private registry mirror: the mirror contains the validator at `registry/platform/framework/scripts/` but not the upstream test fixtures. In a mirror checkout, point the validator at that universe's own approved declaration directory instead.
 
-Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`. Requiring `autonomous_verified` or `release_gated` also requires `--product-revision` so stale evidence from another product revision cannot qualify the assertion. Use `--reference-time` only for deterministic fixture validation, not real release gates.
+Release-gate freshness defaults to 24 hours and can be set explicitly with `--release-evidence-max-age-hours`. Pass `--product-revision` to bind revision-aware assertions to the evaluated product revision; it is mandatory for `release_gated` because that state concerns the exact revision being released. For `autonomous_verified` and lower states, an omitted value may be inferred from the passing runtime-configuration receipt. Use `--reference-time` only for deterministic fixture validation, not real release gates.
 
 Use `--require-state` in CI/release lanes only when the target environment is expected to have reached that state. A newly declared integration should honestly report `designed` or `declared`; do not fabricate probes.
 

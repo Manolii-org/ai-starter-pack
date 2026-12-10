@@ -510,13 +510,21 @@ def test_teams_browser_prompt_is_dismissed_before_prejoin(monkeypatch):
     end = datetime.now(UTC).timestamp() + 30
     calls = []
 
+    continuation_results = iter([False, True])
+
     def fake_click(page, selectors, timeout, end_timestamp=None):
-        calls.append(selectors)
+        if selectors is runner.TEAMS_CONTINUE_BROWSER_SELECTORS:
+            result = next(continuation_results, False)
+            calls.append((selectors, timeout, result))
+            return result
         return False
 
     class Page:
         def goto(self, *args, **kwargs):
             return None
+
+        def is_closed(self):
+            return False
 
         def wait_for_timeout(self, milliseconds):
             return None
@@ -536,4 +544,6 @@ def test_teams_browser_prompt_is_dismissed_before_prejoin(monkeypatch):
         assert str(exc) == "join_timeout"
     else:
         raise AssertionError("join unexpectedly succeeded")
-    assert calls and calls[0] is runner.TEAMS_CONTINUE_BROWSER_SELECTORS
+    assert len(calls) >= 2
+    assert calls[0] == (runner.TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, False)
+    assert calls[1] == (runner.TEAMS_CONTINUE_BROWSER_SELECTORS, 250, True)

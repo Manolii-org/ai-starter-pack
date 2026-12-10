@@ -354,8 +354,9 @@ def test_reusable_lane_requires_immutable_pack_ref_before_hydration():
     assert "product_revision" in inputs
     validate = steps[names.index("Validate declarations and maturity")]
     assert validate["env"]["PRODUCT_REVISION"] == "${{ inputs.product_revision }}"
-    assert "passing runtime-configuration receipt" in inputs["product_revision"]["description"]
-    assert "product_revision is required" not in validate["run"]
+    assert "mandatory for release_gated" in inputs["product_revision"]["description"]
+    assert '"$REQUIRE_STATE" == release_gated' in validate["run"]
+    assert "product_revision is required when require_state is release_gated" in validate["run"]
     assert '"${product_args[@]}"' in validate["run"]
 
 
@@ -469,15 +470,16 @@ def test_wrong_product_revision_does_not_release_gate(tmp_path):
     assert '"release_gated": false' in result.stdout
 
 
-def test_release_gated_defaults_to_runtime_configuration_revision():
+def test_release_gated_requires_product_revision_argument():
     result = run_validator(
         FIXTURE.parent,
         "--require-state", "release_gated",
         "--format", "json",
         "--reference-time", "2026-01-01T01:00:00Z",
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert '"release_gated": true' in result.stdout
+    assert result.returncode == 2
+    assert "--product-revision is required when --require-state release_gated" in result.stderr
+    assert not result.stdout
 
 
 def test_future_run_and_probe_evidence_do_not_count_at_reference_time(tmp_path):
@@ -832,6 +834,26 @@ def test_missing_grant_secret_ref_prevents_dependent_declared_state(tmp_path):
     assert report["bindings"][0]["checks"]["declared"] is False
 
 
+def test_revision_bound_checks_are_false_without_any_product_revision(tmp_path):
+    docs = [
+        doc for doc in copy.deepcopy(load_docs())
+        if not (
+            doc["kind"] == "probe-receipt"
+            and doc["probe"]["class"] == "runtime-configuration"
+        )
+    ]
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["checks"]["autonomous_verified"] is False
+    assert report["bindings"][0]["checks"]["release_gated"] is False
+
+
 def test_runtime_and_release_receipts_require_identity_evidence(tmp_path):
     for probe_class, field in (
         ("runtime-configuration", "product_revision"),
@@ -890,7 +912,6 @@ def test_release_gate_accepts_an_earlier_run_with_its_own_fresh_receipt(tmp_path
     assert '"state": "release_gated"' in result.stdout
 
 
-
 def test_duplicate_yaml_mapping_keys_are_rejected_before_schema_validation(tmp_path):
     (tmp_path / "bad.yaml").write_text(
         "kind: fixture-identity\nkind: connector-grant\n",
@@ -900,7 +921,6 @@ def test_duplicate_yaml_mapping_keys_are_rejected_before_schema_validation(tmp_p
     assert result.returncode == 1
     assert "parse error" in result.stdout
     assert "Traceback" not in result.stderr
-
 
 
 def test_unhashable_yaml_mapping_key_is_reported_without_crashing(tmp_path):
