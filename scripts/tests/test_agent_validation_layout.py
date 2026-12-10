@@ -117,6 +117,15 @@ def imported(source):
     return module
 
 
+def test_recovery_journal_state_rejects_hardlinked_file(tmp_path):
+    module = imported(ROOT)
+    journal = tmp_path / "layout-recovery.json"
+    journal.write_text("{}")
+    os.link(journal, tmp_path / "layout-recovery-alias.json")
+    with pytest.raises(ValueError, match="single-link"):
+        module.state(journal, max_bytes=1024, single_link=True)
+
+
 def test_local_git_reads_refuse_network_protocols(tmp_path, monkeypatch):
     module = imported(ROOT)
     calls = []
