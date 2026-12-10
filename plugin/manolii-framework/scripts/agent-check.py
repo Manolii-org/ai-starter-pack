@@ -1329,7 +1329,7 @@ READY_IDENTITY_MAX_BYTES = 2_000_000_000
 READY_IDENTITY_CONTRACT = "agent-ready-content/v3"
 
 
-def output_contains_dependency_root(root: Path, output: Path) -> bool:
+def output_contains_dependency_root(root: Path, output: Path, *, entries_budget: list[int] | None = None) -> bool:
     """Fail closed when generated output cannot be scanned inside the owner root."""
     if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
             or os.open not in os.supports_dir_fd or os.scandir not in os.supports_fd):
@@ -1372,7 +1372,8 @@ def output_contains_dependency_root(root: Path, output: Path) -> bool:
             return False
         frames.append({"fd": output_fd, "children": None, "index": 0})
         output_fd = -1
-        entries = 0
+        if entries_budget is None:
+            entries_budget = [READY_IDENTITY_MAX_ENTRIES]
         visited: set[tuple[int, int]] = set()
         while frames:
             frame = frames[-1]
@@ -1389,8 +1390,8 @@ def output_contains_dependency_root(root: Path, output: Path) -> bool:
                 children = []
                 with os.scandir(descriptor) as stream:
                     for entry in stream:
-                        entries += 1
-                        if entries > READY_IDENTITY_MAX_ENTRIES or entry.name == "node_modules":
+                        entries_budget[0] -= 1
+                        if entries_budget[0] < 0 or entry.name == "node_modules":
                             return True
                         try:
                             if entry.is_symlink():
@@ -1477,14 +1478,14 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                            for dependency_root in dependency_roots)):
                 return None
             build_outputs.add(resolved)
-        for output in build_outputs:
-            if output_contains_dependency_root(root, output):
-                return None
+    except SourceScopeError:
+        raise  # A scope hold is not an unknown identity that permits execution.
     except (OSError, RuntimeError, ValueError):
         return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
     discovered_dependency_roots: set[Path] = set()
+    reached_build_outputs: set[Path] = set()
     missing_paths: list[Path] = []
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -1569,6 +1570,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         finally:
             os.close(descriptor)
 
+    scan_budget = [READY_IDENTITY_MAX_ENTRIES]
     visited: set[Path] = set()
     try:
         root_identity = state(os.fstat(root_fd))[:3]
@@ -1583,6 +1585,14 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
             remaining_entries -= 1
             if remaining_entries < 0 or not add(name, path, details):
                 return None
+            try:
+                resolved_ready_path = path.resolve(strict=True)
+            except (FileNotFoundError, RuntimeError):
+                resolved_ready_path = path
+            if resolved_ready_path in build_outputs:
+                reached_build_outputs.add(resolved_ready_path)
+                if output_contains_dependency_root(root, resolved_ready_path, entries_budget=scan_budget):
+                    return None
             # Exit frames keep each ancestor descriptor live until its whole
             # subtree has been inspected. A buffered listing alone is not proof
             # that new or replaced inputs were absent during the content walk.
@@ -1628,6 +1638,9 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                     # Match the declared physical path and keep symlinks and installed packages bound.
                     if real / entry in build_outputs and (stat.S_ISDIR(entry_details.st_mode)
                                                           or stat.S_ISREG(entry_details.st_mode)):
+                        reached_build_outputs.add(real / entry)
+                        if output_contains_dependency_root(root, real / entry, entries_budget=scan_budget):
+                            return None
                         continue
                     relative = f"{logical}/{entry}"
                     if not add(relative, full, entry_details):
@@ -1642,13 +1655,22 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         # resolves inside any dependency container reached during the walk,
         # that exclusion could omit installed dependency bytes; decline reuse.
         if any(
-            output.is_relative_to(dependency_root)
+            output in reached_build_outputs and output.is_relative_to(dependency_root)
             for output in build_outputs
             for dependency_root in discovered_dependency_roots
         ):
             return None
-        for output in build_outputs:
-            if output_contains_dependency_root(root, output):
+        # Scan only exclusions actually encountered in the dependency walk. An
+        # unrelated stale output cannot disqualify an otherwise exact identity.
+        # Parent outputs already cover nested outputs, and one shared entry
+        # budget bounds the total post-walk scan rather than each output alone.
+        scan_outputs = {
+            output for output in reached_build_outputs
+            if not any(output != parent and output.is_relative_to(parent)
+                       for parent in reached_build_outputs)
+        }
+        for output in scan_outputs:
+            if output_contains_dependency_root(root, output, entries_budget=scan_budget):
                 return None
         return digest.hexdigest()
     except SourceScopeError:

@@ -176,7 +176,7 @@
     product: example-revision
     infrastructure: example-infra-revision
     matrix: 1
-    fixture_declaration_hash: examplehash
+    fixture_declaration_hash: d053f9fc5533543790a3c0956385e7433ed4aef56d9da7c2842ad3e52a622009
   evidence_class: verified_live
   human_steps: 0
   cells:

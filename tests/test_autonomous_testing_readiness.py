@@ -42,6 +42,7 @@ def test_valid_fixture_reaches_release_gated(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"state": "release_gated"' in result.stdout
     assert '"errors": []' in result.stdout
+    assert '"fixture_declaration_hash": "d053f9fc5533543790a3c0956385e7433ed4aef56d9da7c2842ad3e52a622009"' in result.stdout
 
 
 def test_unknown_connector_reference_is_an_error(tmp_path):
@@ -1166,3 +1167,98 @@ def test_release_gate_regression_recovers_with_a_valid_replacement_pair(tmp_path
     report = json.loads(result.stdout)
     assert report["bindings"][0]["state"] == "release_gated"
     assert report["bindings"][0]["regressions"] == []
+
+
+def test_stale_fixture_hash_does_not_qualify_autonomous_evidence(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["revisions"]["fixture_declaration_hash"] = "0" * 64
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["state"] == "probe_passing"
+    assert report["bindings"][0]["checks"]["autonomous_verified"] is False
+
+
+def test_fixture_declaration_change_invalidates_historical_run_evidence(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "fixture-identity":
+            doc["identity"]["display_name"] = "Renamed Synthetic Organiser"
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["checks"]["autonomous_verified"] is False
+
+
+def test_lowercase_rfc3339_forms_are_accepted_consistently(tmp_path):
+    docs = copy.deepcopy(load_docs())
+
+    def lowercase_times(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"observed_at", "started_at", "finished_at"} and isinstance(child, str):
+                    value[key] = child.replace("T", "t").replace("Z", "z")
+                else:
+                    lowercase_times(child)
+        elif isinstance(value, list):
+            for child in value:
+                lowercase_times(child)
+
+    lowercase_times(docs)
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01t01:00:00z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["bindings"][0]["state"] == "release_gated"
+
+
+def test_unloadable_evidence_file_suppresses_maturity_evaluation(tmp_path):
+    write_docs(tmp_path, load_docs())
+    (tmp_path / "broken.yaml").write_text("kind: probe-receipt\nid: [unterminated\n", encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert "parse error" in json.dumps(report["errors"])
+    assert report["bindings"] == []
+
+
+def test_duplicate_document_identity_suppresses_maturity_evaluation(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    docs.append(copy.deepcopy(next(doc for doc in docs if doc["kind"] == "probe-receipt")))
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert "duplicate" in json.dumps(report["errors"])
+    assert report["bindings"] == []
+
+
+def test_non_finite_numbers_are_rejected_and_suppress_maturity(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "fixture-identity":
+            doc["metadata"] = {"fixture_cost": float("nan")}
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert "non-finite numbers are forbidden" in json.dumps(report["errors"])
+    assert report["bindings"] == []

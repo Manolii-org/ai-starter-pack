@@ -104,7 +104,7 @@ Use `--require-state` in CI/release lanes only when the target environment is ex
 
 ## Meeting-runner requirement
 
-Calendar or conferencing APIs alone do not prove an attended meeting. Realistic end-to-end coverage usually needs a controlled runner that can join, wait in a lobby, admit participants, generate synthetic audio, leave/end and capture redacted evidence.
+Calendar or conferencing APIs alone do not prove an attended meeting. Realistic end-to-end coverage usually needs a controlled runner that can join, wait in a lobby, generate synthetic audio, leave/end and capture redacted evidence. Lobby admission is a security-sensitive vendor action and must remain with the meeting owner or an explicitly verified owning adapter.
 
 Vendor constraints change; verify current official documentation before implementation. At the time this skill was written:
 
@@ -114,7 +114,7 @@ Vendor constraints change; verify current official documentation before implemen
 
 A runner may be browser automation, mobile emulation, a device farm or a vendor-sanctioned bot client. Label runner evidence separately from pure API evidence because selectors, consent screens and anti-automation policy can drift independently.
 
-This pack includes `scripts/meeting_participant_runner.py` as a reference isolated-browser runner contract. It reads one bounded JSON instruction on stdin, launches a fresh non-persistent Chromium context with fake media devices, joins Microsoft Teams, Google Meet or Zoom web meetings as a synthetic participant, clicks lobby-admission controls when they appear, leaves at the scheduled end and emits one bounded sanitised JSON result. Join URLs must expose a verifiable platform meeting identity; the runner re-checks the current vendor origin and that identity before browser actions and before reporting success. It intentionally omits meeting URLs, DOM content, screenshots and credentials from output. Its explicit `synthetic-tone` mode evidences browser join-UI attendance with local fake-media injection only, not vendor-observed audio or transcript content. Its optional `flite-speech` mode synthesises bounded approved fixture text through a provisioned ffmpeg/flite dependency and fails closed when that dependency is absent; even then the owning product must validate the actual transcription/notes path before claiming semantic content evidence. Treat it as a reference adapter: the owning product still must provision the runner host, browser and speech dependencies, vendor fixture policies and any sign-in mechanism, then validate the exact live path before claiming attended-meeting evidence.
+This pack includes `scripts/meeting_participant_runner.py` as a reference isolated-browser runner contract. It reads one bounded JSON instruction on stdin, launches a fresh non-persistent Chromium context with fake media devices, joins Microsoft Teams, Google Meet or Zoom web meetings as a synthetic participant, leaves at the scheduled end and emits one bounded sanitised JSON result. It never clicks lobby-admission controls; admission remains with the meeting owner or a separately verified owning adapter. Join URLs must expose a verifiable platform meeting identity; the runner re-checks the current vendor origin and that identity before browser actions and before reporting success. It intentionally omits meeting URLs, DOM content, screenshots and credentials from output. Its explicit `synthetic-tone` mode evidences browser join-UI attendance with local fake-media injection only, not vendor-observed audio or transcript content. Its optional `flite-speech` mode synthesises bounded approved fixture text through a provisioned ffmpeg/flite dependency and fails closed when that dependency is absent; even then the owning product must validate the actual transcription/notes path before claiming semantic content evidence. Treat it as a reference adapter: the owning product still must provision the runner host, browser and speech dependencies, vendor fixture policies and any sign-in mechanism, then validate the exact live path before claiming attended-meeting evidence.
 
 ## Adoption procedure
 
@@ -123,7 +123,7 @@ This pack includes `scripts/meeting_participant_runner.py` as a reference isolat
 3. Inventory live infrastructure and secret-reference resolution without printing values.
 4. Add positive and negative vendor probes. Record probe receipts with timestamps and sanitised evidence references.
 5. Provision runners and synthetic participant profiles before claiming attended-meeting coverage.
-6. Execute the matrix and emit run evidence bound to exact product, infrastructure, fixture and matrix revisions.
+6. Execute the matrix and emit run evidence bound to exact product, infrastructure, fixture and matrix revisions. `fixture_declaration_hash` must be the SHA-256 hex digest of the canonical JSON array of current fixture declarations sorted by fixture id, using UTF-8, sorted object keys, no whitespace, and no `__source` metadata; the validator recomputes and reports that digest as `fixture_declaration_hash` for each binding, and stale fixture evidence does not qualify.
 7. Wire the freshness/maturity check into the owning release gate only after the evidence is trustworthy.
 8. Keep production rollout in its own protected lane. UAT autonomy must never activate production by side effect.
 

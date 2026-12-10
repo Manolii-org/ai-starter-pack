@@ -928,7 +928,8 @@
               "minimum": 1
             },
             "fixture_declaration_hash": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
             }
           }
         },
@@ -988,7 +989,7 @@
           ]
         }
       },
-      "description": "Evidence for one matrix execution. Partial evidence may omit optional revision fields, but verified-live qualification requires fixture_declaration_hash and infrastructure revision metadata whenever the binding declares infrastructure dependencies."
+      "description": "Evidence for one matrix execution. Partial evidence may omit optional revision fields, but verified-live qualification requires fixture_declaration_hash to match the validator-computed SHA-256 digest of the current fixture declarations, and infrastructure revision metadata whenever the binding declares infrastructure dependencies."
     }
   }
 }

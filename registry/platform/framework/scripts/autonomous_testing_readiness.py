@@ -10,6 +10,7 @@ run evidence. It never reads secret values.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -130,7 +131,7 @@ def unique_object_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 PARSE_ERRORS = (json.JSONDecodeError, DuplicateObjectMemberError) + ((yaml.YAMLError,) if yaml is not None else ())
-RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
+RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
 MAX_DECLARATION_DEPTH = 64
 KIND_BRANCHES = {
     "fixture-identity": 0,
@@ -144,9 +145,17 @@ KIND_BRANCHES = {
 }
 
 
+def normalise_rfc3339(value: str) -> str:
+    if len(value) > 10 and value[10] == "t":
+        value = value[:10] + "T" + value[11:]
+    if value.endswith("z"):
+        value = value[:-1] + "Z"
+    return value
+
+
 def parse_time(value: str) -> datetime:
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(normalise_rfc3339(value))
     except ValueError:
         return datetime.min.replace(tzinfo=UTC)
     if parsed.tzinfo is None:
@@ -154,23 +163,25 @@ def parse_time(value: str) -> datetime:
     return parsed
 
 
-def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str], bool]:
+def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str], bool, bool]:
     documents: list[dict[str, Any]] = []
     errors: list[str] = []
     shape_error_seen = False
+    load_error_seen = False
     paths = sorted(
         path for path in root.rglob("*")
         if path.is_file() and path.suffix.lower() in {".json", ".yaml", ".yml"}
     )
     if not paths:
         errors.append(f"no .json/.yaml/.yml documents found under {root}")
-        return documents, errors, shape_error_seen
+        return documents, errors, shape_error_seen, load_error_seen
     for path in paths:
         rel = path.relative_to(root)
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             errors.append(f"{rel}: unreadable: {exc}")
+            load_error_seen = True
             continue
         try:
             if path.suffix.lower() == ".json":
@@ -179,12 +190,14 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str], bool]:
             else:
                 if yaml is None:
                     errors.append(f"{rel}: PyYAML is required for YAML documents")
+                    load_error_seen = True
                     continue
                 items = list(yaml.load_all(text, Loader=DeclarationLoader))
                 if len(items) == 1 and isinstance(items[0], list):
                     items = items[0]
         except PARSE_ERRORS + (ValueError, RecursionError) as exc:
             errors.append(f"{rel}: {parse_error_summary(exc)}")
+            load_error_seen = True
             continue
         for index, item in enumerate(items):
             if not isinstance(item, dict):
@@ -205,7 +218,7 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str], bool]:
             documents.append(item)
     if not documents:
         errors.append(f"no declaration documents loaded under {root}")
-    return documents, errors, shape_error_seen
+    return documents, errors, shape_error_seen, load_error_seen
 
 
 def parse_error_summary(exc: Exception) -> str:
@@ -246,6 +259,8 @@ def declaration_shape_errors(value: Any) -> list[tuple[str, str]]:
             else:
                 for index, child in enumerate(current):
                     stack.append((child, (*path, str(index)), next_ancestors))
+        elif isinstance(current, float) and not math.isfinite(current):
+            errors.append((display_path, "non-finite numbers are forbidden"))
         elif current is not None and not isinstance(current, (str, int, float, bool)):
             errors.append((display_path, f"unsupported declaration value type {type(current).__name__}"))
     return errors
@@ -316,7 +331,7 @@ def schema_validate(documents: list[dict[str, Any]]) -> tuple[list[str], list[st
         if not RFC3339_DATETIME.fullmatch(value):
             return False
         try:
-            datetime.fromisoformat(value)
+            datetime.fromisoformat(normalise_rfc3339(value))
         except ValueError:
             return False
         return True
@@ -581,11 +596,40 @@ def probe_regressions(
     return [text for _, text in probe_regression_details(probes, ids, universe, environment)]
 
 
+def canonical_declaration_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def current_fixture_declaration_hash(
+    binding: dict[str, Any], indexed: dict[str, dict[str, dict[str, Any]]]
+) -> str | None:
+    """Digest the current fixture declarations that a binding's evidence must match."""
+    requires = binding.get("requires", {})
+    fixture_ids = set(requires.get("fixture_identities", []))
+    grants = indexed.get("connector-grant", {})
+    for grant_id in requires.get("connector_grants", []):
+        grant = grants.get(grant_id)
+        if grant is None:
+            continue
+        fixture_id = grant.get("resource_scope", {}).get("fixture_identity")
+        if fixture_id:
+            fixture_ids.add(fixture_id)
+    fixtures = []
+    fixture_index = indexed.get("fixture-identity", {})
+    for fixture_id in sorted(fixture_ids):
+        fixture = fixture_index.get(fixture_id)
+        if fixture is None:
+            return None
+        fixtures.append({key: value for key, value in fixture.items() if key != "__source"})
+    return hashlib.sha256(canonical_declaration_json(fixtures).encode("utf-8")).hexdigest()
+
+
 def qualifying_runs(
     runs: list[dict[str, Any]],
     binding: dict[str, Any],
     matrix: dict[str, Any] | None,
     expected_product_revision: str | None = None,
+    expected_fixture_hash: str | None = None,
 ) -> list[dict[str, Any]]:
     if matrix is None:
         return []
@@ -601,7 +645,8 @@ def qualifying_runs(
             and run.get("universe") == binding.get("universe")
             and run.get("environment") == binding.get("environment")
             and revisions.get("matrix") == matrix.get("version")
-            and revisions.get("fixture_declaration_hash")
+            and expected_fixture_hash is not None
+            and revisions.get("fixture_declaration_hash") == expected_fixture_hash
             and (not infrastructure_required or revisions.get("infrastructure"))
             and (
                 expected_product_revision is None
@@ -729,8 +774,15 @@ def binding_maturity(
         if isinstance(revision, str) and revision:
             runtime_revision = revision
     effective_product_revision = expected_product_revision or runtime_revision
+    expected_fixture_hash = current_fixture_declaration_hash(binding, indexed)
     autonomous_runs = (
-        qualifying_runs(runs, binding, matrix, effective_product_revision)
+        qualifying_runs(
+            runs,
+            binding,
+            matrix,
+            effective_product_revision,
+            expected_fixture_hash,
+        )
         if effective_product_revision
         else []
     )
@@ -834,6 +886,7 @@ def binding_maturity(
         "environment": binding.get("environment"),
         "state": state,
         "next_requirement": next_requirement or "complete",
+        "fixture_declaration_hash": expected_fixture_hash,
         "checks": checks,
         "regressions": regressions,
     }
@@ -923,7 +976,7 @@ def validate(
     reference_time: datetime,
     expected_product_revision: str | None = None,
 ) -> dict[str, Any]:
-    documents, errors, shape_error_seen = load_documents(root)
+    documents, errors, shape_error_seen, load_error_seen = load_documents(root)
     indexed, index_errors = index_documents(documents)
     errors.extend(index_errors)
     schema_errors, warnings = schema_validate(documents)
@@ -940,7 +993,7 @@ def validate(
     # below-threshold state. Suppress maturity evaluation whenever any shape
     # error was observed; the CLI gate still rejects the run with a non-zero
     # exit code, and the entry-point validation surfaces the shape errors.
-    if schema_errors or shape_error_seen:
+    if schema_errors or shape_error_seen or load_error_seen or index_errors:
         bindings = []
     else:
         errors.extend(validate_references(indexed))
@@ -1012,7 +1065,7 @@ def main() -> int:
         if not RFC3339_DATETIME.fullmatch(args.reference_time):
             parser.error("--reference-time must be an RFC3339 timestamp with at most microsecond precision")
         try:
-            reference_time = datetime.fromisoformat(args.reference_time)
+            reference_time = datetime.fromisoformat(normalise_rfc3339(args.reference_time))
         except ValueError:
             parser.error("--reference-time must be an ISO timestamp")
         if reference_time.tzinfo is None:
