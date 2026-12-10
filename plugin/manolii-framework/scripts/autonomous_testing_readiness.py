@@ -22,6 +22,7 @@ from typing import Any
 try:
     import yaml
     from yaml.composer import ComposerError
+    from yaml.constructor import ConstructorError
     from yaml.events import AliasEvent
 except ImportError:  # pragma: no cover - environment dependent
     yaml = None
@@ -52,6 +53,32 @@ if yaml is not None:
 
     DeclarationLoader.add_constructor(
         "tag:yaml.org,2002:timestamp", construct_timestamp_as_scalar
+    )
+
+    def construct_unique_mapping(loader, node, deep=False):
+        loader.flatten_mapping(node)
+        keys = []
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise ConstructorError(
+                    "while constructing a declaration mapping", node.start_mark,
+                    "unhashable mapping key", key_node.start_mark,
+                ) from exc
+            if any(key == existing for existing in keys):
+                raise ConstructorError(
+                    "while constructing a declaration mapping", node.start_mark,
+                    "duplicate mapping key", key_node.start_mark,
+                )
+            keys.append(key)
+            mapping[key] = loader.construct_object(value_node, deep)
+        return mapping
+
+    DeclarationLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
     )
 
 try:
@@ -89,7 +116,22 @@ FORBIDDEN_EXACT_KEYS = {
 }
 ALLOWED_METADATA_SUFFIXES = ("_name", "_ref", "_id", "_ids", "_store", "_type", "_policy")
 ALLOWED_SECRET_REF_KEYS = {"store", "name", "version"}
-PARSE_ERRORS = (json.JSONDecodeError,) + ((yaml.YAMLError,) if yaml is not None else ())
+
+
+class DuplicateObjectMemberError(ValueError):
+    pass
+
+
+def unique_object_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateObjectMemberError("duplicate object member")
+        result[key] = value
+    return result
+
+
+PARSE_ERRORS = (json.JSONDecodeError, DuplicateObjectMemberError) + ((yaml.YAMLError,) if yaml is not None else ())
 RFC3339_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$")
 KIND_BRANCHES = {
     "fixture-identity": 0,
@@ -132,7 +174,7 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
             continue
         try:
             if path.suffix.lower() == ".json":
-                loaded = json.loads(text)
+                loaded = json.loads(text, object_pairs_hook=unique_object_members)
                 items = loaded if isinstance(loaded, list) else [loaded]
             else:
                 if yaml is None:
@@ -159,6 +201,8 @@ def load_documents(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
             item = dict(item)
             item["__source"] = str(rel)
             documents.append(item)
+    if not documents:
+        errors.append(f"no declaration documents loaded under {root}")
     return documents, errors
 
 
@@ -296,6 +340,8 @@ def schema_validate(documents: list[dict[str, Any]]) -> tuple[list[str], list[st
             schema_location = ".".join(str(part) for part in selected.absolute_schema_path) or "<root>"
             rule = selected.validator
             if isinstance(selected.validator_value, (str, int, float, bool)):
+                rule = f"{rule} {selected.validator_value!r}"
+            elif selected.validator == "required" and isinstance(selected.validator_value, list):
                 rule = f"{rule} {selected.validator_value!r}"
             errors.append(f"{source}:{location}: violates {rule} at schema {schema_location}")
     return errors, warnings
@@ -530,14 +576,14 @@ def probe_regressions(
     return [text for _, text in probe_regression_details(probes, ids, universe, environment)]
 
 
-def qualifying_run(
+def qualifying_runs(
     runs: list[dict[str, Any]],
     binding: dict[str, Any],
     matrix: dict[str, Any] | None,
     expected_product_revision: str | None = None,
-) -> dict[str, Any] | None:
+) -> list[dict[str, Any]]:
     if matrix is None:
-        return None
+        return []
     required_cells = {cell.get("id") for cell in matrix.get("cells", [])}
     candidates = []
     infrastructure_required = bool((binding.get("requires") or {}).get("infrastructure"))
@@ -563,7 +609,19 @@ def qualifying_run(
             and all(cell.get("status") == "pass" for cell in run_cells.values())
         ):
             candidates.append(run)
-    return select_latest(candidates, "finished_at")
+    return candidates
+
+
+def qualifying_run(
+    runs: list[dict[str, Any]],
+    binding: dict[str, Any],
+    matrix: dict[str, Any] | None,
+    expected_product_revision: str | None = None,
+) -> dict[str, Any] | None:
+    return select_latest(
+        qualifying_runs(runs, binding, matrix, expected_product_revision),
+        "finished_at",
+    )
 
 
 def release_probe_for_run(
@@ -583,6 +641,33 @@ def release_probe_for_run(
         and (probe.get("evidence") or {}).get("run_id") == run_id
     ]
     return select_latest(matching, "observed_at")
+
+
+def release_evidence_pair(
+    probes: list[dict[str, Any]],
+    binding_id: str,
+    universe: str,
+    environment: str,
+    runs: list[dict[str, Any]],
+    release_cutoff: datetime,
+    reference_time: datetime,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    pairs: list[tuple[datetime, datetime, dict[str, Any], dict[str, Any]]] = []
+    for run in runs:
+        run_id = str(run.get("run_id", ""))
+        if not run_id:
+            continue
+        probe = release_probe_for_run(probes, binding_id, universe, environment, run_id)
+        if probe is None or probe.get("result") != "pass":
+            continue
+        observed = parse_time(str(probe.get("observed_at", "")))
+        finished = parse_time(str(run.get("finished_at", "")))
+        if release_cutoff <= observed <= reference_time and observed >= finished:
+            pairs.append((observed, finished, run, probe))
+    if not pairs:
+        return None
+    _, _, run, probe = max(pairs, key=lambda pair: (pair[0], pair[1], str(pair[2].get("id", ""))))
+    return run, probe
 
 
 REGRESSION_STAGE = {
@@ -617,23 +702,30 @@ def binding_maturity(
     universe = binding.get("universe")
     environment = binding.get("environment")
     matrix = indexed.get("scenario-matrix", {}).get((binding.get("acceptance") or {}).get("matrix"))
-    autonomous_run = qualifying_run(runs, binding, matrix, expected_product_revision)
-    run_id = str(autonomous_run.get("run_id", "")) if autonomous_run is not None else ""
-    run_finished = (
-        parse_time(str(autonomous_run.get("finished_at", ""))) if autonomous_run is not None else None
+    runtime_probe = latest_probe(
+        probes, "capability-binding", binding_id, "runtime-configuration", None, universe, environment
     )
-    release_probe = (
-        release_probe_for_run(probes, binding_id, universe, environment, run_id)
-        if run_id else None
+    runtime_revision = None
+    if runtime_probe is not None and runtime_probe.get("result") == "pass":
+        evidence = runtime_probe.get("evidence") or {}
+        revision = evidence.get("product_revision")
+        if isinstance(revision, str) and revision:
+            runtime_revision = revision
+    effective_product_revision = expected_product_revision or runtime_revision
+    autonomous_runs = (
+        qualifying_runs(runs, binding, matrix, effective_product_revision)
+        if effective_product_revision
+        else []
     )
-    release_observed = (
-        parse_time(str(release_probe.get("observed_at", ""))) if release_probe is not None else None
-    )
-    release_fresh = bool(
-        release_probe
-        and release_probe.get("result") == "pass"
-        and release_observed is not None
-        and release_cutoff <= release_observed <= reference_time
+    autonomous_run = select_latest(autonomous_runs, "finished_at")
+    release_pair = release_evidence_pair(
+        probes,
+        binding_id,
+        universe,
+        environment,
+        autonomous_runs,
+        release_cutoff,
+        reference_time,
     )
 
     subject_ids = {("capability-binding", binding_id), ("release-gate", binding_id)}
@@ -652,9 +744,9 @@ def binding_maturity(
             probe_passed(probes, "connector-grant", grant_id, "credential-resolution", None, universe, environment)
             for grant_id in grant_ids
         ),
-        "applied": probe_passed(
-            probes, "capability-binding", binding_id, "runtime-configuration", None, universe, environment,
-            expected_product_revision,
+        "applied": bool(
+            runtime_revision
+            and (expected_product_revision is None or runtime_revision == expected_product_revision)
         ),
         "probe_passing": all(
             probe_passed(
@@ -672,10 +764,7 @@ def binding_maturity(
             for grant_id in grant_ids
         ),
         "autonomous_verified": autonomous_run is not None,
-        "release_gated": bool(
-            release_fresh and autonomous_run is not None and run_finished is not None
-            and release_observed is not None and release_observed >= run_finished
-        ),
+        "release_gated": release_pair is not None,
     }
 
     # A regression remains active until the same named probe later passes. Do
@@ -730,6 +819,10 @@ def validate_references_for_one(
         else:
             grant = grants[grant_id]
             same_universe_environment(errors, binding, grant, "connector grant")
+            if grant.get("auth", {}).get("type") != "managed-identity" and not grant.get("secret_ref"):
+                errors.append(
+                    f"connector grant {grant_id} requires secret_ref unless auth.type is managed-identity"
+                )
             fixture_id = grant.get("resource_scope", {}).get("fixture_identity")
             if fixture_id not in fixtures:
                 errors.append(f"connector grant {grant_id} references unknown fixture identity {fixture_id}")
@@ -830,14 +923,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--product-revision",
-        help="exact product revision required in live run evidence; mandatory when requiring release_gated",
+        help="exact product revision required in live run evidence; optional only below release_gated, where a passing runtime-configuration receipt may infer it",
     )
     args = parser.parse_args()
 
     if not math.isfinite(args.release_evidence_max_age_hours) or args.release_evidence_max_age_hours <= 0:
         parser.error("--release-evidence-max-age-hours must be a finite positive number")
-    if args.require_state in {"autonomous_verified", "release_gated"} and not args.product_revision:
-        parser.error(f"--product-revision is required when --require-state {args.require_state}")
+    if args.require_state == "release_gated" and not args.product_revision:
+        parser.error("--product-revision is required when --require-state release_gated")
     if args.reference_time:
         if not RFC3339_DATETIME.fullmatch(args.reference_time):
             parser.error("--reference-time must be an RFC3339 timestamp with at most microsecond precision")

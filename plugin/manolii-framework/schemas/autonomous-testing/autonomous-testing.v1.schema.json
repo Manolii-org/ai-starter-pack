@@ -784,7 +784,81 @@
             }
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "probe": {
+                "properties": {
+                  "class": {
+                    "const": "runtime-configuration"
+                  }
+                },
+                "required": [
+                  "class"
+                ]
+              }
+            },
+            "required": [
+              "probe"
+            ]
+          },
+          "then": {
+            "required": [
+              "evidence"
+            ],
+            "properties": {
+              "evidence": {
+                "required": [
+                  "product_revision"
+                ],
+                "properties": {
+                  "product_revision": {
+                    "$ref": "#/$defs/nonEmptyString"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "probe": {
+                "properties": {
+                  "class": {
+                    "const": "release-gate"
+                  }
+                },
+                "required": [
+                  "class"
+                ]
+              }
+            },
+            "required": [
+              "probe"
+            ]
+          },
+          "then": {
+            "required": [
+              "evidence"
+            ],
+            "properties": {
+              "evidence": {
+                "required": [
+                  "run_id"
+                ],
+                "properties": {
+                  "run_id": {
+                    "$ref": "#/$defs/nonEmptyString"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "runEvidence": {
       "type": "object",

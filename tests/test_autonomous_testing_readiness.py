@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -353,10 +354,9 @@ def test_reusable_lane_requires_immutable_pack_ref_before_hydration():
     assert "product_revision" in inputs
     validate = steps[names.index("Validate declarations and maturity")]
     assert validate["env"]["PRODUCT_REVISION"] == "${{ inputs.product_revision }}"
-    assert "autonomous_verified or release_gated" in inputs["product_revision"]["description"]
-    assert '"$REQUIRE_STATE" == autonomous_verified' in validate["run"]
+    assert "mandatory for release_gated" in inputs["product_revision"]["description"]
     assert '"$REQUIRE_STATE" == release_gated' in validate["run"]
-    assert "product_revision is required when require_state is $REQUIRE_STATE" in validate["run"]
+    assert "product_revision is required when require_state is release_gated" in validate["run"]
     assert '"${product_args[@]}"' in validate["run"]
 
 
@@ -478,7 +478,7 @@ def test_release_gated_requires_product_revision_argument():
         "--reference-time", "2026-01-01T01:00:00Z",
     )
     assert result.returncode == 2
-    assert "--product-revision is required" in result.stderr
+    assert "--product-revision is required when --require-state release_gated" in result.stderr
     assert not result.stdout
 
 
@@ -692,16 +692,15 @@ def test_sub_microsecond_reference_time_is_rejected_before_report():
     assert not result.stdout
 
 
-def test_autonomous_verified_requires_product_revision_argument():
+def test_autonomous_verified_defaults_to_runtime_configuration_revision():
     result = run_validator(
         FIXTURE.parent,
         "--require-state", "autonomous_verified",
         "--format", "json",
         "--reference-time", "2026-01-01T01:00:00Z",
     )
-    assert result.returncode == 2
-    assert "--product-revision is required" in result.stderr
-    assert not result.stdout
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"autonomous_verified": true' in result.stdout
 
 
 def test_runtime_configuration_must_match_evaluated_product_revision(tmp_path):
@@ -802,3 +801,134 @@ def test_same_named_probe_pass_clears_regression_despite_intervening_failure(tmp
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"regressions": []' in result.stdout
+
+
+def test_duplicate_json_members_are_rejected_before_schema_validation(tmp_path):
+    run = copy.deepcopy(next(doc for doc in load_docs() if doc["kind"] == "run-evidence"))
+    encoded = json.dumps([run])
+    encoded = encoded.replace('"verdict": "pass"', '"verdict": "fail", "verdict": "pass"', 1)
+    (tmp_path / "docs.json").write_text(encoded, encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "DuplicateObjectMemberError" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_empty_json_array_is_rejected_as_no_declarations(tmp_path):
+    (tmp_path / "docs.json").write_text("[]", encoding="utf-8")
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "no declaration documents loaded" in result.stdout
+
+
+def test_missing_grant_secret_ref_prevents_dependent_declared_state(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "connector-grant":
+            doc.pop("secret_ref")
+    write_docs(tmp_path, docs)
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["state"] == "designed"
+    assert report["bindings"][0]["checks"]["declared"] is False
+
+
+def test_revision_bound_checks_are_false_without_any_product_revision(tmp_path):
+    docs = [
+        doc for doc in copy.deepcopy(load_docs())
+        if not (
+            doc["kind"] == "probe-receipt"
+            and doc["probe"]["class"] == "runtime-configuration"
+        )
+    ]
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["checks"]["autonomous_verified"] is False
+    assert report["bindings"][0]["checks"]["release_gated"] is False
+
+
+def test_runtime_and_release_receipts_require_identity_evidence(tmp_path):
+    for probe_class, field in (
+        ("runtime-configuration", "product_revision"),
+        ("release-gate", "run_id"),
+    ):
+        docs = copy.deepcopy(load_docs())
+        for doc in docs:
+            if doc["kind"] == "probe-receipt" and doc["probe"]["class"] == probe_class:
+                doc["evidence"].pop(field)
+        target = tmp_path / probe_class
+        target.mkdir()
+        write_docs(target, docs)
+        result = run_validator(target, "--format", "json")
+        assert result.returncode == 1
+        assert field in result.stdout
+        assert "violates required" in result.stdout
+        assert "Traceback" not in result.stderr
+
+
+def test_default_revision_inference_withholds_mismatched_run_evidence(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    for doc in docs:
+        if doc["kind"] == "run-evidence":
+            doc["revisions"]["product"] = "newer-revision"
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["bindings"][0]["checks"]["applied"] is True
+    assert report["bindings"][0]["checks"]["autonomous_verified"] is False
+    assert report["bindings"][0]["state"] == "probe_passing"
+
+
+def test_release_gate_accepts_an_earlier_run_with_its_own_fresh_receipt(tmp_path):
+    docs = copy.deepcopy(load_docs())
+    original = next(doc for doc in docs if doc["kind"] == "run-evidence")
+    later = copy.deepcopy(original)
+    later["id"] = "run-example-later"
+    later["run_id"] = "run-2026-01-01-later"
+    later["started_at"] = "2026-01-01T00:15:00Z"
+    later["finished_at"] = "2026-01-01T00:25:00Z"
+    docs.append(later)
+    write_docs(tmp_path, docs)
+    result = run_validator(
+        tmp_path,
+        "--require-state", "release_gated",
+        "--format", "json",
+        "--reference-time", "2026-01-01T01:00:00Z",
+        "--product-revision", "example-revision",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"state": "release_gated"' in result.stdout
+
+
+def test_duplicate_yaml_mapping_keys_are_rejected_before_schema_validation(tmp_path):
+    (tmp_path / "bad.yaml").write_text(
+        "kind: fixture-identity\nkind: connector-grant\n",
+        encoding="utf-8",
+    )
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "parse error" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_unhashable_yaml_mapping_key_is_reported_without_crashing(tmp_path):
+    (tmp_path / "bad.yaml").write_text(
+        "? [not, hashable]\n: value\n",
+        encoding="utf-8",
+    )
+    result = run_validator(tmp_path, "--format", "json")
+    assert result.returncode == 1
+    assert "parse error" in result.stdout
+    assert "Traceback" not in result.stderr

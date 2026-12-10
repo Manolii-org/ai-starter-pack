@@ -26,7 +26,7 @@ on:
       product_revision:
         type: string
         default: ''
-        description: exact product revision required in live run evidence; mandatory when require_state is autonomous_verified or release_gated.
+        description: exact product revision required in live run evidence; mandatory for release_gated. For lower states, an omitted value uses the passing runtime-configuration receipt revision and withholds revision-bound stages if it is unavailable or mismatched.
       runs_on:
         type: string
         default: ubuntu-latest
@@ -96,8 +96,8 @@ jobs:
             designed|declared|provisioned|credentialled|applied|probe_passing|autonomous_verified|release_gated) ;;
             *) echo "::error::require_state is not a recognised maturity state"; exit 2 ;;
           esac
-          if [[ ( "$REQUIRE_STATE" == autonomous_verified || "$REQUIRE_STATE" == release_gated ) && -z "$PRODUCT_REVISION" ]]; then
-            echo "::error::product_revision is required when require_state is $REQUIRE_STATE"
+          if [[ "$REQUIRE_STATE" == release_gated && -z "$PRODUCT_REVISION" ]]; then
+            echo "::error::product_revision is required when require_state is release_gated"
             exit 2
           fi
           product_args=()

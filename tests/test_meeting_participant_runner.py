@@ -482,3 +482,68 @@ def test_attendance_wait_is_not_dispatched_after_window_end(monkeypatch):
     result = runner.attend_meeting(OpenPage(), parsed)
     assert result["status"] == "pass"
     assert waits == []
+
+
+def test_zoom_start_url_must_identify_the_same_meeting():
+    validate_payload(payload(
+        platform="zoom",
+        join_url="https://example.zoom.us/j/123456789",
+        start_url="https://example.zoom.us/s/123456789",
+    ))
+    for start_url in (
+        "https://example.zoom.us/s/987654321",
+        "https://example.zoom.us/my/personal-room",
+    ):
+        try:
+            validate_payload(payload(
+                platform="zoom",
+                join_url="https://example.zoom.us/j/123456789",
+                start_url=start_url,
+            ))
+        except ValueError as exc:
+            assert str(exc) == "invalid_start_url"
+        else:
+            raise AssertionError("mismatched Zoom start_url accepted")
+
+
+def test_teams_browser_prompt_is_dismissed_before_prejoin(monkeypatch):
+    end = datetime.now(UTC).timestamp() + 30
+    calls = []
+
+    continuation_results = iter([False, True])
+
+    def fake_click(page, selectors, timeout, end_timestamp=None):
+        if selectors is runner.TEAMS_CONTINUE_BROWSER_SELECTORS:
+            result = next(continuation_results, False)
+            calls.append((selectors, timeout, result))
+            return result
+        return False
+
+    class Page:
+        def goto(self, *args, **kwargs):
+            return None
+
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, milliseconds):
+            return None
+
+    monotonic_calls = [0]
+
+    def fake_monotonic():
+        monotonic_calls[0] += 1
+        return 0 if monotonic_calls[0] < 3 else 181
+
+    monkeypatch.setattr(runner, "click_any", fake_click)
+    monkeypatch.setattr(runner, "fill_any", lambda *args, **kwargs: False)
+    monkeypatch.setattr(runner.time, "monotonic", fake_monotonic)
+    try:
+        runner.join_meeting(Page(), payload(), end)
+    except TimeoutError as exc:
+        assert str(exc) == "join_timeout"
+    else:
+        raise AssertionError("join unexpectedly succeeded")
+    assert len(calls) >= 2
+    assert calls[0] == (runner.TEAMS_CONTINUE_BROWSER_SELECTORS, 1500, False)
+    assert calls[1] == (runner.TEAMS_CONTINUE_BROWSER_SELECTORS, 250, True)

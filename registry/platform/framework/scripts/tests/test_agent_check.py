@@ -3347,6 +3347,54 @@ class AgentCheckTests(unittest.TestCase):
         }
         self.assertIsNone(runner.ready_identity(self.root, item))
 
+    def test_nested_ready_path_dependency_root_blocks_aliased_build_output(self):
+        runner = load("agent-check")
+        (self.root / "node_modules").mkdir()
+        workspace = self.root / "packages/shared"
+        workspace.mkdir(parents=True)
+        installed = self.root / "deps/vendor/dist"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "node_modules/shared").symlink_to("../packages/shared", target_is_directory=True)
+        (workspace / "node_modules").symlink_to("../../deps", target_is_directory=True)
+        (self.root / "packages/alias").symlink_to("../deps/vendor", target_is_directory=True)
+        item = {
+            "ready_paths": ["node_modules/shared/node_modules/vendor"],
+            "ready_build_outputs": ["packages/alias/dist"],
+        }
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_build_output_containing_dependency_root_disables_readiness_identity(self):
+        runner = load("agent-check")
+        output = self.root / "packages/shared/dist"
+        (output / "node_modules/vendor").mkdir(parents=True)
+        (output / "node_modules/vendor/index.js").write_text("persistent dependency bytes")
+        item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/shared/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+
+    def test_generated_output_scan_errors_disable_readiness_identity(self):
+        (self.root / "packages/shared/dist").mkdir(parents=True)
+        item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/shared/dist"]}
+        output = (self.root / "packages/shared/dist").resolve()
+        runner = load("agent-check")
+        with mock.patch.object(runner.os, "scandir", side_effect=PermissionError("denied")):
+            self.assertTrue(runner.output_contains_dependency_root(self.root, output))
+        self.assertFalse(runner.output_contains_dependency_root(self.root, output))
+        missing = (self.root / "packages/shared/missing").resolve()
+        self.assertFalse(runner.output_contains_dependency_root(self.root, missing))
+
+    def test_generated_output_link_escape_fails_closed(self):
+        external = Path(self.temp.name).parent / f"{Path(self.temp.name).name}-outside"
+        external.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(external, ignore_errors=True))
+        linked = self.root / "packages/shared/dist-link"
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(external, target_is_directory=True)
+        runner = load("agent-check")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, linked))
+        self.assertTrue(runner.output_contains_dependency_root(self.root, external.resolve()))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)
