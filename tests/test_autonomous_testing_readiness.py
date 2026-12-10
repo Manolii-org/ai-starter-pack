@@ -353,7 +353,10 @@ def test_reusable_lane_requires_immutable_pack_ref_before_hydration():
     assert "product_revision" in inputs
     validate = steps[names.index("Validate declarations and maturity")]
     assert validate["env"]["PRODUCT_REVISION"] == "${{ inputs.product_revision }}"
-    assert "product_revision is required when require_state is release_gated" in validate["run"]
+    assert "autonomous_verified or release_gated" in inputs["product_revision"]["description"]
+    assert '"$REQUIRE_STATE" == autonomous_verified' in validate["run"]
+    assert '"$REQUIRE_STATE" == release_gated' in validate["run"]
+    assert "product_revision is required when require_state is $REQUIRE_STATE" in validate["run"]
     assert '"${product_args[@]}"' in validate["run"]
 
 

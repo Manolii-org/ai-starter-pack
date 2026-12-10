@@ -300,17 +300,22 @@ def page_closed(page: Any) -> bool:
 def join_meeting(page: Any, payload: dict[str, Any], end_timestamp: float) -> None:
     platform = payload["platform"]
     url = payload.get("start_url") or payload["join_url"]
+    navigation_timeout = meeting_window_timeout(60000, end_timestamp)
     try:
         page.goto(
             url,
             wait_until="domcontentloaded",
-            timeout=meeting_window_timeout(60000, end_timestamp),
+            timeout=navigation_timeout,
         )
-    except TimeoutError:
-        # If navigation timed out because the meeting window has elapsed,
-        # surface that as the cause rather than a generic join_timeout.
-        if time.time() >= end_timestamp:
-            raise RuntimeError("meeting_window_expired")
+    except Exception as exc:
+        # Playwright's TimeoutError does not inherit builtin TimeoutError.
+        # A timeout consumed by the meeting-window cap means the join cannot
+        # complete inside the authorised window even if the clock is a few
+        # milliseconds short of the end when the exception is observed.
+        if time.time() >= end_timestamp or (
+            type(exc).__name__ == "TimeoutError" and navigation_timeout < 60000
+        ):
+            raise MeetingWindowExpired("meeting_window_expired") from exc
         raise
     if time.time() >= end_timestamp:
         raise RuntimeError("meeting_window_expired")
@@ -385,7 +390,11 @@ def attend_meeting(page: Any, payload: dict[str, Any]) -> dict[str, Any]:
             break
         if clicked:
             admissions += 1
-        remaining_ms = max(1, int((end.timestamp() - time.time()) * 1000))
+        if time.time() >= end.timestamp():
+            break
+        remaining_ms = int((end.timestamp() - time.time()) * 1000)
+        if remaining_ms <= 0:
+            break
         page.wait_for_timeout(min(5000, remaining_ms))
     left = click_any(page, LEAVE_SELECTORS, 1000)
     if not left:
