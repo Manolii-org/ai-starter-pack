@@ -6,7 +6,7 @@
     "scripts/sync-agent-validation.py": "d4ae4b08d833212dcd0d6e4ebba6bc99731f77573fa6599dfa113c25c1bb9407",
     "scripts/install-agent-validation.py": "96ea6f744615769043cf398abb0e4a6645632d589a2a1835c2ce5262908acdef",
     "scripts/tests/test_agent_check.py": "8032b458e43b6bd8239339d0cba9759faf5015e051f49d62c52238850d27f1d1",
-    "docs/agent-validation.md": "aa728394e95a7852830cbafb4424af832c47cef2a710dbc28205b844b45ab504",
+    "docs/agent-validation.md": "d79ee5b1f263432528a173b0587aa6c2ffc86b69c1b4d3443e63aa695015ad7c",
     ".claude/skills/agent-validation/SKILL.md": "bad9635e7b332e67df7eed144925a495af5e832a45fdbca2b54f01e15af9d880"
   },
   "recipes": "repository-owned"
