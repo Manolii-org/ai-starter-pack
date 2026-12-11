@@ -390,6 +390,13 @@ _exclude:
   # and the commit-email guide is for pack maintainers.
   - .github/workflows/scorecard.yml
   - docs/commit-email-hygiene.md
+  # Pack-only supply-chain controls for this public repo (WS2): dependency
+  # review of the pack's own PRs, the admission regression test over the
+  # pack's own workflows, and the maintainer docs for them.
+  - .github/workflows/dependency-review.yml
+  - tests/test_privileged_event_admission.py
+  - docs/managed-settings-allowlist.md
+  - docs/egress-allowlist.md
   - tests/test_security_assurance_reusables.py
   # Template-internal master content — present only in the master's
   # distribution copy (templates/ai-starter-pack/), declared TEMPLATE_ONLY in
