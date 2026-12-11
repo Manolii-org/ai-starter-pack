@@ -89,7 +89,7 @@ def git_blob_sha(path: pathlib.Path) -> str | None:
         content = path.read_bytes()
     except OSError:
         return None
-    return hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
+    return hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- Git blob hash is SHA-1 by definition; this is an object-id correlation, not a security digest
 
 
 def detect_provider(env: dict[str, str] | None = None) -> str:
