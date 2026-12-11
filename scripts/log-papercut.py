@@ -92,6 +92,23 @@ def append_local(path: Path, event: dict[str, Any]) -> None:
         handle.write(json.dumps(event, sort_keys=True) + "\n")
 
 
+def mesh_scope(event: dict[str, Any]) -> str:
+    repo = str(event.get("repo") or "unknown").split("/")[-1]
+    slug = re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-") or "unknown"
+    return f"project:{slug}"
+
+
+def mesh_payload(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "event_type": "tool_call",
+        "session_id": event.get("session_id") or "unknown",
+        "scope_id": mesh_scope(event),
+        "agent_name": "papercut",
+        "status": "completed",
+        "detail": event,
+    }
+
+
 def valid_mesh_endpoint(endpoint: str) -> bool:
     try:
         parts = urllib.parse.urlsplit(endpoint.strip())
@@ -107,10 +124,7 @@ def valid_mesh_endpoint(endpoint: str) -> bool:
 def post_mesh(endpoint: str, bearer: str, event: dict[str, Any]) -> tuple[bool, str]:
     if not valid_mesh_endpoint(endpoint):
         return False, "invalid-endpoint"
-    body = json.dumps({
-        "event_type": "agent_papercut",
-        "detail": event,
-    }, separators=(",", ":")).encode()
+    body = json.dumps(mesh_payload(event), separators=(",", ":")).encode()
     req = urllib.request.Request(
         endpoint.rstrip("/") + "/telemetry",
         data=body,

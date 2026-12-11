@@ -99,8 +99,13 @@ class TestLogPapercut(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(status, "invalid-endpoint")
 
-    def test_post_uses_bounded_timeout_and_no_secret_in_body(self):
-        event = {"schema": log_papercut.SCHEMA, "summary": "safe"}
+    def test_post_uses_mesh_telemetry_wire_shape_timeout_and_no_secret_in_body(self):
+        event = {
+            "schema": log_papercut.SCHEMA,
+            "summary": "safe",
+            "session_id": "sess-1",
+            "repo": "Manolii-org/ai-starter-pack",
+        }
 
         class Response:
             status = 200
@@ -116,7 +121,15 @@ class TestLogPapercut(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(status, "http-200")
         request = opener.call_args.args[0]
+        body = json.loads(request.data.decode())
         self.assertNotIn("runtime-secret", request.data.decode())
+        self.assertEqual(body["event_type"], "tool_call")
+        self.assertEqual(body["session_id"], "sess-1")
+        self.assertEqual(body["scope_id"], "project:ai-starter-pack")
+        self.assertEqual(body["agent_name"], "papercut")
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(body["detail"]["schema"], log_papercut.SCHEMA)
+        self.assertNotEqual(body["event_type"], "agent_papercut")
         self.assertEqual(opener.call_args.kwargs["timeout"], 10)
 
 
