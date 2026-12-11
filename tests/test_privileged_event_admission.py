@@ -49,6 +49,14 @@ ACTOR_ALLOWLIST = re.compile(r"(github\.actor_id\s*==\s*'\d+'|github\.actor_id\)
 SAME_REPO = re.compile(r"(head_repository|head\.repo\.full_name|isCrossRepository|headRepository)")
 TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
+# GitHub Actions evaluates `if:` even when an upstream job is skipped (its
+# outputs are empty strings). A gate that combines an unconditional positive
+# (``always()``/``success()``/``failure()``/``cancelled()``) with a
+# ``needs.X.outputs.Y != 'literal'`` comparison evaluates to TRUE when the
+# upstream is skipped, so the upstream's allowlist does not actually admit
+# execution. Void the upstream credit whenever one of those keywords appears
+# anywhere in the gate.
+ALWAYS_KEYWORD = re.compile(r"\b(always|success|failure|cancelled)\(\)")
 
 
 def _triggers(doc: dict) -> set[str]:
@@ -112,7 +120,16 @@ def _has_same_repo_check(job: dict, root: Path) -> bool:
 
 
 def _admitters(jobs: dict, name: str) -> list[dict]:
-    """The job itself plus every upstream job whose outputs gate it (transitively)."""
+    """The job itself plus every upstream job whose outputs gate it (transitively).
+
+    An upstream credited by a downstream gate that combines an
+    ever-evaluating positive keyword (``always()``/``success()``/
+    ``failure()``/``cancelled()``) with the upstream output does NOT
+    actually admit execution: when GitHub skips the upstream, its outputs
+    are empty strings and a comparison like ``needs.X.outputs.Y != 'true'``
+    is still true, so the gated job runs without admission. Void those
+    credits so the privileged job is judged on its own gate.
+    """
     seen, order, todo = set(), [], [name]
     while todo:
         current = todo.pop()
@@ -120,7 +137,11 @@ def _admitters(jobs: dict, name: str) -> list[dict]:
             continue
         seen.add(current)
         order.append(jobs[current])
-        todo.extend(NEEDS_OUTPUT.findall(str(jobs[current].get("if", ""))))
+        gate = str(jobs[current].get("if", ""))
+        upstream_used = NEEDS_OUTPUT.findall(gate)
+        if upstream_used and ALWAYS_KEYWORD.search(gate):
+            continue
+        todo.extend(upstream_used)
     return order
 
 
@@ -261,6 +282,34 @@ jobs:
           KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 """
 
+# Combining an unconditional-positive keyword (``always()``) with the
+# upstream's output voids admission: when the association allowlist skips
+# ``preflight`` its output is empty, ``needs.preflight.outputs.skip != 'true'``
+# is true, and ``always() && true`` is true, so the secret-bearing job runs
+# with no upstream gate ever applied. Before tightening, the lint considered
+# ``preflight`` a valid admitter because its ``if:`` matched
+# ``ASSOC_ALLOWLIST``; the credit was structurally wrong.
+SKIPPED_PREFLIGHT_BYPASS = """
+on: issue_comment
+jobs:
+  preflight:
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.g.outputs.skip }}
+    steps:
+      - id: g
+        run: echo skip=false >> "$GITHUB_OUTPUT"
+  agent:
+    needs: preflight
+    if: always() && needs.preflight.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo go
+        env:
+          KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+"""
+
 
 @pytest.mark.parametrize("fixture,needle", [
     (SECRET_ON_COMMENT, "author/actor allowlist"),
@@ -268,7 +317,15 @@ jobs:
     (SECRET_ON_FORK_WORKFLOW_RUN, "same-repository head check"),
     (INHERIT_ON_ISSUES, "secrets: inherit"),
     (PRT_HEAD_CHECKOUT, "checks out the PR head"),
-], ids=["secret-on-comment", "write-agent-on-review", "fork-workflow-run", "inherit-on-issues", "prt-head-checkout"])
+    (SKIPPED_PREFLIGHT_BYPASS, "author/actor allowlist"),
+], ids=[
+    "secret-on-comment",
+    "write-agent-on-review",
+    "fork-workflow-run",
+    "inherit-on-issues",
+    "prt-head-checkout",
+    "skipped-preflight-bypass",
+])
 def test_synthetic_violations_are_refused(fixture: str, needle: str, tmp_path: Path) -> None:
     found = violations(yaml.safe_load(fixture), tmp_path)
     assert any(needle in v for v in found), found
