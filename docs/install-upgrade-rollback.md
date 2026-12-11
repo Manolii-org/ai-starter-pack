@@ -99,13 +99,11 @@ the `platform/framework` entry's `ref` to the version listed in the target
 checkout's `registry/plugins.json`. Keep any other capability pins aligned with
 the registry versions they require.
 
-If the resolver reports that Copier changed files tracked in
-`.ai/capability-lock.json`, review those diffs. For each reported file whose
-changes came solely from Copier, restore the pre-upgrade bytes with
-`git restore --source=HEAD -- <reported file>` while the upgrade is still
-uncommitted. This lets the resolver apply the new registry version with its
-existing ownership record. Keep local customisations for manual reconciliation.
-Then regenerate and check the materialised files:
+If the resolver reports a conflict with files already in the checkout, review
+their diffs. Move each conflicted file you intend to replace to a backup outside
+the checkout. The resolver can then install the registry copy and record its
+ownership. Review any local customisations before deciding how to reconcile
+them. Then regenerate and check the materialised files:
 
 ```bash
 python3 scripts/ai-resolve.py --registry ../pack-src --apply
