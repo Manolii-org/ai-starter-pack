@@ -212,7 +212,11 @@ def main():
     # command token and never writes prompt text or arguments.
     try:
         _plug_root = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
-        _scripts_dir = Path(_plug_root) / "scripts" if _plug_root else Path(__file__).parent.parent / "scripts"
+        if _plug_root:
+            _scripts_dir = Path(_plug_root) / "scripts"
+        else:
+            _intree_scripts = Path(__file__).parent.parent.parent / "scripts"
+            _scripts_dir = _intree_scripts if _intree_scripts.exists() else Path(__file__).parent.parent / "scripts"
         if str(_scripts_dir) not in sys.path:
             sys.path.insert(0, str(_scripts_dir))
         import skill_telemetry

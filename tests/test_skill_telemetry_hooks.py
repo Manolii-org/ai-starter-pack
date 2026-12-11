@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pack hook coverage for metadata-only skill invocation telemetry."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -102,6 +103,53 @@ class PackSkillTelemetryTests(unittest.TestCase):
         self.assertEqual(row["detail"]["invoked_by"], "user")
         self.assertEqual(row["detail"]["artifact_type"], "command")
         self.assertNotIn("secret arguments", json.dumps(row))
+
+    def test_canonical_user_prompt_hook_works_without_plugin_root(self):
+        command_dir = self.consumer / ".claude" / "commands"
+        command_dir.mkdir(parents=True)
+        (command_dir / "audit-diff.md").write_text("# audit diff\n", encoding="utf-8")
+        env = os.environ.copy()
+        env.pop("CLAUDE_PLUGIN_ROOT", None)
+        payload = {"session_id": "prompt-no-plugin", "prompt": "/audit-diff secret arguments"}
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / ".claude" / "hooks" / "user-prompt.py")],
+            input=json.dumps(payload),
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            cwd=str(self.consumer),
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = self.rows("prompt-no-plugin")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["detail"]["invoked_by"], "user")
+        self.assertNotIn("secret arguments", json.dumps(rows[0]))
+
+    def test_classify_message_records_numeric_cost_snapshot_for_later_hooks(self):
+        payload = {
+            "session_id": "cost-sess",
+            "prompt": "please review this change carefully",
+            "transcript_path": str(self.consumer / "missing-transcript.jsonl"),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN / "scripts" / "classify-message.py")],
+            input=json.dumps(payload),
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            cwd=str(self.consumer),
+            env=os.environ.copy(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        digest = hashlib.sha256(b"cost-sess").hexdigest()[:32]
+        snapshot = self.consumer / ".ai" / "spend-cache" / f"session-cost-{digest}.json"
+        self.assertTrue(snapshot.is_file(), proc.stderr)
+        row = json.loads(snapshot.read_text(encoding="utf-8"))
+        self.assertEqual(row["cost_usd_cumulative"], 0.0)
+        self.assertIn("recorded_at", row)
 
     def test_bare_slash_prompt_is_not_an_invocation(self):
         for prompt in ("/", "/   "):
