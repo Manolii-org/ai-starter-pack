@@ -45,7 +45,7 @@
     },
     {
       "description": "Supply-chain soak: hold third-party updates until a release has been public for 3 days, so a compromised or yanked release is usually caught upstream before it reaches a consumer. Manolii-owned packages are exempt (their own release gates apply). Renovate vulnerability-alert PRs are not delayed.",
-      "matchPackageNames": ["*", "!/^manolii-org\\//i", "!@manolii/**", "!manolii-*"],
+      "matchPackageNames": ["!/^manolii-org\\//i", "!@manolii/**", "!manolii-*"],
       "minimumReleaseAge": "3 days"
     },
     {
