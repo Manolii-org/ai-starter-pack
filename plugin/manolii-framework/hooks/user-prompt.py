@@ -208,6 +208,20 @@ def main():
     state = load_state()
     state["prompt_count"] = state.get("prompt_count", 0) + 1
 
+    # Metadata-only typed slash-command telemetry. The helper parses only the
+    # command token and never writes prompt text or arguments.
+    try:
+        _plug_root = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
+        _scripts_dir = Path(_plug_root) / "scripts" if _plug_root else Path(__file__).parent.parent / "scripts"
+        if str(_scripts_dir) not in sys.path:
+            sys.path.insert(0, str(_scripts_dir))
+        import skill_telemetry
+
+        _repo_root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        skill_telemetry.emit_from_user_prompt(data, repo_root=_repo_root)
+    except Exception as exc:
+        print(f"user-prompt: skill telemetry skipped: {type(exc).__name__}", file=sys.stderr)
+
     system_messages = []
 
     # Best-effort: first-prompt deferred init (failure must not suppress routing)
