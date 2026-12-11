@@ -23,7 +23,9 @@ Commits made in the GitHub web UI already use the noreply address once step 1 is
 
 - GitHub Apps commit as `<app-slug>[bot]` with `<id>+<app-slug>[bot]@users.noreply.github.com`.
   Prefer App identities for automated commits.
-- `GITHUB_TOKEN` commits from Actions use `41898282+github-actions[bot]@users.noreply.github.com`.
+- A job that commits with the git CLI must set `user.name` to `github-actions[bot]` and `user.email`
+  to `41898282+github-actions[bot]@users.noreply.github.com` itself. `GITHUB_TOKEN` only
+  authenticates the push; it does not set the commit identity.
 - Cloud coding agents (Claude, Codex, Cursor, Devin) commit with the identity configured in their
   environment. Set `user.email` to a noreply address in the environment's setup, never a personal
   mailbox.
