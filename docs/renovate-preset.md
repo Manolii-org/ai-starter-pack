@@ -101,8 +101,10 @@ appearing in the drift section hasn't adopted the preset yet.
 
 ## Third-party soak and opt-in pack patch automerge
 
-- The default preset holds third-party updates for a **3-day `minimumReleaseAge`**. Manolii-owned
-  packages, including the pack, are exempt.
+- The default preset holds timestamped third-party updates for a **3-day `minimumReleaseAge`**.
+  Releases that do not publish a timestamp are eligible without the wait
+  (`default.json` sets `minimumReleaseAgeBehaviour: "timestamp-optional"`).
+  Manolii-owned packages, including the pack, are exempt.
 - **Pack patch automerge is opt-in.** Extend the extra preset after the default one:
 
   ```json
