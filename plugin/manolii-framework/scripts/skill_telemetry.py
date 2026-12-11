@@ -93,7 +93,8 @@ def git_blob_sha(path: pathlib.Path) -> str | None:
 
 
 def detect_provider(env: dict[str, str] | None = None) -> str:
-    env = env or os.environ
+    if env is None:
+        env = dict(os.environ)
     if env.get("CURSOR_AGENT", "").strip().lower() in {"1", "true", "yes", "on"}:
         return "cursor"
     if env.get("DEVIN_AGENT", "").strip().lower() in {"1", "true", "yes", "on"} or env.get("DEVIN_SESSION_ID"):
