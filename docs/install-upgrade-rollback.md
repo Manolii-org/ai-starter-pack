@@ -97,8 +97,15 @@ git -C ../pack-src fetch --quiet && git -C ../pack-src checkout --quiet "<new re
 Copier can preserve the repository's `ai-manifest.yaml`. In `requires`, update
 the `platform/framework` entry's `ref` to the version listed in the target
 checkout's `registry/plugins.json`. Keep any other capability pins aligned with
-the registry versions they require. Then regenerate and check the materialised
-files:
+the registry versions they require.
+
+If the resolver reports that Copier changed files tracked in
+`.ai/capability-lock.json`, review those diffs. For each reported file whose
+changes came solely from Copier, restore the pre-upgrade bytes with
+`git restore --source=HEAD -- <reported file>` while the upgrade is still
+uncommitted. This lets the resolver apply the new registry version with its
+existing ownership record. Keep local customisations for manual reconciliation.
+Then regenerate and check the materialised files:
 
 ```bash
 python3 scripts/ai-resolve.py --registry ../pack-src --apply
@@ -140,6 +147,6 @@ v2.0.0 registry checkout. Gaps found and fixed on this page: the latest-release
 API named a non-pack release (`litellm-product-v0.4.3`); `--trust` was
 unnecessary; the resolver needs `--registry` at the matching release.
 
-2026-12-11 follow-up: Copier preserved the old `platform/framework` pin when
-upgrading from 2.0.0 to 2.1.0. The upgrade steps above now align that pin before
-running the resolver.
+2026-12-11 follow-up: Copier preserved the old framework pin and rewrote
+resolver-tracked files when upgrading from 2.0.0 to 2.1.0. The upgrade steps
+above now cover both cases.
