@@ -19,7 +19,8 @@ upstream job whose outputs gate it:
   ``[bot]`` actor allowlist, in the admitting job's ``if:``;
 * ``workflow_run`` requires an enforcing head repository ID check in the
   admitting job's shell steps or in the trusted Python source it runs;
-* ``pull_request_target`` must never check out the PR head;
+* ``pull_request_target`` must never check out the PR head, including through
+  local reusable workflows;
 * ``secrets: inherit`` is refused on these events.
 
 The synthetic fixtures at the end prove the check fails on a violating
@@ -66,9 +67,14 @@ SECRET_REFERENCE = re.compile(
     r"\bsecrets\s*(?:\.\s*([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\]|\[)", re.IGNORECASE,
 )
 PR_HEAD_REFERENCE = re.compile(
-    r"\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url)))\b"
+    r"\bgithub\.(?:head_ref|event\.pull_request\.(?:merge_commit_sha|head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url))))\b"
+    r"|\brefs/pull/(?:\d+|\$\{\{[^}\n]+\}\})/(?:head|merge)\b",
+    re.IGNORECASE,
 )
-ACTION_ENV_REFERENCE = re.compile(r"\$\{\{\s*env\.([A-Za-z_]\w*)\s*\}\}")
+EXPRESSION_PROPERTY = re.compile(r"\[\s*'([A-Za-z_]\w*)'\s*\]")
+ACTION_ENV_REFERENCE = re.compile(r"\benv(?:\.([A-Za-z_]\w*)|\[\s*'([A-Za-z_]\w*)'\s*\])", re.IGNORECASE)
+ACTION_INPUT_REFERENCE = re.compile(r"\binputs(?:\.([\w-]+)|\[\s*'([\w-]+)'\s*\])", re.IGNORECASE)
+LOCAL_WORKFLOW = re.compile(r"\./(\.github/workflows/[\w.-]+\.ya?ml)")
 GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch|clone)\b[^\n]*", re.MULTILINE)
 SHELL_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 TRUSTED_SCRIPT = re.compile(r"python3 -I trusted/(scripts/ci/[\w-]+\.py)\s+(prepare|run|recover|publish)")
@@ -432,22 +438,39 @@ def _may_admit_untrusted_actor(condition: str, event: str, author: str | None) -
     return True
 
 
-def _checks_out_pr_head(doc: dict, job: dict) -> bool:
+def _checks_out_pr_head(
+    doc: dict, job: dict, root: Path, head_inputs: frozenset[str] = frozenset(),
+    ancestors: frozenset[Path] = frozenset(),
+) -> bool:
+    def uses_head(value) -> bool:
+        value = EXPRESSION_PROPERTY.sub(r".\1", str(value))
+        return bool(PR_HEAD_REFERENCE.search(value) or any(
+            (dot or indexed).casefold() in head_inputs for dot, indexed in ACTION_INPUT_REFERENCE.findall(value)
+        ))
+
+    if callee := LOCAL_WORKFLOW.fullmatch(str(job.get("uses", ""))):
+        path = root / callee[1]
+        if path in ancestors or not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
+            return False
+        reusable = _load(path)
+        forwarded = frozenset(name.casefold() for name, value in (job.get("with") or {}).items() if uses_head(value))
+        return any(
+            _checks_out_pr_head(reusable, child, root, forwarded, ancestors | {path})
+            for child in (reusable.get("jobs") or {}).values() if isinstance(child, dict)
+        )
     for step in job.get("steps") or []:
         inputs = step.get("with") or {}
         env = {**_job_env(doc, job), **(step.get("env") or {})}
-        if str(step.get("uses", "")).startswith("actions/checkout@"):
+        if str(step.get("uses", "")).casefold().startswith("actions/checkout@"):
             for key in ("ref", "repository"):
                 value = str(inputs.get(key, ""))
-                if PR_HEAD_REFERENCE.search(value) or any(
-                    PR_HEAD_REFERENCE.search(str(env.get(name, "")))
-                    for name in ACTION_ENV_REFERENCE.findall(value)
+                if uses_head(value) or any(
+                    uses_head(env.get(dot or indexed, "")) for dot, indexed in ACTION_ENV_REFERENCE.findall(value)
                 ):
                     return True
         for command in GIT_CHECKOUT_COMMAND.findall(str(step.get("run", ""))):
-            if PR_HEAD_REFERENCE.search(command) or any(
-                PR_HEAD_REFERENCE.search(str(env.get(braced or plain, "")))
-                for braced, plain in SHELL_VARIABLE.findall(command)
+            if uses_head(command) or any(
+                uses_head(env.get(braced or plain, "")) for braced, plain in SHELL_VARIABLE.findall(command)
             ):
                 return True
     return False
@@ -477,7 +500,7 @@ def violations(doc: dict, root: Path = ROOT, label: str = "<fixture>") -> list[s
             continue
         if job.get("secrets") == "inherit":
             found.append(f"{label}:{name}: `secrets: inherit` on {sorted(events)}")
-        if events & TARGET_EVENTS and _checks_out_pr_head(doc, job):
+        if events & TARGET_EVENTS and _checks_out_pr_head(doc, job, root):
             found.append(f"{label}:{name}: pull_request_target checks out the PR head")
         if not _privileged(doc, job):
             continue
@@ -727,6 +750,8 @@ def test_yaml_workflows_are_checked_for_admission(tmp_path: Path) -> None:
     {"repository": "${{ github.event.pull_request.head.repo.full_name }}", "ref": "${{ github.head_ref }}"},
     {"repository": "${{ github.event.pull_request.head.repo.full_name }}"},
     {"ref": "${{ github.head_ref }}"},
+    {"ref": "${{ github.event.pull_request['head']['sha'] }}"},
+    {"ref": "refs/pull/${{ github.event.pull_request.number }}/merge"},
 ])
 def test_pull_request_target_refuses_alternate_head_checkouts(inputs: dict, tmp_path: Path) -> None:
     workflow = yaml.safe_load(PRT_HEAD_CHECKOUT)
@@ -754,6 +779,62 @@ def test_pull_request_head_metadata_is_allowed_without_checkout(tmp_path: Path) 
         "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
     }]
     assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
+
+
+@pytest.mark.parametrize("checkout_ref", [
+    "refs/heads/main",
+    "${{ github.event.pull_request.head.sha }}",
+    "${{ inputs['revision'] }}",
+])
+def test_pull_request_target_checks_local_reusables_transitively(checkout_ref: str, tmp_path: Path) -> None:
+    workflow = yaml.safe_load("""
+on: pull_request_target
+jobs:
+  inspect:
+    uses: ./.github/workflows/outer.yaml
+    with:
+      requested: ${{ github.event.pull_request.head.sha }}
+    secrets:
+      APPROVAL: ${{ secrets.ANTHROPIC_API_KEY }}
+""")
+    directory = tmp_path / ".github" / "workflows"
+    directory.mkdir(parents=True)
+    (directory / "outer.yaml").write_text("""
+on:
+  workflow_call:
+    inputs:
+      requested:
+        type: string
+    secrets:
+      APPROVAL: {}
+jobs:
+  forward:
+    uses: ./.github/workflows/inner.yml
+    with:
+      revision: ${{ inputs.requested }}
+    secrets:
+      APPROVAL: ${{ secrets.APPROVAL }}
+""", encoding="utf-8")
+    inner = yaml.safe_load("""
+on:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+    secrets:
+      APPROVAL: {}
+jobs:
+  checkout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000000
+""")
+    inner["jobs"]["checkout"]["steps"][0]["with"] = {"ref": checkout_ref}
+    (directory / "inner.yml").write_text(yaml.safe_dump(inner), encoding="utf-8")
+    found = violations(workflow, tmp_path)
+    assert found == ([] if checkout_ref == "refs/heads/main" else [
+        "<fixture>:inspect: pull_request_target checks out the PR head",
+    ])
 
 
 def test_author_allowlist_is_required_on_each_branch(tmp_path: Path) -> None:
