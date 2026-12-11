@@ -48,13 +48,31 @@ Component tags (`email-capture-v*`, `feature-controls-v*`) keep their own distri
 **Consumer verification**
 
 ```bash
-gh release download vX.Y.Z -R Manolii-org/ai-starter-pack -p 'ai-starter-pack-*.tar.gz'
-gh attestation verify ai-starter-pack-vX.Y.Z.tar.gz -R Manolii-org/ai-starter-pack
+set -euo pipefail
+REPO=Manolii-org/ai-starter-pack
+TAG=vX.Y.Z
+ARCHIVE="ai-starter-pack-${TAG}.tar.gz"
+SHA=$(git ls-remote --exit-code "https://github.com/$REPO" "refs/tags/$TAG^{}" | awk 'NR == 1 {print $1}')
+gh release download "$TAG" -R "$REPO" -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+sha256sum --check "$ARCHIVE.sha256"
+gh attestation verify "$ARCHIVE" -R "$REPO" \
+  --signer-workflow "$REPO/.github/workflows/release-tag.yml" --source-ref refs/heads/main
+python3 - "$ARCHIVE" "$SHA" <<'PY'
+import sys
+import tarfile
+
+archive, expected = sys.argv[1:]
+with tarfile.open(archive, "r:gz") as tar:
+    actual = tar.pax_headers.get("comment")
+if actual != expected:
+    raise SystemExit(f"Archive commit {actual!r} does not match tag commit {expected}")
+PY
 ```
 
-A passing verification proves the archive was built by `release-tag.yml` in this repository, from
-the commit the tag names. Workflow pins stay full commit SHAs. The archive is for audit and offline
-installs.
+Use a GitHub CLI version with `gh attestation verify` and run the commands in an empty
+download directory. The attestation authenticates the archive's bytes and the release workflow
+on `main`. The tar header comparison ties those bytes to the tagged commit, including when the
+workflow was dispatched with an earlier commit SHA. Workflow pins stay full commit SHAs.
 
 **Immutable releases.** After the first attested Release is published, the operator enables
 immutable releases (Settings → General → Releases). From then on, a published Release's tag and
@@ -91,5 +109,5 @@ Pack pre-release tags are refused by design, so the dry run is in two parts:
    `release` environment. Confirm the tag exists, is annotated, and that the run log shows the App
    token being minted.
 2. **Release and attestation path:** the next weekly-train `vX.Y.Z` is the first attested Release.
-   Confirm it carries both files and that `gh attestation verify` passes, then enable immutable
+   Verify both files, the attestation and the archive's embedded commit as above, then enable immutable
    releases.

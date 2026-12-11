@@ -8,6 +8,7 @@ import json
 import importlib.util
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -290,12 +291,31 @@ def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
     subprocess.run(["bash", "-c", step["run"]], check=True, timeout=10,
                    env={"PATH": f"{tmp_path}:{os.defpath}", "GH_ARGS": str(args),
                         "GITHUB_STEP_SUMMARY": str(summary), "NAME": name,
-                        "TAG": "v2.2.0", "REPO": "example/pack"})
+                        "TAG": "v2.2.0", "REPO": "example/pack", "SHA": "a" * 40})
     # gh creates releases with assets as drafts and only publishes after upload.
     assert args.read_text().splitlines() == [
         "release", "create", "v2.2.0", name, f"{name}.sha256", "--repo", "example/pack",
         "--verify-tag", "--generate-notes", "--latest", "--title", "v2.2.0"]
     assert "Release v2.2.0 published" in summary.read_text()
+    assert "--signer-workflow example/pack/.github/workflows/release-tag.yml" in summary.read_text()
+    assert "--source-ref refs/heads/main" in summary.read_text()
+
+
+def test_release_archive_identifies_selected_commit(tmp_path):
+    repo, retained, head = _repository(tmp_path)
+    assert retained != head
+    publish = WORKFLOW["jobs"]["publish"]
+    archive = next(s for s in publish["steps"] if s.get("name") == "Build source archive")
+    name = "ai-starter-pack-v2.2.0.tar.gz"
+    subprocess.run(
+        ["bash", "-c", archive["run"]], check=True, timeout=10, cwd=repo,
+        env={"PATH": os.defpath, "TAG": "v2.2.0", "SHA": retained,
+             "GITHUB_OUTPUT": str(tmp_path / "output")},
+    )
+    with tarfile.open(repo / name, "r:gz") as source:
+        assert source.pax_headers["comment"] == retained
+        with source.extractfile("ai-starter-pack-v2.2.0/reader.txt") as reader:
+            assert reader.read() == b"retained reader\n"
 
 
 def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():

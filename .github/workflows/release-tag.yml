@@ -186,6 +186,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           REPO: ${{ github.repository }}
           NAME: ${{ steps.archive.outputs.name }}
+          SHA: ${{ needs.tag.outputs.tagged_sha }}
         run: |
           set -euo pipefail
           # With assets, gh uploads to a draft before publishing. Immutable
@@ -194,7 +195,8 @@ jobs:
             --repo "$REPO" --verify-tag --generate-notes --latest --title "$TAG"
           {
             echo "### Release $TAG published"
-            echo "Verify with: gh attestation verify $NAME -R $REPO"
+            printf 'Archive source commit: `%s`\n' "$SHA"
+            echo "Verify with: gh attestation verify $NAME -R $REPO --signer-workflow $REPO/.github/workflows/release-tag.yml --source-ref refs/heads/main"
           } >> "$GITHUB_STEP_SUMMARY"
 
   security-diff:
