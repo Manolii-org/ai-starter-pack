@@ -7,8 +7,8 @@ secret, or a write-scoped agent, to a run that an outside author started.
 The policy below is static and fails closed. For every workflow triggered by
 ``issue_comment``, ``issues``, ``pull_request_review``,
 ``pull_request_review_comment``, ``workflow_run`` or ``pull_request_target``,
-each *privileged* job must be admitted by itself or by an upstream job whose
-outputs gate it:
+each *privileged* job must be admitted by itself or by a required successful
+upstream job whose outputs gate it:
 
 * privileged = references a secret other than ``GITHUB_TOKEN``, calls a
   reusable workflow with secrets, or holds a write permission while running an
@@ -17,9 +17,8 @@ outputs gate it:
 * comment, review and issue events require an ``author_association``
   allowlist limited to OWNER, MEMBER and COLLABORATOR, or an ``actor_id`` /
   ``[bot]`` actor allowlist, in the admitting job's ``if:``;
-* ``workflow_run`` requires a same-repository head check (``head_repository``,
-  ``head.repo.full_name`` or ``isCrossRepository``) in the admitting job's
-  steps or in the trusted script those steps run (and its local imports);
+* ``workflow_run`` requires an enforcing head repository ID check in the
+  admitting job's shell steps or in the trusted Python source it runs;
 * ``pull_request_target`` must never check out the PR head;
 * ``secrets: inherit`` is refused on these events.
 
@@ -28,6 +27,7 @@ workflow, so a future edit cannot silently weaken it.
 """
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -46,9 +46,19 @@ AGENT_USES = re.compile(r"(anthropics/claude-code-action|openai/codex-action|pr-
 AGENT_RUN = re.compile(r"(codex_[a-z_]*worker\.py|claude_[a-z_]*worker\.py|\bclaude\s+-p\b|\bcodex\s+exec\b)")
 ASSOC_ALLOWLIST = re.compile(r"""fromJSON\(\s*'\[\s*("(OWNER|MEMBER|COLLABORATOR)"\s*,?\s*)+\]'\s*\)\s*,\s*github\.event\.[a-z_.]*author_association""")
 ACTOR_ALLOWLIST = re.compile(r"(github\.actor_id\s*==\s*'\d+'|github\.actor_id\)|github\.actor\s*==\s*'[\w.-]+\[bot\]'|endsWith\(github\.actor,\s*'\[bot\]'\))")
-SAME_REPO = re.compile(r"(head_repository|head\.repo\.full_name|isCrossRepository|headRepository)")
 TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
+STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(")
+HEAD_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.workflow_run\.head_repository\.id(?:\s*\|\|\s*'')?\s*\}\}")
+OWNER_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.repository\.id\s*\}\}")
+SHELL_REPO_GUARD = re.compile(
+    r'^[ \t]*if \[\[ -z "\$(?P<head>\w+)" \|\| "\$(?P=head)" != "\$(?P<owner>\w+)" \]\]; then\n'
+    r"(?P<body>.*?)^[ \t]*fi[ \t]*$", re.MULTILINE | re.DOTALL,
+)
+PYTHON_REPO_MISMATCH = re.compile(
+    r"\(\w+\.get\('head_repository'\) or \{\}\)\.get\('id'\) != repository\.get\('id'\)"
+    r"|not _id_matches\(_mapping\(\w+\.get\('head_repository'\)\)\.get\('id'\), repo_id\)"
+)
 
 
 def _triggers(doc: dict) -> set[str]:
@@ -90,25 +100,67 @@ def _privileged(doc: dict, job: dict) -> bool:
     return _perms_write(perms) and _runs_agent(job)
 
 
-def _script_text(rel: str, root: Path, depth: int = 1) -> str:
+def _trusted_sources(rel: str, root: Path):
     path = root / rel
     if not path.is_file():
-        return ""
+        return
     text = path.read_text(encoding="utf-8", errors="replace")
-    if depth:
-        for mod in re.findall(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", text, re.MULTILINE):
-            sibling = path.parent / f"{mod}.py"
-            if sibling.is_file():
-                text += sibling.read_text(encoding="utf-8", errors="replace")
-    return text
+    yield text
+    for mod in re.findall(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", text, re.MULTILINE):
+        sibling = path.parent / f"{mod}.py"
+        if sibling.is_file():
+            yield sibling.read_text(encoding="utf-8", errors="replace")
+
+
+def _python_rejects_head_mismatch(source: str) -> bool:
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.If) or not any(isinstance(stmt, ast.Raise) for stmt in node.body):
+            continue
+        condition = node.test
+        alternatives = (
+            condition.values if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.Or)
+            else [condition]
+        )
+        if any(PYTHON_REPO_MISMATCH.fullmatch(ast.unparse(term)) for term in alternatives):
+            return True
+    return False
 
 
 def _has_same_repo_check(job: dict, root: Path) -> bool:
-    steps = job.get("steps") or []
-    body = _text(steps) + _text(job.get("env"))
-    if SAME_REPO.search(body):
-        return True
-    return any(SAME_REPO.search(_script_text(rel, root)) for rel in TRUSTED_SCRIPT.findall(body))
+    for step in job.get("steps") or []:
+        command = str(step.get("run", ""))
+        env = {**(job.get("env") or {}), **(step.get("env") or {})}
+        for match in SHELL_REPO_GUARD.finditer(command):
+            body = [line.strip() for line in match["body"].splitlines()]
+            rejection = ['echo "skip=true" >> "$GITHUB_OUTPUT"', "exit 0"]
+            if (HEAD_REPO_ENV.fullmatch(str(env.get(match["head"], "")))
+                    and OWNER_REPO_ENV.fullmatch(str(env.get(match["owner"], "")))
+                    and [line for line in body if line in rejection] == rejection):
+                return True
+        for rel in TRUSTED_SCRIPT.findall(command):
+            if any(_python_rejects_head_mismatch(source) for source in _trusted_sources(rel, root)):
+                return True
+    return False
+
+
+def _admitting_dependencies(job: dict) -> set[str]:
+    needs = job.get("needs") or []
+    declared = {needs} if isinstance(needs, str) else set(needs)
+    condition = str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}").strip()
+    if "||" in condition:
+        return set()
+    candidates = declared.intersection(NEEDS_OUTPUT.findall(condition))
+    if not STATUS_CHECK.search(condition):
+        # GitHub Actions adds success() when the expression has no status function.
+        return candidates
+    clauses = {clause.strip() for clause in condition.split("&&")}
+    return {
+        name for name in candidates
+        if "success()" in clauses or any(
+            re.fullmatch(rf"needs\.{re.escape(name)}\.result\s*==\s*'success'", clause)
+            for clause in clauses
+        )
+    }
 
 
 def _admitters(jobs: dict, name: str) -> list[dict]:
@@ -120,7 +172,7 @@ def _admitters(jobs: dict, name: str) -> list[dict]:
             continue
         seen.add(current)
         order.append(jobs[current])
-        todo.extend(NEEDS_OUTPUT.findall(str(jobs[current].get("if", ""))))
+        todo.extend(_admitting_dependencies(jobs[current]))
     return order
 
 
@@ -276,6 +328,24 @@ def test_synthetic_violations_are_refused(fixture: str, needle: str, tmp_path: P
 
 def test_admitted_fixture_passes(tmp_path: Path) -> None:
     assert violations(yaml.safe_load(ADMITTED_ON_COMMENT), tmp_path) == []
+
+
+def test_reference_to_head_repository_does_not_admit_a_job(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_FORK_WORKFLOW_RUN)
+    workflow["jobs"]["gate"]["steps"][0]["env"] = {
+        "WR_HEAD_REPO_ID": "${{ github.event.workflow_run.head_repository.id }}",
+        "REPO_ID": "${{ github.event.repository.id }}",
+    }
+    assert any("same-repository head check" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_skipped_preflight_cannot_admit_a_job(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(ADMITTED_ON_COMMENT)
+    agent = workflow["jobs"]["agent"]
+    agent["if"] = "always() && needs.preflight.outputs.skip != 'true'"
+    assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+    agent["if"] += " && needs.preflight.result == 'success'"
+    assert violations(workflow, tmp_path) == []
 
 
 def test_any_member_of_an_untrusted_association_breaks_the_allowlist(tmp_path: Path) -> None:
