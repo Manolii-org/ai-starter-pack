@@ -63,25 +63,35 @@ EVENT_COMPARISON = re.compile(r"github\.event_name\s*(==|!=)\s*'(\w+)'")
 EVENT_LIST = re.compile(r"""contains\(\s*fromJSON\(\s*'(\[(?:\s*"\w+"\s*,?)+\])'\s*\)\s*,\s*github\.event_name\s*\)""")
 CONDITION_TOKEN = re.compile(r"'(?:''|[^'])*'|[()]|&&|\|\|")
 SECRET_REFERENCE = re.compile(
-    r"\bsecrets(?:\.([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\]|\[)", re.IGNORECASE,
+    r"\bsecrets\s*(?:\.\s*([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\]|\[)", re.IGNORECASE,
 )
 PR_HEAD_REFERENCE = re.compile(
     r"\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url)))\b"
 )
+ACTION_ENV_REFERENCE = re.compile(r"\$\{\{\s*env\.([A-Za-z_]\w*)\s*\}\}")
 GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch|clone)\b[^\n]*", re.MULTILINE)
-TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)\s+(prepare|run|recover|publish)\b")
+SHELL_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+TRUSTED_SCRIPT = re.compile(r"python3 -I trusted/(scripts/ci/[\w-]+\.py)\s+(prepare|run|recover|publish)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
+STEP_OUTPUT = re.compile(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.([\w-]+)\s*\}\}")
+OUTPUT_COMPARISON = re.compile(r"((?:steps|needs)\.[\w-]+\.outputs\.[\w-]+)\s*(==|!=)\s*'([^']*)'")
 STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(")
 HEAD_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.workflow_run\.head_repository\.id(?:\s*\|\|\s*'')?\s*\}\}")
 OWNER_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.repository\.id\s*\}\}")
 SHELL_REPO_GUARD = re.compile(
-    r'^[ \t]*if \[\[ -z "\$(?P<head>\w+)" \|\| "\$(?P=head)" != "\$(?P<owner>\w+)" \]\]; then\n'
+    r'^(?P<indent>[ \t]*)if \[\[ -z "\$(?P<head>\w+)" \|\| "\$(?P=head)" != "\$(?P<owner>\w+)" \]\]; then\n'
     r"(?P<body>.*?)^[ \t]*fi[ \t]*$", re.MULTILINE | re.DOTALL,
+)
+EVENT_SHELL_GATE = re.compile(r'^if \[\[ "\$(\w+)" == "workflow_run" \]\]; then$', re.M)
+SHELL_SKIP_GATE = re.compile(
+    r'(?:set -euo pipefail\n)?if \[\[ ([^\n]+) \]\]; then\n\s*echo "skip=true" >> "\$GITHUB_OUTPUT"'
+    r'\nelse\n\s*echo "skip=false" >> "\$GITHUB_OUTPUT"\nfi'
 )
 PYTHON_REPO_MISMATCH = re.compile(
     r"\(\w+\.get\('head_repository'\) or \{\}\)\.get\('id'\) != repository\.get\('id'\)"
     r"|not _id_matches\(_mapping\(\w+\.get\('head_repository'\)\)\.get\('id'\), repo_id\)"
 )
+PYTHON_PRODUCER_REPO = "(run.get('head_repository') or {}).get('id') == repository.get('id')"
 
 
 def _triggers(doc: dict) -> set[str]:
@@ -110,20 +120,20 @@ def _has_secret(value) -> bool:
     return isinstance(value, list) and any(_has_secret(item) for item in value)
 
 
-def _runs_agent(job: dict) -> bool:
-    if AGENT_USES.search(str(job.get("uses", ""))):
-        return True
-    for step in job.get("steps") or []:
-        if AGENT_USES.search(str(step.get("uses", ""))) or AGENT_RUN.search(str(step.get("run", ""))):
-            return True
-    return False
+def _runs_agent(step: dict) -> bool:
+    return bool(AGENT_USES.search(str(step.get("uses", ""))) or AGENT_RUN.search(str(step.get("run", ""))))
+
+
+def _job_env(doc: dict, job: dict) -> dict:
+    return {**(doc.get("env") or {}), **(job.get("env") or {})}
 
 
 def _privileged(doc: dict, job: dict) -> bool:
-    if _has_secret(job) or (job.get("uses") and job.get("secrets")):
+    steps = job.get("steps") or []
+    if _has_secret(job) or (steps and _has_secret(_job_env(doc, job))) or (job.get("uses") and job.get("secrets")):
         return True
     perms = job.get("permissions", doc.get("permissions"))
-    return _perms_write(perms) and _runs_agent(job)
+    return _perms_write(perms) and (_runs_agent(job) or any(_runs_agent(step) for step in steps))
 
 
 def _operation_body(statements: list[ast.stmt], operation: str) -> list[ast.stmt]:
@@ -144,13 +154,28 @@ def _operation_body(statements: list[ast.stmt], operation: str) -> list[ast.stmt
 
 
 def _body_nodes(body: list[ast.stmt]):
-    remaining = list(body)
-    while remaining:
-        node = remaining.pop()
+    for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         yield node
-        remaining.extend(ast.iter_child_nodes(node))
+        if isinstance(node, (ast.Raise, ast.Return)):
+            break
+        if isinstance(node, ast.If):
+            if isinstance(node.test, ast.Constant):
+                selected = list(_body_nodes(node.body if node.test.value else node.orelse))
+                yield from selected
+                if selected and isinstance(selected[-1], (ast.Raise, ast.Return)):
+                    break
+            continue
+        if isinstance(node, ast.Try):
+            if not node.finalbody and all(isinstance(handler.body[-1], (ast.Raise, ast.Return)) for handler in node.handlers):
+                yield from _body_nodes(node.body)
+            continue
+        # Calls in an assignment or expression are unconditional only for
+        # straight-line expressions. Ignore short-circuit and nested code.
+        value = getattr(node, "value", None)
+        if isinstance(value, ast.Call):
+            yield value
 
 
 def _python_rejects_head_mismatch(nodes: list[ast.AST]) -> bool:
@@ -182,6 +207,20 @@ def _invoked_python_guard(path: Path, operation: str, entry: str, seen: set[tupl
     nodes = list(_body_nodes(body))
     if _python_rejects_head_mismatch(nodes):
         return True
+    if entry == "recover_worker" and any(
+        isinstance(node, ast.If)
+        and ast.unparse(node.test) == "not validate_producer(run, workflow, repository)"
+        and any(isinstance(stmt, ast.Raise) for stmt in node.body)
+        for node in nodes
+    ):
+        producer = functions.get("validate_producer")
+        if producer and len(producer.body) == 1 and isinstance(producer.body[0], ast.Return):
+            condition = producer.body[0].value
+            if (isinstance(condition, ast.Call) and ast.unparse(condition.func) == "bool"
+                    and len(condition.args) == 1 and isinstance(condition.args[0], ast.BoolOp)
+                    and isinstance(condition.args[0].op, ast.And)
+                    and any(ast.unparse(term) == PYTHON_PRODUCER_REPO for term in condition.args[0].values)):
+                return True
     modules = {
         alias.asname or alias.name: path.with_name(f"{alias.name}.py")
         for node in module.body if isinstance(node, ast.Import)
@@ -200,27 +239,32 @@ def _invoked_python_guard(path: Path, operation: str, entry: str, seen: set[tupl
     return False
 
 
-def _has_same_repo_check(job: dict, root: Path) -> bool:
-    for step in job.get("steps") or []:
-        command = str(step.get("run", ""))
-        env = {**(job.get("env") or {}), **(step.get("env") or {})}
-        for match in SHELL_REPO_GUARD.finditer(command):
-            body = [line.strip() for line in match["body"].splitlines()]
-            rejection = ['echo "skip=true" >> "$GITHUB_OUTPUT"', "exit 0"]
-            if (HEAD_REPO_ENV.fullmatch(str(env.get(match["head"], "")))
-                    and OWNER_REPO_ENV.fullmatch(str(env.get(match["owner"], "")))
-                    and [line for line in body if line in rejection] == rejection):
-                return True
-        for rel, operation in TRUSTED_SCRIPT.findall(command):
-            if _invoked_python_guard(root / rel, operation, "main", set()):
-                return True
+def _shell_repo_guard(command: str, env: dict) -> bool:
+    for match in SHELL_REPO_GUARD.finditer(command):
+        body = [line.strip() for line in match["body"].splitlines()]
+        rejection = ['echo "skip=true" >> "$GITHUB_OUTPUT"', "exit 0"]
+        earlier = command[:match.start()]
+        if match["indent"]:
+            top_level = [line for line in earlier.splitlines() if line and not line[0].isspace()]
+            outer = EVENT_SHELL_GATE.fullmatch(top_level[-1]) if top_level else None
+            if not outer or not re.fullmatch(r"\$\{\{\s*github\.event_name\s*\}\}", str(env.get(outer[1], ""))):
+                continue
+        if (HEAD_REPO_ENV.fullmatch(str(env.get(match["head"], "")))
+                and OWNER_REPO_ENV.fullmatch(str(env.get(match["owner"], "")))
+                and all(line.startswith("echo ") for line in body[:-1])
+                and [line for line in body if line in rejection] == rejection):
+            return True
     return False
+
+
+def _condition(item: dict) -> str:
+    return str(item.get("if", "")).strip().removeprefix("${{").removesuffix("}}").strip()
 
 
 def _admitting_dependencies(job: dict) -> set[str]:
     needs = job.get("needs") or []
     declared = {needs} if isinstance(needs, str) else set(needs)
-    condition = str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}").strip()
+    condition = _condition(job)
     if "||" in condition:
         return set()
     candidates = declared.intersection(NEEDS_OUTPUT.findall(condition))
@@ -266,6 +310,99 @@ def _condition_parts(condition: str) -> tuple[str, list[str]]:
     return operator, parts + [condition[start:]]
 
 
+def _known_output(reference: str, outputs: dict[str, tuple[str, ...]], skipped: set[str]) -> tuple[str, ...]:
+    scope, name, _, _ = reference.split(".")
+    return ("",) if scope == "steps" and name in skipped else outputs.get(reference, ())
+
+
+def _rejects_workflow_run(condition: str, outputs: dict[str, tuple[str, ...]], skipped: set[str]) -> bool:
+    """Prove the condition is false using only the known values on rejection."""
+    operator, parts = _condition_parts(condition)
+    if operator == "||":
+        return all(_rejects_workflow_run(part, outputs, skipped) for part in parts)
+    if operator == "&&":
+        return any(_rejects_workflow_run(part, outputs, skipped) for part in parts)
+    predicate = parts[0]
+    if match := OUTPUT_COMPARISON.fullmatch(predicate):
+        reference, comparison, expected = match.groups()
+        known = _known_output(reference, outputs, skipped)
+        return bool(known) and all((value.casefold() == expected.casefold()) != (comparison == "==") for value in known)
+    if match := EVENT_COMPARISON.fullmatch(predicate):
+        comparison, event = match.groups()
+        return (event.casefold() == "workflow_run") != (comparison == "==")
+    return predicate.casefold() == "false"
+
+
+def _aggregates_rejection(command: str, env: dict, outputs: dict[str, tuple[str, ...]]) -> bool:
+    """Recognize the shell preflight's OR of explicit skip outputs."""
+    gate = SHELL_SKIP_GATE.fullmatch(command)
+    if not gate:
+        return False
+    for clause in gate[1].split(" || "):
+        if assignment := re.fullmatch(r'"\$(\w+)" == "true"', clause):
+            ref = STEP_OUTPUT.fullmatch(str(env.get(assignment[1], "")))
+            if ref and outputs.get(f"steps.{ref[1]}.outputs.{ref[2]}") == ("true",):
+                return True
+    return False
+
+
+def _repo_rejection(doc: dict, job: dict, root: Path) -> dict[str, tuple[str, ...]] | None:
+    """Return outputs on rejection after proving no earlier or ungated step uses privilege."""
+    effective_env = _job_env(doc, job)
+    if _has_secret(effective_env) or job.get("uses"):
+        return None
+    write = _perms_write(job.get("permissions", doc.get("permissions")))
+    outputs: dict[str, tuple[str, ...]] = {}
+    skipped: set[str] = set()
+    guarded = False
+    for step in job.get("steps") or []:
+        step_id = step.get("id", "")
+        condition = _condition(step)
+        if _rejects_workflow_run(condition, outputs, skipped):
+            skipped.add(step_id)
+            continue
+        command = str(step.get("run", "")).strip()
+        env = {**effective_env, **(step.get("env") or {})}
+        if _has_secret(step):
+            return None
+        always_runs = condition in {"", "True", "true", "github.event_name == 'workflow_run'"}
+        if always_runs and not step.get("continue-on-error"):
+            if not _runs_agent(step) and _shell_repo_guard(command, env):
+                guarded = True
+                outputs[f"steps.{step_id}.outputs.skip"] = ("true",)
+                continue
+            if match := TRUSTED_SCRIPT.fullmatch(command):
+                script, operation = match.groups()
+                if _invoked_python_guard(root / script, operation, "main", set()):
+                    guarded = True
+                    if operation == "prepare":
+                        # A rejected worker may write false or stop before emitting an output.
+                        outputs[f"steps.{step_id}.outputs.needed"] = ("false", "")
+                    continue
+            if _aggregates_rejection(command, env, outputs):
+                outputs[f"steps.{step_id}.outputs.skip"] = ("true",)
+        if write and _runs_agent(step):
+            return None
+    if not guarded:
+        return None
+    known = {}
+    for name, expression in (job.get("outputs") or {}).items():
+        if match := STEP_OUTPUT.fullmatch(str(expression)):
+            value = _known_output(f"steps.{match[1]}.outputs.{match[2]}", outputs, skipped)
+            if value:
+                known[name] = value
+    return known
+
+
+def _workflow_run_admitted(doc: dict, jobs: dict, name: str, root: Path) -> bool:
+    job = jobs[name]
+    known = {}
+    for dependency in _admitting_dependencies(job):
+        if dependency in jobs and (outputs := _repo_rejection(doc, jobs[dependency], root)) is not None:
+            known.update({f"needs.{dependency}.outputs.{output}": value for output, value in outputs.items()})
+    return _rejects_workflow_run(_condition(job), known, set()) or _repo_rejection(doc, job, root) is not None
+
+
 def _comment_author(doc: dict, event: str) -> str | None:
     if event == "issues":
         triggers = doc.get(True, doc.get("on"))
@@ -288,21 +425,31 @@ def _may_admit_untrusted_actor(condition: str, event: str, author: str | None) -
         return False
     if match := EVENT_COMPARISON.fullmatch(predicate):
         comparison, named_event = match.groups()
-        return (event == named_event) == (comparison == "==")
+        return (event.casefold() == named_event.casefold()) == (comparison == "==")
     if match := EVENT_LIST.fullmatch(predicate):
-        return event in json.loads(match.group(1))
+        return event.casefold() in {name.casefold() for name in json.loads(match.group(1))}
     # An unknown predicate could be satisfied by an untrusted actor.
     return True
 
 
-def _checks_out_pr_head(job: dict) -> bool:
+def _checks_out_pr_head(doc: dict, job: dict) -> bool:
     for step in job.get("steps") or []:
         inputs = step.get("with") or {}
-        if (str(step.get("uses", "")).startswith("actions/checkout@")
-                and any(PR_HEAD_REFERENCE.search(str(inputs.get(key, ""))) for key in ("ref", "repository"))):
-            return True
-        if any(PR_HEAD_REFERENCE.search(command) for command in GIT_CHECKOUT_COMMAND.findall(str(step.get("run", "")))):
-            return True
+        env = {**_job_env(doc, job), **(step.get("env") or {})}
+        if str(step.get("uses", "")).startswith("actions/checkout@"):
+            for key in ("ref", "repository"):
+                value = str(inputs.get(key, ""))
+                if PR_HEAD_REFERENCE.search(value) or any(
+                    PR_HEAD_REFERENCE.search(str(env.get(name, "")))
+                    for name in ACTION_ENV_REFERENCE.findall(value)
+                ):
+                    return True
+        for command in GIT_CHECKOUT_COMMAND.findall(str(step.get("run", ""))):
+            if PR_HEAD_REFERENCE.search(command) or any(
+                PR_HEAD_REFERENCE.search(str(env.get(braced or plain, "")))
+                for braced, plain in SHELL_VARIABLE.findall(command)
+            ):
+                return True
     return False
 
 
@@ -330,7 +477,7 @@ def violations(doc: dict, root: Path = ROOT, label: str = "<fixture>") -> list[s
             continue
         if job.get("secrets") == "inherit":
             found.append(f"{label}:{name}: `secrets: inherit` on {sorted(events)}")
-        if events & TARGET_EVENTS and _checks_out_pr_head(job):
+        if events & TARGET_EVENTS and _checks_out_pr_head(doc, job):
             found.append(f"{label}:{name}: pull_request_target checks out the PR head")
         if not _privileged(doc, job):
             continue
@@ -338,14 +485,14 @@ def violations(doc: dict, root: Path = ROOT, label: str = "<fixture>") -> list[s
         unguarded = [
             event for event in sorted(events & COMMENT_EVENTS)
             if all(_may_admit_untrusted_actor(
-                str(a.get("if", "")).strip().removeprefix("${{").removesuffix("}}"),
+                _condition(a),
                 event,
                 _comment_author(doc, event),
             ) for a in admitters)
         ]
         if unguarded:
             found.append(f"{label}:{name}: privileged on {unguarded} without an author/actor allowlist")
-        if events & RUN_EVENTS and not any(_has_same_repo_check(a, root) for a in admitters):
+        if events & RUN_EVENTS and not _workflow_run_admitted(doc, jobs, name, root):
             found.append(f"{label}:{name}: privileged on workflow_run without a same-repository head check")
     return found
 
@@ -496,14 +643,57 @@ def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) ->
     (tmp_path / scripts).mkdir(parents=True)
     for name in ("codex_automation_worker.py", "codex_automation_request.py", "codex_review_worker.py"):
         (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
-    execute = _load(WORKFLOWS / "codex-automation-worker.yml")["jobs"]["execute"]
-    assert _has_same_repo_check(execute, tmp_path)
+    workflow = _load(WORKFLOWS / "codex-automation-worker.yml")
+    assert violations(workflow, tmp_path) == []
     admission = tmp_path / scripts / "codex_automation_request.py"
     source = admission.read_text(encoding="utf-8")
     guard = '        or not _id_matches(_mapping(run.get("head_repository")).get("id"), repo_id)\n'
     assert guard in source
     admission.write_text(source.replace(guard, "", 1), encoding="utf-8")
-    assert not _has_same_repo_check(execute, tmp_path)
+    assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
+
+
+def test_unreachable_python_guard_does_not_admit_automation(tmp_path: Path) -> None:
+    scripts = Path("scripts/ci")
+    (tmp_path / scripts).mkdir(parents=True)
+    for name in ("codex_automation_worker.py", "codex_automation_request.py"):
+        (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
+    workflow = _load(WORKFLOWS / "codex-automation-worker.yml")
+    worker = tmp_path / scripts / "codex_automation_worker.py"
+    source = worker.read_text(encoding="utf-8")
+    call = "    target = requests_.admit(github, event, allowed_bases=tuple(config[\"allowed_bases\"]),\n"
+    assert call in source
+    worker.write_text(source.replace(call, f"    if False:\n    {call}", 1), encoding="utf-8")
+    assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
+
+
+@pytest.mark.parametrize("variant", ["disabled", "late", "ignores-rejection"])
+def test_workflow_run_rejection_must_gate_privileged_work(variant: str, tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_FORK_WORKFLOW_RUN)
+    gate = workflow["jobs"]["gate"]
+    gate["outputs"] = {"skip": "${{ steps.g.outputs.skip }}"}
+    guard = gate["steps"][0]
+    guard["env"] = {
+        "WR_HEAD_REPO_ID": "${{ github.event.workflow_run.head_repository.id }}",
+        "REPO_ID": "${{ github.event.repository.id }}",
+    }
+    guard["run"] = (
+        'if [[ -z "$WR_HEAD_REPO_ID" || "$WR_HEAD_REPO_ID" != "$REPO_ID" ]]; then\n'
+        '  echo "skip=true" >> "$GITHUB_OUTPUT"\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "skip=false" >> "$GITHUB_OUTPUT"\n'
+    )
+    fix = workflow["jobs"]["fix"]
+    fix["if"] = "needs.gate.outputs.skip != 'true'"
+    assert violations(workflow, tmp_path) == []
+    if variant == "disabled":
+        guard["if"] = False
+    elif variant == "late":
+        gate["steps"].insert(0, {"run": "echo go", "env": {"KEY": "${{ secrets.ANTHROPIC_API_KEY }}"}})
+    else:
+        fix["if"] = "needs.gate.outputs.skip != ''"
+    assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
 
 
 @pytest.mark.parametrize("secret_reference", ["secrets['ANTHROPIC_API_KEY']", "secrets[vars.MODEL_SECRET_NAME]"])
@@ -515,6 +705,14 @@ def test_indexed_secret_requires_admission(secret_reference: str, tmp_path: Path
 @pytest.mark.parametrize("secret_reference", ["secrets.GITHUB_TOKEN", "secrets['github_token']"])
 def test_builtin_token_alone_does_not_make_a_job_privileged(secret_reference: str, tmp_path: Path) -> None:
     workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("secrets.ANTHROPIC_API_KEY", secret_reference))
+    assert violations(workflow, tmp_path) == []
+
+
+def test_workflow_environment_secret_requires_admission(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT)
+    workflow["env"] = workflow["jobs"]["agent"]["steps"][0].pop("env")
+    assert any("author/actor allowlist" in found for found in violations(workflow, tmp_path))
+    workflow["env"]["KEY"] = "${{ secrets.GITHUB_TOKEN }}"
     assert violations(workflow, tmp_path) == []
 
 
@@ -545,6 +743,17 @@ def test_pull_request_head_metadata_is_allowed_without_checkout(tmp_path: Path) 
     assert violations(workflow, tmp_path) == []
     workflow["jobs"]["build"]["steps"] = [{"run": 'git checkout "${{ github.event.pull_request.head.sha }}"'}]
     assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
+    workflow["jobs"]["build"]["steps"] = [{
+        "run": 'git checkout "${HEAD_SHA}"',
+        "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
+    }]
+    assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
+    workflow["jobs"]["build"]["steps"] = [{
+        "uses": "actions/checkout@0000000000000000000000000000000000000000",
+        "with": {"ref": "${{ env.HEAD_SHA }}"},
+        "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
+    }]
+    assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
 
 
 def test_author_allowlist_is_required_on_each_branch(tmp_path: Path) -> None:
@@ -554,6 +763,16 @@ def test_author_allowlist_is_required_on_each_branch(tmp_path: Path) -> None:
     assert violations(workflow, tmp_path) == []
     job["if"] = f"github.event_name == 'issue_comment' || {job['if']}"
     assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+
+
+@pytest.mark.parametrize("selector", [
+    "github.event_name == 'ISSUE_COMMENT'",
+    "contains(fromJSON('[\"ISSUE_COMMENT\"]'), github.event_name)",
+])
+def test_event_selectors_follow_actions_case_rules(selector: str, tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT)
+    workflow["jobs"]["agent"]["if"] = selector
+    assert any("author/actor allowlist" in found for found in violations(workflow, tmp_path))
 
 
 def test_negated_association_allowlist_is_refused(tmp_path: Path) -> None:

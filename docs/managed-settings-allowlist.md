@@ -39,12 +39,17 @@ developers:
 ```
 
 `extraKnownMarketplaces` proposes the marketplace. The managed allowlist must match the source,
-repository and release ref. Update both entries together when approving a new release.
+repository and release ref. To roll out a new release:
+
+1. Add a separate `strictKnownMarketplaces` entry for the new ref while keeping the old entry.
+2. Change `extraKnownMarketplaces` to the new ref in each repository. With automatic updates
+   disabled, run `/plugin`, open **Marketplaces**, select `manolii` and choose **Update marketplace**.
+3. Remove the old managed entry after confirming repositories have moved and their plugins load.
 
 ## Why pinning matters for this pack
 
 - Consumers tracking `main` can receive new commits on refresh. Consumers with a release ref
-  advance when both entries change to the new release.
+  advance when they select the approved ref and refresh the installed plugin.
 - `.github/CODEOWNERS` assigns owners to plugin and registry hooks. The managed allowlist limits
   marketplace installation to the approved source and ref.
 - Install plugins from an approved release.
