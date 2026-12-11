@@ -23,5 +23,6 @@ jobs:
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown
           deny-licenses: AGPL-3.0-only, AGPL-3.0-or-later, SSPL-1.0
           comment-summary-in-pr: never

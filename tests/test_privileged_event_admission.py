@@ -28,6 +28,7 @@ workflow, so a future edit cannot silently weaken it.
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 
@@ -44,8 +45,21 @@ UNTRUSTED_EVENTS = COMMENT_EVENTS | RUN_EVENTS | TARGET_EVENTS
 
 AGENT_USES = re.compile(r"(anthropics/claude-code-action|openai/codex-action|pr-autofix-execution-reusable\.yml)")
 AGENT_RUN = re.compile(r"(codex_[a-z_]*worker\.py|claude_[a-z_]*worker\.py|\bclaude\s+-p\b|\bcodex\s+exec\b)")
-ASSOC_ALLOWLIST = re.compile(r"""fromJSON\(\s*'\[\s*("(OWNER|MEMBER|COLLABORATOR)"\s*,?\s*)+\]'\s*\)\s*,\s*github\.event\.[a-z_.]*author_association""")
-ACTOR_ALLOWLIST = re.compile(r"(github\.actor_id\s*==\s*'\d+'|github\.actor_id\)|github\.actor\s*==\s*'[\w.-]+\[bot\]'|endsWith\(github\.actor,\s*'\[bot\]'\))")
+ASSOC_ALLOWLIST = re.compile(
+    r"""contains\(\s*fromJSON\(\s*'\[\s*("(OWNER|MEMBER|COLLABORATOR)"\s*,?\s*)+\]'\s*\)"""
+    r"\s*,\s*github\.event\.[a-z_.]*author_association\s*\)"
+)
+ACTOR_ALLOWLIST = re.compile(
+    r"github\.actor_id\s*==\s*'\d+'|github\.actor\s*==\s*'[\w.-]+\[bot\]'"
+    r"""|contains\(\s*fromJSON\(\s*(?:vars\.AUTOFIX_TRUSTED_REVIEWER_IDS\s*\|\|\s*)?'\[(?:\s*"\d+"\s*,?)+\]'"""
+    r"\s*\)\s*,\s*github\.actor_id\s*\)"
+)
+EVENT_COMPARISON = re.compile(r"github\.event_name\s*(==|!=)\s*'(\w+)'")
+EVENT_LIST = re.compile(r"""contains\(\s*fromJSON\(\s*'(\[(?:\s*"\w+"\s*,?)+\])'\s*\)\s*,\s*github\.event_name\s*\)""")
+CONDITION_TOKEN = re.compile(r"'(?:''|[^'])*'|[()]|&&|\|\|")
+SECRET_REFERENCE = re.compile(r"""\bsecrets(?:\.([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\])""", re.IGNORECASE)
+PR_HEAD_REFERENCE = re.compile(r"github\.event\.pull_request\.head\.(sha|ref)")
+GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch)\b[^\n]*", re.MULTILINE)
 TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
 STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(")
@@ -81,7 +95,9 @@ def _text(value) -> str:
 
 
 def _secrets(job: dict) -> set[str]:
-    return set(re.findall(r"secrets\.([A-Za-z0-9_]+)", _text(job))) - {"GITHUB_TOKEN"}
+    return {
+        (match.group(1) or match.group(2)).upper() for match in SECRET_REFERENCE.finditer(_text(job))
+    } - {"GITHUB_TOKEN"}
 
 
 def _runs_agent(job: dict) -> bool:
@@ -163,6 +179,63 @@ def _admitting_dependencies(job: dict) -> set[str]:
     }
 
 
+def _condition_parts(condition: str) -> tuple[str, list[str]]:
+    """Split a Boolean expression outside quoted strings and parentheses."""
+    condition = condition.strip()
+    depth = 0
+    wrapped = condition.startswith("(")
+    operators = []
+    for token in CONDITION_TOKEN.finditer(condition):
+        value = token.group()
+        if value == "(":
+            depth += 1
+        elif value == ")":
+            depth -= 1
+            if depth == 0 and token.end() < len(condition):
+                wrapped = False
+        elif depth == 0 and value in {"&&", "||"}:
+            operators.append(token)
+    if wrapped and depth == 0 and condition.endswith(")"):
+        return _condition_parts(condition[1:-1])
+    if not operators:
+        return "", [condition]
+    operator = "||" if any(token.group() == "||" for token in operators) else "&&"
+    parts, start = [], 0
+    for token in operators:
+        if token.group() == operator:
+            parts.append(condition[start:token.start()])
+            start = token.end()
+    return operator, parts + [condition[start:]]
+
+
+def _may_admit_untrusted_actor(condition: str, event: str) -> bool:
+    operator, parts = _condition_parts(condition)
+    if operator == "||":
+        return any(_may_admit_untrusted_actor(part, event) for part in parts)
+    if operator == "&&":
+        return all(_may_admit_untrusted_actor(part, event) for part in parts)
+    predicate = parts[0]
+    if predicate.lower() == "false" or ASSOC_ALLOWLIST.fullmatch(predicate) or ACTOR_ALLOWLIST.fullmatch(predicate):
+        return False
+    if match := EVENT_COMPARISON.fullmatch(predicate):
+        comparison, named_event = match.groups()
+        return (event == named_event) == (comparison == "==")
+    if match := EVENT_LIST.fullmatch(predicate):
+        return event in json.loads(match.group(1))
+    # An unknown predicate could be satisfied by an untrusted actor.
+    return True
+
+
+def _checks_out_pr_head(job: dict) -> bool:
+    for step in job.get("steps") or []:
+        if (str(step.get("uses", "")).startswith("actions/checkout@")
+                and PR_HEAD_REFERENCE.search(str((step.get("with") or {}).get("ref", "")))):
+            return True
+        if any(PR_HEAD_REFERENCE.search(command) for command in GIT_CHECKOUT_COMMAND.findall(str(step.get("run", "")))):
+            return True
+    return False
+
+
 def _admitters(jobs: dict, name: str) -> list[dict]:
     """The job itself plus every upstream job whose outputs gate it (transitively)."""
     seen, order, todo = set(), [], [name]
@@ -187,16 +260,19 @@ def violations(doc: dict, root: Path = ROOT, label: str = "<fixture>") -> list[s
             continue
         if job.get("secrets") == "inherit":
             found.append(f"{label}:{name}: `secrets: inherit` on {sorted(events)}")
-        if events & TARGET_EVENTS and re.search(r"github\.event\.pull_request\.head\.(sha|ref)", _text(job.get("steps"))):
+        if events & TARGET_EVENTS and _checks_out_pr_head(job):
             found.append(f"{label}:{name}: pull_request_target checks out the PR head")
         if not _privileged(doc, job):
             continue
         admitters = _admitters(jobs, name)
-        if events & COMMENT_EVENTS and not any(
-            ASSOC_ALLOWLIST.search(str(a.get("if", ""))) or ACTOR_ALLOWLIST.search(str(a.get("if", "")))
-            for a in admitters
-        ):
-            found.append(f"{label}:{name}: privileged on {sorted(events & COMMENT_EVENTS)} without an author/actor allowlist")
+        unguarded = [
+            event for event in sorted(events & COMMENT_EVENTS)
+            if all(_may_admit_untrusted_actor(
+                str(a.get("if", "")).strip().removeprefix("${{").removesuffix("}}"), event,
+            ) for a in admitters)
+        ]
+        if unguarded:
+            found.append(f"{label}:{name}: privileged on {unguarded} without an author/actor allowlist")
         if events & RUN_EVENTS and not any(_has_same_repo_check(a, root) for a in admitters):
             found.append(f"{label}:{name}: privileged on workflow_run without a same-repository head check")
     return found
@@ -337,6 +413,38 @@ def test_reference_to_head_repository_does_not_admit_a_job(tmp_path: Path) -> No
         "REPO_ID": "${{ github.event.repository.id }}",
     }
     assert any("same-repository head check" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_indexed_secret_requires_admission(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("secrets.ANTHROPIC_API_KEY", "secrets['ANTHROPIC_API_KEY']"))
+    assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_pull_request_head_metadata_is_allowed_without_checkout(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(PRT_HEAD_CHECKOUT)
+    workflow["jobs"]["build"]["steps"] = [{
+        "run": 'printf "%s\\n" "$HEAD_SHA"',
+        "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
+    }]
+    assert violations(workflow, tmp_path) == []
+    workflow["jobs"]["build"]["steps"] = [{"run": 'git checkout "${{ github.event.pull_request.head.sha }}"'}]
+    assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_author_allowlist_is_required_on_each_branch(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT)
+    job = workflow["jobs"]["agent"]
+    job["if"] = "github.actor_id == '41898282'"
+    assert violations(workflow, tmp_path) == []
+    job["if"] = f"github.event_name == 'issue_comment' || {job['if']}"
+    assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_negated_association_allowlist_is_refused(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(ADMITTED_ON_COMMENT)
+    preflight = workflow["jobs"]["preflight"]
+    preflight["if"] = f"!({preflight['if']})"
+    assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
 
 
 def test_skipped_preflight_cannot_admit_a_job(tmp_path: Path) -> None:

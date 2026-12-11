@@ -1,5 +1,11 @@
 * @adrian-patty
 
+# Plugin and registry hooks run on developer machines that hold credentials.
+# Scope rules below take precedence over the fallback registry hook owner.
+# The main ruleset will enforce code-owner review once enabled.
+plugin/**/hooks/**    @adrian-patty
+registry/**/hooks/**  @adrian-patty
+
 # Capability registry — per-scope ownership.
 # Scope owners approve changes to their universe's plugins and promotions into platform/.
 # GitHub only discovers CODEOWNERS here (or repo root/docs/) — do not re-add
@@ -16,9 +22,3 @@ registry/personal/    @manolii-org/maintainers
 # Registry machinery (schemas, lint, resolver inputs)
 registry/plugins.json @manolii-org/maintainers
 registry/README.md    @manolii-org/maintainers
-
-# Plugin and registry hooks run on developer machines that hold credentials.
-# Last match wins, so these lines must stay after the scope rules above.
-# Owner review is enforced by the main ruleset's code-owner requirement.
-plugin/**/hooks/**    @adrian-patty
-registry/**/hooks/**  @adrian-patty

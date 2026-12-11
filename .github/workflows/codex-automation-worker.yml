@@ -116,10 +116,9 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      # Egress observation (plan WS2 item 5): audit mode only, so it records
-      # outbound hosts without blocking. Block mode is decided after a clean
-      # allowlist is observed; see docs/egress-allowlist.md. Non-fatal so an
-      # agent outage can never stop a publish.
+      # Audit mode records outbound hosts and applies the Global Block List.
+      # Evaluate allowlist enforcement after collecting egress reports.
+      # See docs/egress-allowlist.md.
       - name: Observe egress (audit)
         continue-on-error: true
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0

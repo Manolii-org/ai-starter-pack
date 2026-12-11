@@ -13,7 +13,7 @@ location per OS):
 ```json
 {
   "strictKnownMarketplaces": [
-    { "source": "github", "repo": "Manolii-org/ai-starter-pack" }
+    { "source": "github", "repo": "Manolii-org/ai-starter-pack", "ref": "v1.25.1" }
   ]
 }
 ```
@@ -31,21 +31,23 @@ developers:
 ```json
 {
   "extraKnownMarketplaces": {
-    "manolii": { "source": { "source": "github", "repo": "Manolii-org/ai-starter-pack" } }
+    "manolii": {
+      "source": { "source": "github", "repo": "Manolii-org/ai-starter-pack", "ref": "v1.25.1" }
+    }
   }
 }
 ```
 
-`extraKnownMarketplaces` only proposes a marketplace; under `strictKnownMarketplaces` it is
-refused unless the managed allowlist also contains it.
+`extraKnownMarketplaces` proposes the marketplace. The managed allowlist must match the source,
+repository and release ref. Update both entries together when approving a new release.
 
 ## Why pinning matters for this pack
 
-- A change to the pack's `main` branch or a release tag propagates to every consumer.
-- Changes under `plugin/**/hooks/**` and `registry/**/hooks/**` require owner review
-  (`.github/CODEOWNERS`), and release tags are protected by a ruleset. The managed allowlist is
-  the consumer-side half of that control: it stops a lookalike marketplace from being used instead.
-- Install plugins at a released version. Do not track `main`.
+- Consumers tracking `main` can receive new commits on refresh. Consumers with a release ref
+  advance when both entries change to the new release.
+- `.github/CODEOWNERS` assigns owners to plugin and registry hooks. The managed allowlist limits
+  marketplace installation to the approved source and ref.
+- Install plugins from an approved release.
 
 Exact key names and file locations are defined by Claude Code and can change; check the current
 Claude Code settings documentation before deploying.

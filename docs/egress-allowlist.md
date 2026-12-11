@@ -6,9 +6,9 @@
 
 `step-security/harden-runner` (SHA-pinned, `egress-policy: audit`) is the first step of the
 `publish_fix` job in `.github/workflows/codex-automation-worker.yml`. That job holds
-`CODEX_AUTOMATION_PUBLISH_TOKEN` and runs on a GitHub-hosted VM (`ubuntu-24.04`). Audit mode only
-records outbound connections; it blocks nothing. The step is `continue-on-error`, so an outage of
-the agent cannot stop a publish.
+`CODEX_AUTOMATION_PUBLISH_TOKEN` and runs on a GitHub-hosted VM (`ubuntu-24.04`). Audit mode
+records outbound connections and enforces Harden-Runner's Global Block List. The step is
+`continue-on-error`, so the workflow continues if the action fails.
 
 It is deliberately **not** added to:
 - consumer-facing reusables: a new third-party step inside every consumer's secret-bearing job
