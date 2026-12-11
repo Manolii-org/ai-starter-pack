@@ -62,7 +62,7 @@ PR_HEAD_REFERENCE = re.compile(
     r"\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url)))\b"
 )
 GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch|clone)\b[^\n]*", re.MULTILINE)
-TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)")
+TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)\s+(prepare|run|recover|publish)\b")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
 STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(")
 HEAD_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.workflow_run\.head_repository\.id(?:\s*\|\|\s*'')?\s*\}\}")
@@ -118,20 +118,35 @@ def _privileged(doc: dict, job: dict) -> bool:
     return _perms_write(perms) and _runs_agent(job)
 
 
-def _trusted_sources(rel: str, root: Path):
-    path = root / rel
-    if not path.is_file():
-        return
-    text = path.read_text(encoding="utf-8", errors="replace")
-    yield text
-    for mod in re.findall(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", text, re.MULTILINE):
-        sibling = path.parent / f"{mod}.py"
-        if sibling.is_file():
-            yield sibling.read_text(encoding="utf-8", errors="replace")
+def _operation_body(statements: list[ast.stmt], operation: str) -> list[ast.stmt]:
+    """Follow the command dispatch used by the trusted workers' main functions."""
+    body = []
+    for stmt in statements:
+        test = stmt.test if isinstance(stmt, ast.If) else None
+        if (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                and ast.unparse(test.left) in {"command", "args.operation"}
+                and isinstance(test.comparators[0], ast.Constant)):
+            selected = stmt.body if test.comparators[0].value == operation else stmt.orelse
+            body.extend(_operation_body(selected, operation))
+        else:
+            body.append(stmt)
+        if body and isinstance(body[-1], (ast.Return, ast.Raise)):
+            break
+    return body
 
 
-def _python_rejects_head_mismatch(source: str) -> bool:
-    for node in ast.walk(ast.parse(source)):
+def _body_nodes(body: list[ast.stmt]):
+    remaining = list(body)
+    while remaining:
+        node = remaining.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield node
+        remaining.extend(ast.iter_child_nodes(node))
+
+
+def _python_rejects_head_mismatch(nodes: list[ast.AST]) -> bool:
+    for node in nodes:
         if not isinstance(node, ast.If) or not any(isinstance(stmt, ast.Raise) for stmt in node.body):
             continue
         condition = node.test
@@ -141,6 +156,39 @@ def _python_rejects_head_mismatch(source: str) -> bool:
         )
         if any(PYTHON_REPO_MISMATCH.fullmatch(ast.unparse(term)) for term in alternatives):
             return True
+    return False
+
+
+def _invoked_python_guard(path: Path, operation: str, entry: str, seen: set[tuple[Path, str]]) -> bool:
+    key = (path, entry)
+    if key in seen or not path.is_file():
+        return False
+    seen.add(key)
+    module = ast.parse(path.read_text(encoding="utf-8"))
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    if entry not in functions:
+        return False
+    body = functions[entry].body
+    if entry == "main":
+        body = _operation_body(body, operation)
+    nodes = list(_body_nodes(body))
+    if _python_rejects_head_mismatch(nodes):
+        return True
+    modules = {
+        alias.asname or alias.name: path.with_name(f"{alias.name}.py")
+        for node in module.body if isinstance(node, ast.Import)
+        for alias in node.names if alias.name.isidentifier()
+    }
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        call = node.func
+        if isinstance(call, ast.Name) and call.id in functions:
+            if _invoked_python_guard(path, operation, call.id, seen):
+                return True
+        elif isinstance(call, ast.Attribute) and isinstance(call.value, ast.Name):
+            if call.value.id in modules and _invoked_python_guard(modules[call.value.id], operation, call.attr, seen):
+                return True
     return False
 
 
@@ -155,8 +203,8 @@ def _has_same_repo_check(job: dict, root: Path) -> bool:
                     and OWNER_REPO_ENV.fullmatch(str(env.get(match["owner"], "")))
                     and [line for line in body if line in rejection] == rejection):
                 return True
-        for rel in TRUSTED_SCRIPT.findall(command):
-            if any(_python_rejects_head_mismatch(source) for source in _trusted_sources(rel, root)):
+        for rel, operation in TRUSTED_SCRIPT.findall(command):
+            if _invoked_python_guard(root / rel, operation, "main", set()):
                 return True
     return False
 
@@ -420,6 +468,21 @@ def test_reference_to_head_repository_does_not_admit_a_job(tmp_path: Path) -> No
         "REPO_ID": "${{ github.event.repository.id }}",
     }
     assert any("same-repository head check" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) -> None:
+    scripts = Path("scripts/ci")
+    (tmp_path / scripts).mkdir(parents=True)
+    for name in ("codex_automation_worker.py", "codex_automation_request.py", "codex_review_worker.py"):
+        (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
+    execute = _load(WORKFLOWS / "codex-automation-worker.yml")["jobs"]["execute"]
+    assert _has_same_repo_check(execute, tmp_path)
+    admission = tmp_path / scripts / "codex_automation_request.py"
+    source = admission.read_text(encoding="utf-8")
+    guard = '        or not _id_matches(_mapping(run.get("head_repository")).get("id"), repo_id)\n'
+    assert guard in source
+    admission.write_text(source.replace(guard, "", 1), encoding="utf-8")
+    assert not _has_same_repo_check(execute, tmp_path)
 
 
 def test_indexed_secret_requires_admission(tmp_path: Path) -> None:
