@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "manolii.papercut/v1"
+SCHEMA = "agent.papercut/v1"
 MAX_SUMMARY = 500
 MAX_CONTEXT = 240
 LOCAL_SPILL = Path(".ai/papercuts.jsonl")
@@ -117,7 +117,7 @@ def post_mesh(endpoint: str, bearer: str, event: dict[str, Any]) -> tuple[bool, 
         method="POST",
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "manolii-papercut/1.0",
+            "User-Agent": "agent-papercut/1.0",
         },
     )
     req.add_unredirected_header("Authorization", f"Bearer {bearer}")
