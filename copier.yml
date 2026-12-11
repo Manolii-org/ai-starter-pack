@@ -243,6 +243,10 @@ _exclude:
   # consumer-owned Renovate configuration during copy/update.
   - renovate.json
   - docs/renovate-preset.md
+  # Pack-only release docs and the opt-in pack-patch preset (WS3).
+  - pack-patch-automerge.json
+  - docs/release-identity.md
+  - docs/plugin-identity.md
   - pack.manifest.yml
   - .brand
   - .brand/**
