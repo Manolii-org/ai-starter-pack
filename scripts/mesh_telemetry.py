@@ -98,7 +98,7 @@ def _post_remote(payload: dict[str, Any]) -> bool:
             method="POST",
         )
         req.add_unredirected_header("Authorization", f"Bearer {bearer}")
-        with urllib.request.urlopen(req, timeout=MESH_TIMEOUT) as resp:  # nosec B310
+        with urllib.request.urlopen(req, timeout=MESH_TIMEOUT) as resp:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL is validated via urlsplit above (scheme=https or http+localhost; no userinfo; non-empty host)
             resp.read()
             return True
     except Exception as exc:  # noqa: BLE001 — best-effort; never block the caller
