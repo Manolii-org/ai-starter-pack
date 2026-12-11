@@ -103,6 +103,16 @@ class PackSkillTelemetryTests(unittest.TestCase):
         self.assertEqual(row["detail"]["artifact_type"], "command")
         self.assertNotIn("secret arguments", json.dumps(row))
 
+    def test_bare_slash_prompt_is_not_an_invocation(self):
+        for prompt in ("/", "/   "):
+            self.assertEqual(skill_telemetry.slash_candidate(prompt), "")
+            self.assertIsNone(skill_telemetry.emit_from_user_prompt(
+                {"session_id": "bare-slash", "prompt": prompt},
+                repo_root=self.consumer,
+                remote=False,
+            ))
+        self.assertEqual(self.rows("bare-slash"), [])
+
     def test_mesh_kill_switch_zero_writes(self):
         os.environ["MESH_ENABLED"] = "false"
         self.assertIsNone(skill_telemetry.emit_invocation(

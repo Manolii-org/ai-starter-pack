@@ -34,7 +34,8 @@ def normalise_name(value: Any) -> str:
     """Return a bounded invocation name, or empty string when unsafe/invalid."""
     if not isinstance(value, str):
         return ""
-    name = value.strip().lstrip("/").split(None, 1)[0]
+    parts = value.strip().lstrip("/").split(None, 1)
+    name = parts[0] if parts else ""
     return name if _NAME_RE.fullmatch(name) else ""
 
 
