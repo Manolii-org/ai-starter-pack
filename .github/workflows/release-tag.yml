@@ -5,7 +5,7 @@
 #
 # Release identity (plan WS1 item 3): tags are created with a dedicated
 # GitHub App token, not GITHUB_TOKEN, so the App can be the only bypass actor
-# on the `v*` tag ruleset. The App's ID (repo variable RELEASE_APP_ID) and
+# on the `v*` tag creation ruleset. The App's ID (environment variable RELEASE_APP_ID) and
 # key (secret RELEASE_APP_PRIVATE_KEY, held in the reviewer-gated `release`
 # environment restricted to main) are operator-provisioned; the job fails
 # with a clear message when either is absent. See docs/release-identity.md.
@@ -71,7 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$APP_ID" ] || [ "$HAS_KEY" != "true" ]; then
-            echo "::error::Release App not configured: set repo variable RELEASE_APP_ID and secret RELEASE_APP_PRIVATE_KEY in the 'release' environment. Tags are never created with GITHUB_TOKEN (the v* tag ruleset admits only the App). See docs/release-identity.md." >&2
+            echo "::error::Release App not configured: set variable RELEASE_APP_ID and secret RELEASE_APP_PRIVATE_KEY in the 'release' environment. Tags are never created with GITHUB_TOKEN (the v* tag creation ruleset admits only the App). See docs/release-identity.md." >&2
             exit 1
           fi
       - name: Mint release App token
@@ -188,17 +188,10 @@ jobs:
           NAME: ${{ steps.archive.outputs.name }}
         run: |
           set -euo pipefail
-          PAYLOAD=$(TAG="$TAG" python3 -c "import json,os; print(json.dumps({'tag_name': os.environ['TAG'], 'name': os.environ['TAG'], 'generate_release_notes': True, 'make_latest': 'true'}))")
-          # Bearer token via stdin (-H @-), never argv.
-          UPLOAD=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -X POST -H @- \
-            -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" \
-            "https://api.github.com/repos/$REPO/releases" -d "$PAYLOAD" \
-            | python3 -c "import json,sys; print(json.load(sys.stdin)['upload_url'].split('{')[0])")
-          for f in "$NAME" "$NAME.sha256"; do
-            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 60 -X POST -H @- \
-              -H "Content-Type: application/octet-stream" --data-binary "@$f" \
-              "$UPLOAD?name=$f" > /dev/null
-          done
+          # With assets, gh uploads to a draft before publishing. Immutable
+          # releases prevent adding assets after the release becomes public.
+          gh release create "$TAG" "$NAME" "$NAME.sha256" \
+            --repo "$REPO" --verify-tag --generate-notes --latest --title "$TAG"
           {
             echo "### Release $TAG published"
             echo "Verify with: gh attestation verify $NAME -R $REPO"

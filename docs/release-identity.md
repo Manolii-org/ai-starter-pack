@@ -12,27 +12,25 @@ How pack releases are cut, protected and verified. Plan source: master
 |---|---|
 | App permissions | Repository: **Contents: read and write**, **Metadata: read**. Nothing else. |
 | Installation | `Manolii-org/ai-starter-pack` only |
-| Repo variable | `RELEASE_APP_ID` (the App ID) |
+| Environment variable | `RELEASE_APP_ID` (the App ID), stored in `release` |
 | Secret | `RELEASE_APP_PRIVATE_KEY`, stored in the **`release` environment**, not at repo level |
 | `release` environment | Required reviewer: the maintainer. Deployment branches: `main` only. |
 
 If the variable or the secret is missing, the `Require the release App` step fails with an error
 naming both. No tag is created with `GITHUB_TOKEN` as a fallback.
 
-## 2. Tag protection (ruleset `release-tags-v`)
+## 2. Tag protection
 
-- Target: tags matching `refs/tags/v*`.
-- Rules: restrict **creation**, **update** and **deletion**; block non-fast-forward.
-- Bypass: the release App only (`bypass_mode: always`).
-- Repository admins are not bypass actors. A human cuts a release by dispatching
-  `release-tag.yml`.
+Both rulesets target tags matching `refs/tags/v*`.
 
-**Floating major tags are retired.** The WS0 consumer inventory
-(master `reports/pack-functional-consumer-inventory-2026-12-10.json`) found no consumer using `@v1`
-or `@v2`. Every observed pin is a full SHA. The legacy `v1` tag (at `c4359cfd`) is deleted by the
-operator before the ruleset is activated, and no `v2` tag is created. To restore `v1` if a consumer
-turns out to need it:
-`gh api repos/Manolii-org/ai-starter-pack/git/refs -f ref=refs/tags/v1 -f sha=c4359cfdb2b9c85f10a2d4146660a186290e4ae9`.
+- `release-tags-v-creation` restricts **creation**. The release App is the only bypass actor.
+- `release-tags-v-immutable` restricts **updates** and **deletion** and has no bypass actors.
+- A maintainer cuts a release by dispatching `release-tag.yml`.
+
+**Floating major tags.** The WS0 inventory found no parsed consumer pin using `@v1` or `@v2`.
+Before retiring `v1`, the operator verifies references that the inventory could not parse. If
+no caller needs it, retire it before activating the immutability ruleset. Keep the existing
+tag while that verification is pending.
 
 ## 3. GitHub Releases and attestations
 
@@ -40,7 +38,10 @@ For every pack tag (`vX.Y.Z`) the `publish` job:
 1. builds `ai-starter-pack-<tag>.tar.gz` with `git archive` of the tagged commit, plus a `.sha256`;
 2. records a build-provenance attestation for the archive
    (`actions/attest-build-provenance`, SHA-pinned);
-3. creates the GitHub Release with notes generated from merged PRs and attaches both files.
+3. creates a draft GitHub Release with generated notes, attaches both files, then publishes it.
+
+If the tag job succeeded and publication failed, rerun the failed jobs to reuse the exact tag
+and commit. If GitHub still shows a draft from the failed run, inspect it before retrying.
 
 Component tags (`email-capture-v*`, `feature-controls-v*`) keep their own distribution.
 

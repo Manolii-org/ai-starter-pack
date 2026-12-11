@@ -278,6 +278,26 @@ def test_missing_release_app_fails_before_any_api_call(tmp_path):
         "HAS_KEY": "${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}"}
 
 
+def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
+    publish = WORKFLOW["jobs"]["publish"]
+    step = next(s for s in publish["steps"] if s.get("name") == "Create release with generated notes")
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$GH_ARGS"\n')
+    gh.chmod(0o755)
+    args = tmp_path / "args"
+    summary = tmp_path / "summary"
+    name = "ai-starter-pack-v2.2.0.tar.gz"
+    subprocess.run(["bash", "-c", step["run"]], check=True, timeout=10,
+                   env={"PATH": f"{tmp_path}:{os.defpath}", "GH_ARGS": str(args),
+                        "GITHUB_STEP_SUMMARY": str(summary), "NAME": name,
+                        "TAG": "v2.2.0", "REPO": "example/pack"})
+    # gh creates releases with assets as drafts and only publishes after upload.
+    assert args.read_text().splitlines() == [
+        "release", "create", "v2.2.0", name, f"{name}.sha256", "--repo", "example/pack",
+        "--verify-tag", "--generate-notes", "--latest", "--title", "v2.2.0"]
+    assert "Release v2.2.0 published" in summary.read_text()
+
+
 def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"tag", "sha", "notes"}
