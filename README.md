@@ -16,8 +16,10 @@ Go-forward release: **`v1.25.1`** (annotated tag on `main`).
 # Reusable workflows
 uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
 # Plugin
-# /plugin install framework@manolii   (manolii-framework is deprecated: docs/plugin-identity.md)
+# /plugin install framework@manolii
 ```
+
+The [plugin migration guide](https://github.com/Manolii-org/ai-starter-pack/blob/main/docs/plugin-identity.md) covers the deprecated `manolii-framework@manolii` alias.
 
 For ordinary callers, pin executable workflows and their `pack_ref` inputs to
 the same full 40-character release commit SHA, with a `# v1.25.1` comment.
