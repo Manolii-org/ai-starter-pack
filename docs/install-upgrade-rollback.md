@@ -18,8 +18,11 @@ suffix). The **edge** channel is `main`; use it only to test unreleased changes.
 ```bash
 PACK=https://github.com/Manolii-org/ai-starter-pack
 TAG=$(git ls-remote --tags --refs --sort=-version:refname "$PACK" 'v*' \
-      | grep -Ev -- '-(rc|alpha|beta)' | head -1 | sed 's#.*refs/tags/##')
-SHA=$(git ls-remote "$PACK" "refs/tags/${TAG}^{}" | cut -f1)
+      | awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ && !tag {tag=substr($2, 11)} END {print tag}')
+test -n "$TAG" || exit 1
+SHA=$(git ls-remote --tags "$PACK" "refs/tags/$TAG" "refs/tags/$TAG^{}" \
+      | awk -v tag="refs/tags/$TAG" '$2 == tag {ref=$1} $2 == tag "^{}" {peeled=$1} END {print peeled ? peeled : ref}')
+test "${#SHA}" -eq 40 || exit 1
 echo "$TAG $SHA"
 ```
 
@@ -52,6 +55,8 @@ python3 scripts/ai-resolve.py --registry ../pack-src            # dry run
 python3 scripts/ai-resolve.py --registry ../pack-src --apply
 python3 scripts/ai-resolve.py --registry ../pack-src --check    # exit 0 = no drift
 ```
+
+Review and commit the resolver changes before running `copier update`.
 
 A registry checkout at a different release fails closed with
 `CONFLICT ... ref 'X' not satisfied by registry version Y`; check out the
@@ -87,6 +92,15 @@ and extend the Renovate preset so pack bumps arrive as reviewed PRs:
 copier update --vcs-ref="<new release SHA>" --defaults
 git diff --stat            # review; resolve any .rej files
 git -C ../pack-src fetch --quiet && git -C ../pack-src checkout --quiet "<new release SHA>"
+```
+
+Copier can preserve the repository's `ai-manifest.yaml`. In `requires`, update
+the `platform/framework` entry's `ref` to the version listed in the target
+checkout's `registry/plugins.json`. Keep any other capability pins aligned with
+the registry versions they require. Then regenerate and check the materialised
+files:
+
+```bash
 python3 scripts/ai-resolve.py --registry ../pack-src --apply
 python3 scripts/ai-resolve.py --registry ../pack-src --check
 ```
@@ -103,9 +117,7 @@ roll back an upgrade that has not merged, close its PR. To roll back one that
 has:
 
 ```bash
-git revert <upgrade commit>     # preferred: keeps history
-# or re-render the previous release over the tree:
-copier update --vcs-ref="<previous release SHA>" --defaults
+git revert <upgrade commit>
 ```
 
 Then re-run the resolver with `../pack-src` at the previous release. For
@@ -127,3 +139,7 @@ v2.0.0 at each step; resolver `--apply` and `--check` exited 0 against a
 v2.0.0 registry checkout. Gaps found and fixed on this page: the latest-release
 API named a non-pack release (`litellm-product-v0.4.3`); `--trust` was
 unnecessary; the resolver needs `--registry` at the matching release.
+
+2026-12-11 follow-up: Copier preserved the old `platform/framework` pin when
+upgrading from 2.0.0 to 2.1.0. The upgrade steps above now align that pin before
+running the resolver.

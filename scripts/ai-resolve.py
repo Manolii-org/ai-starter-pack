@@ -14297,14 +14297,14 @@ def manifest_minor_problem(data: dict) -> str | None:
     if channel not in MANIFEST_CHANNELS:
         return f"channel must be one of {', '.join(MANIFEST_CHANNELS)}"
     profile = data.get("profile")
-    if profile is not None and (type(profile) is not str or not _MANIFEST_SLUG.fullmatch(profile)):
+    if "profile" in data and (type(profile) is not str or not _MANIFEST_SLUG.fullmatch(profile)):
         return "profile must be a lowercase slug"
     points = data.get("extension_points", [])
     if (not isinstance(points, list) or len(points) != len(set(map(str, points)))
             or not all(type(p) is str and _EXTENSION_POINT.fullmatch(p) for p in points)):
         return "extension_points must be unique dotted lowercase identifiers"
     connection = data.get("platform_connection")
-    if connection is not None:
+    if "platform_connection" in data:
         if (not isinstance(connection, dict) or set(connection) - {"enabled", "features"}
                 or type(connection.get("enabled")) is not bool):
             return "platform_connection must map a boolean 'enabled' (and optional 'features')"

@@ -94,6 +94,9 @@ BAD = {
     "extra connection key": V1_1_MANIFEST.replace("  enabled: true", "  enabled: true\n  token: x"),
     "duplicate extension": V1_1_MANIFEST.replace("[review.gate, release.notes]", "[a.b, a.b]"),
     "bad profile": V1_1_MANIFEST.replace("saas-default", "Saas Default"),
+    "null profile": V1_1_MANIFEST.replace("profile: saas-default", "profile: null"),
+    "null connection": V1_1_MANIFEST.replace(
+        "platform_connection:\n  enabled: true\n  features: [kl-recall]", "platform_connection: null"),
 }
 
 
