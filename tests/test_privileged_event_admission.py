@@ -58,8 +58,10 @@ EVENT_COMPARISON = re.compile(r"github\.event_name\s*(==|!=)\s*'(\w+)'")
 EVENT_LIST = re.compile(r"""contains\(\s*fromJSON\(\s*'(\[(?:\s*"\w+"\s*,?)+\])'\s*\)\s*,\s*github\.event_name\s*\)""")
 CONDITION_TOKEN = re.compile(r"'(?:''|[^'])*'|[()]|&&|\|\|")
 SECRET_REFERENCE = re.compile(r"""\bsecrets(?:\.([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\])""", re.IGNORECASE)
-PR_HEAD_REFERENCE = re.compile(r"github\.event\.pull_request\.head\.(sha|ref)")
-GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch)\b[^\n]*", re.MULTILINE)
+PR_HEAD_REFERENCE = re.compile(
+    r"\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url)))\b"
+)
+GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch|clone)\b[^\n]*", re.MULTILINE)
 TRUSTED_SCRIPT = re.compile(r"trusted/(scripts/[\w./-]+\.py)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
 STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(")
@@ -228,8 +230,9 @@ def _may_admit_untrusted_actor(condition: str, event: str) -> bool:
 
 def _checks_out_pr_head(job: dict) -> bool:
     for step in job.get("steps") or []:
+        inputs = step.get("with") or {}
         if (str(step.get("uses", "")).startswith("actions/checkout@")
-                and PR_HEAD_REFERENCE.search(str((step.get("with") or {}).get("ref", "")))):
+                and any(PR_HEAD_REFERENCE.search(str(inputs.get(key, ""))) for key in ("ref", "repository"))):
             return True
         if any(PR_HEAD_REFERENCE.search(command) for command in GIT_CHECKOUT_COMMAND.findall(str(step.get("run", "")))):
             return True
@@ -283,7 +286,11 @@ def _load(path: Path) -> dict:
         return yaml.safe_load(fh) or {}
 
 
-REPO_WORKFLOWS = sorted(WORKFLOWS.glob("*.yml"))
+def _workflow_files(directory: Path) -> list[Path]:
+    return sorted(path for path in directory.iterdir() if path.is_file() and path.suffix in {".yml", ".yaml"})
+
+
+REPO_WORKFLOWS = _workflow_files(WORKFLOWS)
 
 
 @pytest.mark.parametrize("path", REPO_WORKFLOWS, ids=lambda p: p.name)
@@ -418,6 +425,24 @@ def test_reference_to_head_repository_does_not_admit_a_job(tmp_path: Path) -> No
 def test_indexed_secret_requires_admission(tmp_path: Path) -> None:
     workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("secrets.ANTHROPIC_API_KEY", "secrets['ANTHROPIC_API_KEY']"))
     assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_yaml_workflows_are_checked_for_admission(tmp_path: Path) -> None:
+    path = tmp_path / "secret-on-comment.yaml"
+    path.write_text(SECRET_ON_COMMENT, encoding="utf-8")
+    assert _workflow_files(tmp_path) == [path]
+    assert any("author/actor allowlist" in violation for violation in violations(_load(path), tmp_path))
+
+
+@pytest.mark.parametrize("inputs", [
+    {"repository": "${{ github.event.pull_request.head.repo.full_name }}", "ref": "${{ github.head_ref }}"},
+    {"repository": "${{ github.event.pull_request.head.repo.full_name }}"},
+    {"ref": "${{ github.head_ref }}"},
+])
+def test_pull_request_target_refuses_alternate_head_checkouts(inputs: dict, tmp_path: Path) -> None:
+    workflow = yaml.safe_load(PRT_HEAD_CHECKOUT)
+    workflow["jobs"]["build"]["steps"][0]["with"] = inputs
+    assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
 
 
 def test_pull_request_head_metadata_is_allowed_without_checkout(tmp_path: Path) -> None:
