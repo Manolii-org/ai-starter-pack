@@ -15,7 +15,7 @@ So the only control is to use a non-personal address **before** committing.
    git config user.email "<id>+<login>@users.noreply.github.com"
    ```
 
-4. Check before pushing: `git log -1 --format='%ae %ce'` must show only noreply addresses.
+4. Check before pushing: `git log --format='%h %ae %ce' <base>..HEAD` must show only noreply addresses for every commit. Use the branch that this push builds on as `<base>`.
 
 Commits made in the GitHub web UI already use the noreply address once step 1 is done.
 
