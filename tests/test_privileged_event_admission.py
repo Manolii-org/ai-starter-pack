@@ -5,15 +5,14 @@ can trigger ``workflow_run``. A workflow on those events must not hand a
 secret, or a write-scoped agent, to a run that an outside author started.
 
 The policy below is static and fails closed. For every workflow triggered by
-``issue_comment``, ``issues``, ``pull_request_review``,
+``discussion_comment``, ``issue_comment``, ``issues``, ``pull_request_review``,
 ``pull_request_review_comment``, ``workflow_run`` or ``pull_request_target``,
 each *privileged* job must be admitted by itself or by a required successful
 upstream job whose outputs gate it:
 
 * privileged = references a secret other than ``GITHUB_TOKEN``, calls a
-  reusable workflow with secrets, or holds a write permission while running an
-  agent (a known agent action, the autofix execution reusable, or a Codex or
-  Claude worker script);
+  reusable workflow with secrets, or grants a write permission to a local
+  reusable or a known agent action or worker script;
 * comment, review and issue events require an ``author_association``
   allowlist limited to OWNER, MEMBER and COLLABORATOR, or an ``actor_id`` /
   ``[bot]`` actor allowlist, in the admitting job's ``if:``;
@@ -21,7 +20,7 @@ upstream job whose outputs gate it:
   admitting job's shell steps or in the trusted Python source it runs;
 * ``pull_request_target`` must never check out the PR head, including through
   local reusable workflows;
-* ``secrets: inherit`` is refused on these events.
+* ``secrets: inherit`` is refused along local call chains reached by these events.
 
 The synthetic fixtures at the end prove the check fails on a violating
 workflow, so a future edit cannot silently weaken it.
@@ -39,12 +38,13 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-COMMENT_EVENTS = {"issue_comment", "issues", "pull_request_review", "pull_request_review_comment"}
 COMMENT_AUTHOR = {
+    "discussion_comment": "comment",
     "issue_comment": "comment",
     "pull_request_review": "review",
     "pull_request_review_comment": "comment",
 }
+COMMENT_EVENTS = {*COMMENT_AUTHOR, "issues"}
 RUN_EVENTS = {"workflow_run"}
 TARGET_EVENTS = {"pull_request_target"}
 UNTRUSTED_EVENTS = COMMENT_EVENTS | RUN_EVENTS | TARGET_EVENTS
@@ -76,24 +76,33 @@ PR_HEAD_REFERENCE = re.compile(
 EXPRESSION_PROPERTY = re.compile(r"\[\s*'([A-Za-z_]\w*)'\s*\]")
 ACTION_ENV_REFERENCE = re.compile(r"\benv(?:\.([A-Za-z_]\w*)|\[\s*'([A-Za-z_]\w*)'\s*\])", re.IGNORECASE)
 ACTION_INPUT_REFERENCE = re.compile(r"\binputs(?:\.([\w-]+)|\[\s*'([\w-]+)'\s*\])", re.IGNORECASE)
-LOCAL_WORKFLOW = re.compile(r"\./(\.github/workflows/[\w.-]+\.ya?ml)")
+LOCAL_WORKFLOW = re.compile(r"[.$]/(\.github/workflows/[\w.-]+\.ya?ml)")
 GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch|clone)\b[^\n]*", re.MULTILINE)
 GH_CHECKOUT_COMMAND = re.compile(
     r"(?:^|[;&|])[ \t]*gh(?:[ \t]+(?:-R|--repo)(?:=|[ \t]+)\S+)?[ \t]+pr[ \t]+checkout\b",
     re.MULTILINE,
+)
+PRINTED_HEREDOC = re.compile(
+    r"^[ \t]*cat[ \t]+<<-?[ \t]*(?P<quote>['\"])(?P<delimiter>[A-Za-z_]\w*)(?P=quote)[ \t]*\n"
+    r".*?^[\t]*(?P=delimiter)[ \t]*$", re.MULTILINE | re.DOTALL,
 )
 SHELL_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 TRUSTED_SCRIPT = re.compile(r"python3 -I trusted/(scripts/ci/[\w-]+\.py)\s+(prepare|run|recover|publish)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
 STEP_OUTPUT = re.compile(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.([\w-]+)\s*\}\}")
 OUTPUT_COMPARISON = re.compile(r"((?:steps|needs)\.[\w-]+\.outputs\.[\w-]+)\s*(==|!=)\s*'([^']*)'")
-STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(")
+STATUS_CHECK = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.IGNORECASE)
 HEAD_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.workflow_run\.head_repository\.id(?:\s*\|\|\s*'')?\s*\}\}")
 OWNER_REPO_ENV = re.compile(r"\$\{\{\s*github\.event\.repository\.id\s*\}\}")
 SHELL_REPO_GUARD = re.compile(
     r'^(?P<indent>[ \t]*)if \[\[ -z "\$(?P<head>\w+)" \|\| "\$(?P=head)" != "\$(?P<owner>\w+)" \]\]; then\n'
     r"(?P<body>.*?)^[ \t]*fi[ \t]*$", re.MULTILINE | re.DOTALL,
 )
+SHELL_REJECTION_EXIT = re.compile(
+    r'^(?P<indent>[ \t]*)echo "skip=true" >> "\$GITHUB_OUTPUT"\n'
+    r'(?:^(?P=indent)echo [^\n]+\n)*^(?P=indent)exit 0[ \t]*$', re.MULTILINE,
+)
+SHELL_EARLY_END = re.compile(r"(?:^|[;&|])[ \t]*(?:exit|return|exec)\b", re.MULTILINE)
 EVENT_SHELL_GATE = re.compile(r'^if \[\[ "\$(\w+)" == "workflow_run" \]\]; then$', re.M)
 SHELL_SKIP_GATE = re.compile(
     r'(?:set -euo pipefail\n)?if \[\[ ([^\n]+) \]\]; then\n\s*echo "skip=true" >> "\$GITHUB_OUTPUT"'
@@ -123,10 +132,10 @@ def _triggers(doc: dict) -> set[str]:
     return set(on or {})
 
 
-def _perms_write(perms) -> bool:
+def _write_scopes(perms) -> frozenset[str]:
     if perms == "write-all":
-        return True
-    return isinstance(perms, dict) and any(v == "write" for v in perms.values())
+        return frozenset({"*"})
+    return frozenset(scope for scope, access in perms.items() if access == "write") if isinstance(perms, dict) else frozenset()
 
 
 def _has_secret(value) -> bool:
@@ -149,12 +158,41 @@ def _job_env(doc: dict, job: dict) -> dict:
     return {**(doc.get("env") or {}), **(job.get("env") or {})}
 
 
-def _privileged(doc: dict, job: dict) -> bool:
-    steps = job.get("steps") or []
-    if _has_secret(job) or (steps and _has_secret(_job_env(doc, job))) or (job.get("uses") and job.get("secrets")):
-        return True
+def _local_callee(job: dict, root: Path, ancestors: frozenset[Path]) -> Path | None:
+    if match := LOCAL_WORKFLOW.fullmatch(str(job.get("uses", ""))):
+        path = (root / match[1]).resolve()
+        if path not in ancestors and path.is_relative_to(root.resolve()) and path.is_file():
+            return path
+    return None
+
+
+def _workflow_jobs(doc: dict, job: dict, root: Path, ancestors: frozenset[Path] = frozenset(),
+                   caller_write: frozenset[str] | None = None):
+    """Traverse local jobs with the write-permission ceiling of each call."""
     perms = job.get("permissions", doc.get("permissions"))
-    return _perms_write(perms) and (_runs_agent(job) or any(_runs_agent(step) for step in steps))
+    write = _write_scopes(perms)
+    if caller_write is not None:
+        if perms is None or "*" in write:
+            write = caller_write
+        elif "*" not in caller_write:
+            write &= caller_write
+    yield doc, job, bool(write), bool(ancestors)
+    if callee := _local_callee(job, root, ancestors):
+        workflow = _load(callee)
+        for child in (workflow.get("jobs") or {}).values():
+            if isinstance(child, dict):
+                yield from _workflow_jobs(workflow, child, root, ancestors | {callee}, write)
+
+
+def _privilege(doc: dict, job: dict, root: Path = ROOT) -> tuple[bool, bool]:
+    privileged = inherits = False
+    for workflow, member, write, called in _workflow_jobs(doc, job, root):
+        steps = member.get("steps") or []
+        inherits |= member.get("secrets") == "inherit"
+        privileged |= (_has_secret(member) or bool(steps and _has_secret(_job_env(workflow, member)))
+                       or bool(member.get("uses") and member.get("secrets"))
+                       or write and (called or _runs_agent(member) or any(_runs_agent(step) for step in steps)))
+    return privileged, inherits
 
 
 def _operation_body(statements: list[ast.stmt], operation: str) -> list[ast.stmt]:
@@ -227,6 +265,11 @@ def _python_admission(path: Path, operation: str, entry: str, seen: frozenset[tu
         for node in module.body if isinstance(node, ast.Import)
         for alias in node.names if alias.name.isidentifier()
     }
+    automation_prepare = path.name == "codex_automation_worker.py" and operation == "prepare"
+    reports_opt_out = automation_prepare and "main" in functions and any(
+        ast.unparse(stmt) == "_output(needed='true' if target else 'false')"
+        for stmt in _operation_body(functions["main"].body, operation)
+    )
 
     def call_status(expression: ast.Call) -> bool | None:
         arguments = (*expression.args, *(keyword.value for keyword in expression.keywords))
@@ -253,26 +296,34 @@ def _python_admission(path: Path, operation: str, entry: str, seen: frozenset[tu
         return True
 
     def scan(body: list[ast.stmt]) -> bool | None:
+        may_return_early = False
         for node in body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             if isinstance(node, ast.If) and _python_rejects_head_mismatch(node, functions.get("validate_producer")):
-                return only_reads(node)
+                return not may_return_early and only_reads(node)
             if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
                 selected = node.body if node.test.value else node.orelse
                 result = scan(selected)
                 if result is not None:
-                    return result
+                    return result and not may_return_early
                 if selected and isinstance(selected[-1], (ast.Return, ast.Raise)):
                     return None
+                may_return_early |= any(isinstance(part, ast.Return) for stmt in selected for part in ast.walk(stmt))
                 continue
             if isinstance(node, ast.Try) and not node.finalbody and not node.orelse:
-                if not all(isinstance(handler.body[-1], (ast.Raise, ast.Return)) and only_reads(handler, refusal=True)
-                           for handler in node.handlers):
-                    return False
+                for handler in node.handlers:
+                    terminal = handler.body[-1]
+                    rejects = isinstance(terminal, ast.Raise) or (
+                        automation_prepare and entry == "main" and isinstance(terminal, ast.Return)
+                        and any(ast.unparse(stmt) == "_output(needed='false')" for stmt in handler.body)
+                    )
+                    if not rejects or not only_reads(handler, refusal=True):
+                        return False
                 result = scan(node.body)
                 if result is not None:
-                    return result
+                    return result and not may_return_early
+                may_return_early |= any(isinstance(part, ast.Return) for stmt in node.body for part in ast.walk(stmt))
                 continue
             value = getattr(node, "value", None)
             if isinstance(value, ast.Call) and isinstance(node, (ast.Assign, ast.Expr, ast.Return)):
@@ -280,11 +331,16 @@ def _python_admission(path: Path, operation: str, entry: str, seen: frozenset[tu
                     return False
                 result = call_status(value)
                 if result is not None:
-                    return result
+                    return result and not may_return_early
             elif not only_reads(node):
                 return False
             if isinstance(node, (ast.Return, ast.Raise)):
                 return None
+            declines_disabled_worker = (
+                reports_opt_out and entry == "prepare" and ast.unparse(node) == "if not enabled():\n    return None"
+            )
+            if not declines_disabled_worker:
+                may_return_early |= any(isinstance(part, ast.Return) for part in ast.walk(node))
         return None
 
     body = functions[entry].body
@@ -296,6 +352,8 @@ def _shell_repo_guard(command: str, env: dict) -> bool:
         body = [line.strip() for line in match["body"].splitlines()]
         rejection = ['echo "skip=true" >> "$GITHUB_OUTPUT"', "exit 0"]
         earlier = command[:match.start()]
+        if SHELL_EARLY_END.search(SHELL_REJECTION_EXIT.sub("", earlier)):
+            continue
         if match["indent"]:
             top_level = [line for line in earlier.splitlines() if line and not line[0].isspace()]
             outer = EVENT_SHELL_GATE.fullmatch(top_level[-1]) if top_level else None
@@ -367,6 +425,21 @@ def _known_output(reference: str, outputs: dict[str, tuple[str, ...]], skipped: 
     return ("",) if scope == "steps" and name in skipped else outputs.get(reference, ())
 
 
+def _requires_success(condition: str) -> bool:
+    if not STATUS_CHECK.search(condition):
+        return True  # GitHub adds success() to conditions without a status function.
+
+    def requires_explicit_success(part: str) -> bool:
+        operator, terms = _condition_parts(part)
+        if operator == "&&":
+            return any(requires_explicit_success(term) for term in terms)
+        if operator == "||":
+            return all(requires_explicit_success(term) for term in terms)
+        return re.fullmatch(r"success\s*\(\s*\)", terms[0], re.IGNORECASE) is not None
+
+    return requires_explicit_success(condition)
+
+
 def _rejects_workflow_run(condition: str, outputs: dict[str, tuple[str, ...]], skipped: set[str]) -> bool:
     """Prove the condition is false using only the known values on rejection."""
     operator, parts = _condition_parts(condition)
@@ -403,14 +476,15 @@ def _repo_rejection(doc: dict, job: dict, root: Path) -> dict[str, tuple[str, ..
     effective_env = _job_env(doc, job)
     if _has_secret(effective_env) or job.get("uses"):
         return None
-    write = _perms_write(job.get("permissions", doc.get("permissions")))
+    write = bool(_write_scopes(job.get("permissions", doc.get("permissions"))))
     outputs: dict[str, tuple[str, ...]] = {}
     skipped: set[str] = set()
     guarded = False
     for step in job.get("steps") or []:
         step_id = step.get("id", "")
         condition = _condition(step)
-        if _rejects_workflow_run(condition, outputs, skipped):
+        possible = outputs if _requires_success(condition) else {key: (*values, "") for key, values in outputs.items()}
+        if _rejects_workflow_run(condition, possible, skipped):
             skipped.add(step_id)
             continue
         command = str(step.get("run", "")).strip()
@@ -442,7 +516,7 @@ def _repo_rejection(doc: dict, job: dict, root: Path) -> dict[str, tuple[str, ..
         if match := STEP_OUTPUT.fullmatch(str(expression)):
             value = _known_output(f"steps.{match[1]}.outputs.{match[2]}", outputs, skipped)
             if value:
-                known[name] = value
+                known[name] = (*value, "") if job.get("continue-on-error") else value
     return known
 
 
@@ -494,10 +568,7 @@ def _checks_out_pr_head(
             (dot or indexed).casefold() in head_inputs for dot, indexed in ACTION_INPUT_REFERENCE.findall(value)
         ))
 
-    if callee := LOCAL_WORKFLOW.fullmatch(str(job.get("uses", ""))):
-        path = root / callee[1]
-        if path in ancestors or not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
-            return False
+    if path := _local_callee(job, root, ancestors):
         reusable = _load(path)
         forwarded = frozenset(name.casefold() for name, value in (job.get("with") or {}).items() if uses_head(value))
         return any(
@@ -507,7 +578,7 @@ def _checks_out_pr_head(
     for step in job.get("steps") or []:
         inputs = step.get("with") or {}
         env = {**_job_env(doc, job), **(step.get("env") or {})}
-        command_text = str(step.get("run", ""))
+        command_text = PRINTED_HEREDOC.sub("", str(step.get("run", "")))
         if GH_CHECKOUT_COMMAND.search(command_text):
             return True
         if str(step.get("uses", "")).casefold().startswith("actions/checkout@"):
@@ -547,11 +618,12 @@ def violations(doc: dict, root: Path = ROOT, label: str = "<fixture>") -> list[s
     for name, job in jobs.items():
         if not isinstance(job, dict):
             continue
-        if job.get("secrets") == "inherit":
+        privileged, inherits = _privilege(doc, job, root)
+        if inherits:
             found.append(f"{label}:{name}: `secrets: inherit` on {sorted(events)}")
         if events & TARGET_EVENTS and _checks_out_pr_head(doc, job, root):
             found.append(f"{label}:{name}: pull_request_target checks out the PR head")
-        if not _privileged(doc, job):
+        if not privileged:
             continue
         admitters = _admitters(jobs, name)
         unguarded = [
@@ -592,7 +664,7 @@ def test_policy_covers_the_known_privileged_workflows() -> None:
         p.name
         for p in REPO_WORKFLOWS
         if _triggers(_load(p)) & UNTRUSTED_EVENTS
-        and any(_privileged(_load(p), j) for j in (_load(p).get("jobs") or {}).values() if isinstance(j, dict))
+        and any(_privilege(_load(p), j)[0] for j in (_load(p).get("jobs") or {}).values() if isinstance(j, dict))
     }
     assert {"pr-autofix-loop.yml", "codex-automation-worker.yml"} <= covered
 
@@ -727,7 +799,7 @@ def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) ->
     assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
 
 
-@pytest.mark.parametrize("mutation", ["unreachable", "late"])
+@pytest.mark.parametrize("mutation", ["unreachable", "late", "early-return"])
 def test_python_admission_precedes_privilege(mutation: str, tmp_path: Path) -> None:
     scripts = Path("scripts/ci")
     (tmp_path / scripts).mkdir(parents=True)
@@ -739,13 +811,17 @@ def test_python_admission_precedes_privilege(mutation: str, tmp_path: Path) -> N
     source = worker.read_text(encoding="utf-8")
     call = "    target = requests_.admit(github, event, allowed_bases=tuple(config[\"allowed_bases\"]),\n"
     assert call in source
-    changed = (f"    if False:\n    {call}" if mutation == "unreachable"
-               else f'    github.json("/example", method="POST")\n{call}')
+    changes = {
+        "unreachable": f"    if False:\n    {call}",
+        "late": f'    github.json("/example", method="POST")\n{call}',
+        "early-return": f'    if event.get("cached"):\n        return {{}}\n{call}',
+    }
+    changed = changes[mutation]
     worker.write_text(source.replace(call, changed, 1), encoding="utf-8")
     assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
 
 
-@pytest.mark.parametrize("variant", ["disabled", "late", "ignores-rejection"])
+@pytest.mark.parametrize("variant", ["disabled", "late", "ignores-rejection", "early-success", "failed-step"])
 def test_workflow_run_rejection_must_gate_privileged_work(variant: str, tmp_path: Path) -> None:
     workflow = yaml.safe_load(SECRET_ON_FORK_WORKFLOW_RUN)
     gate = workflow["jobs"]["gate"]
@@ -769,6 +845,18 @@ def test_workflow_run_rejection_must_gate_privileged_work(variant: str, tmp_path
         guard["if"] = False
     elif variant == "late":
         gate["steps"].insert(0, {"run": "echo go", "env": {"KEY": "${{ secrets.ANTHROPIC_API_KEY }}"}})
+    elif variant == "early-success":
+        guard["run"] = "exit 0\n" + guard["run"]
+    elif variant == "failed-step":
+        gate["steps"].insert(0, {"run": "exit 1"})
+        consumer = {
+            "run": "echo go",
+            "if": "always() && steps.g.outputs.skip == 'false'",
+            "env": {"KEY": "${{ secrets.ANTHROPIC_API_KEY }}"},
+        }
+        gate["steps"].append(consumer)
+        assert violations(workflow, tmp_path) == []
+        consumer["if"] = "always() && steps.g.outputs.skip != 'true'"
     else:
         fix["if"] = "needs.gate.outputs.skip != ''"
     assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
@@ -801,6 +889,55 @@ def test_whole_secret_context_requires_admission(tmp_path: Path) -> None:
     assert any("author/actor allowlist" in found for found in violations(workflow, tmp_path))
     step["env"]["KEY"] = "${{ 'toJSON(secrets)' }}"
     assert violations(workflow, tmp_path) == []
+
+
+def test_discussion_comments_require_admission(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("on: issue_comment", "on: discussion_comment"))
+    assert any("author/actor allowlist" in found for found in violations(workflow, tmp_path))
+    admitted = yaml.safe_load(ADMITTED_ON_COMMENT.replace("on: issue_comment", "on: discussion_comment"))
+    assert violations(admitted, tmp_path) == []
+
+
+def test_comment_calls_detect_write_access_and_inherited_secrets(tmp_path: Path) -> None:
+    caller = yaml.safe_load("""
+on: issue_comment
+jobs:
+  run:
+    uses: $/.github/workflows/outer.yml
+    permissions:
+      contents: write
+""")
+    directory = tmp_path / ".github" / "workflows"
+    directory.mkdir(parents=True)
+    outer = directory / "outer.yml"
+    outer.write_text("""
+on: workflow_call
+jobs:
+  relay:
+    uses: ./.github/workflows/publisher.yml
+""", encoding="utf-8")
+    (directory / "publisher.yml").write_text("""
+on: workflow_call
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish
+""", encoding="utf-8")
+    assert any("author/actor allowlist" in found for found in violations(caller, tmp_path))
+    relay = _load(outer)
+    relay["jobs"]["relay"]["permissions"] = {"contents": "read"}
+    outer.write_text(yaml.safe_dump(relay), encoding="utf-8")
+    assert violations(caller, tmp_path) == []
+    job = caller["jobs"]["run"]
+    job["if"] = "github.actor_id == '41898282'"
+    job["secrets"] = {"APPROVAL": "${{ secrets.ANTHROPIC_API_KEY }}"}
+    relay["jobs"]["relay"]["secrets"] = {"APPROVAL": "${{ secrets.APPROVAL }}"}
+    outer.write_text(yaml.safe_dump(relay), encoding="utf-8")
+    assert violations(caller, tmp_path) == []
+    relay["jobs"]["relay"]["secrets"] = "inherit"
+    outer.write_text(yaml.safe_dump(relay), encoding="utf-8")
+    assert any("secrets: inherit" in found for found in violations(caller, tmp_path))
 
 
 def test_yaml_workflows_are_checked_for_admission(tmp_path: Path) -> None:
@@ -847,16 +984,20 @@ def test_pull_request_head_metadata_is_allowed_without_checkout(tmp_path: Path) 
 
 def test_pull_request_target_refuses_github_cli_checkout(tmp_path: Path) -> None:
     workflow = yaml.safe_load(PRT_HEAD_CHECKOUT)
-    workflow["jobs"]["build"]["steps"] = [{"run": 'gh pr checkout "${{ github.event.pull_request.number }}"'}]
+    command = 'gh pr checkout "${{ github.event.pull_request.number }}"'
+    workflow["jobs"]["build"]["steps"] = [{"run": command}]
     assert any("checks out the PR head" in found for found in violations(workflow, tmp_path))
+    workflow["jobs"]["build"]["steps"][0]["run"] = f"cat <<'USAGE'\n{command}\nUSAGE\n"
+    assert violations(workflow, tmp_path) == []
 
 
+@pytest.mark.parametrize("prefix", [".", "$"])
 @pytest.mark.parametrize("checkout_ref", [
     "refs/heads/main",
     "${{ github.event.pull_request.head.sha }}",
     "${{ inputs['revision'] }}",
 ])
-def test_pull_request_target_checks_local_reusables_transitively(checkout_ref: str, tmp_path: Path) -> None:
+def test_pull_request_target_checks_local_reusables_transitively(prefix: str, checkout_ref: str, tmp_path: Path) -> None:
     workflow = yaml.safe_load("""
 on: pull_request_target
 jobs:
@@ -867,6 +1008,7 @@ jobs:
     secrets:
       APPROVAL: ${{ secrets.ANTHROPIC_API_KEY }}
 """)
+    workflow["jobs"]["inspect"]["uses"] = f"{prefix}/.github/workflows/outer.yaml"
     directory = tmp_path / ".github" / "workflows"
     directory.mkdir(parents=True)
     (directory / "outer.yaml").write_text("""

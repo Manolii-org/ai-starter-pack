@@ -23,6 +23,8 @@ later. See the [marketplace source reference](https://code.claude.com/docs/en/pl
 
 - `strictKnownMarketplaces` is an allowlist. With it set, users and repositories cannot add other
   marketplaces. Add each additional marketplace your organisation approves.
+- To keep `@skills-dir` plugins from user and project skills directories available, add
+  `{ "source": "skills-dir" }` to the allowlist and leave `strictPluginOnlyCustomization` unset.
 - An empty list (`[]`) blocks all marketplaces.
 - Leave it unset only if you accept that any repository can introduce a marketplace.
 
