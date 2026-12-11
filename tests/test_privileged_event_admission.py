@@ -63,8 +63,10 @@ ACTOR_ALLOWLIST = re.compile(
 EVENT_COMPARISON = re.compile(r"github\.event_name\s*(==|!=)\s*'(\w+)'")
 EVENT_LIST = re.compile(r"""contains\(\s*fromJSON\(\s*'(\[(?:\s*"\w+"\s*,?)+\])'\s*\)\s*,\s*github\.event_name\s*\)""")
 CONDITION_TOKEN = re.compile(r"'(?:''|[^'])*'|[()]|&&|\|\|")
+ACTIONS_EXPRESSION = re.compile(r"\$\{\{((?:'(?:''|[^'])*'|[^'}]|\}(?!\}))*?)\}\}")
 SECRET_REFERENCE = re.compile(
-    r"\bsecrets\s*(?:\.\s*([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\]|\[)", re.IGNORECASE,
+    r"'(?:''|[^'])*'|(?<![.\w-])(?P<context>secrets)\b"
+    r"(?:\s*\.\s*(?P<dot>[A-Za-z0-9_]+)|\s*\[\s*'(?P<indexed>[A-Za-z0-9_]+)'\s*\]|\s*\[)?", re.IGNORECASE,
 )
 PR_HEAD_REFERENCE = re.compile(
     r"\bgithub\.(?:head_ref|event\.pull_request\.(?:merge_commit_sha|head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url))))\b"
@@ -76,6 +78,10 @@ ACTION_ENV_REFERENCE = re.compile(r"\benv(?:\.([A-Za-z_]\w*)|\[\s*'([A-Za-z_]\w*
 ACTION_INPUT_REFERENCE = re.compile(r"\binputs(?:\.([\w-]+)|\[\s*'([\w-]+)'\s*\])", re.IGNORECASE)
 LOCAL_WORKFLOW = re.compile(r"\./(\.github/workflows/[\w.-]+\.ya?ml)")
 GIT_CHECKOUT_COMMAND = re.compile(r"^[ \t]*git[ \t]+(?:checkout|switch|clone)\b[^\n]*", re.MULTILINE)
+GH_CHECKOUT_COMMAND = re.compile(
+    r"(?:^|[;&|])[ \t]*gh(?:[ \t]+(?:-R|--repo)(?:=|[ \t]+)\S+)?[ \t]+pr[ \t]+checkout\b",
+    re.MULTILINE,
+)
 SHELL_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 TRUSTED_SCRIPT = re.compile(r"python3 -I trusted/(scripts/ci/[\w-]+\.py)\s+(prepare|run|recover|publish)")
 NEEDS_OUTPUT = re.compile(r"needs\.([\w-]+)\.outputs\.")
@@ -98,6 +104,14 @@ PYTHON_REPO_MISMATCH = re.compile(
     r"|not _id_matches\(_mapping\(\w+\.get\('head_repository'\)\)\.get\('id'\), repo_id\)"
 )
 PYTHON_PRODUCER_REPO = "(run.get('head_repository') or {}).get('id') == repository.get('id')"
+PYTHON_READS = {
+    "GitHub", "Incomplete", "Path", "RequestRefused", "any", "argparse.ArgumentParser", "bool",
+    "expected.casefold", "int", "isinstance", "json.loads", "len", "list", "os.environ.get",
+    "parser.add_argument", "parser.parse_args", "path.is_absolute", "path.is_file", "path.is_symlink",
+    "print", "re.fullmatch", "request['path'].rsplit", "SHA.fullmatch", "signal.signal", "str", "tuple", "type",
+    "value.casefold", "WORKFLOW_PATH.rsplit",
+}
+PYTHON_METADATA = {"LANES", "event", "expected", "incoming", "repository", "request", "run", "value", "workflow"}
 
 
 def _triggers(doc: dict) -> set[str]:
@@ -118,8 +132,9 @@ def _perms_write(perms) -> bool:
 def _has_secret(value) -> bool:
     if isinstance(value, str):
         return any(
-            (match.group(1) or match.group(2) or "").upper() != "GITHUB_TOKEN"
-            for match in SECRET_REFERENCE.finditer(value)
+            match["context"] and (match["dot"] or match["indexed"] or "").upper() != "GITHUB_TOKEN"
+            for expression in ACTIONS_EXPRESSION.findall(value)
+            for match in SECRET_REFERENCE.finditer(expression)
         )
     if isinstance(value, dict):
         return any(_has_secret(item) for item in value.values())
@@ -159,90 +174,121 @@ def _operation_body(statements: list[ast.stmt], operation: str) -> list[ast.stmt
     return body
 
 
-def _body_nodes(body: list[ast.stmt]):
-    for node in body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        yield node
-        if isinstance(node, (ast.Raise, ast.Return)):
-            break
-        if isinstance(node, ast.If):
-            if isinstance(node.test, ast.Constant):
-                selected = list(_body_nodes(node.body if node.test.value else node.orelse))
-                yield from selected
-                if selected and isinstance(selected[-1], (ast.Raise, ast.Return)):
-                    break
-            continue
-        if isinstance(node, ast.Try):
-            if not node.finalbody and all(isinstance(handler.body[-1], (ast.Raise, ast.Return)) for handler in node.handlers):
-                yield from _body_nodes(node.body)
-            continue
-        # Calls in an assignment or expression are unconditional only for
-        # straight-line expressions. Ignore short-circuit and nested code.
-        value = getattr(node, "value", None)
-        if isinstance(value, ast.Call):
-            yield value
+def _python_rejects_head_mismatch(node: ast.If, producer: ast.FunctionDef | None) -> bool:
+    if len(node.body) != 1 or not isinstance(node.body[0], ast.Raise):
+        return False
+    condition = node.test
+    alternatives = (
+        condition.values if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.Or)
+        else [condition]
+    )
+    if any(PYTHON_REPO_MISMATCH.fullmatch(ast.unparse(term)) for term in alternatives):
+        return True
+    if (ast.unparse(condition) != "not validate_producer(run, workflow, repository)"
+            or not producer or len(producer.body) != 1 or not isinstance(producer.body[0], ast.Return)):
+        return False
+    binding = producer.body[0].value
+    return (isinstance(binding, ast.Call) and ast.unparse(binding.func) == "bool"
+            and len(binding.args) == 1 and isinstance(binding.args[0], ast.BoolOp)
+            and isinstance(binding.args[0].op, ast.And)
+            and any(ast.unparse(term) == PYTHON_PRODUCER_REPO for term in binding.args[0].values))
 
 
-def _python_rejects_head_mismatch(nodes: list[ast.AST]) -> bool:
-    for node in nodes:
-        if not isinstance(node, ast.If) or not any(isinstance(stmt, ast.Raise) for stmt in node.body):
-            continue
-        condition = node.test
-        alternatives = (
-            condition.values if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.Or)
-            else [condition]
-        )
-        if any(PYTHON_REPO_MISMATCH.fullmatch(ast.unparse(term)) for term in alternatives):
-            return True
-    return False
+def _supported_python_read(call: ast.Call, entry: str) -> bool:
+    name = ast.unparse(call.func)
+    if name in PYTHON_READS:
+        return True
+    if name == "github.json":
+        return len(call.args) == 1 and not call.keywords and not isinstance(call.args[0], ast.Starred)
+    if name == "path.mkdir" and entry == "_state_dir":
+        return not call.args and all(keyword.arg in {"mode", "exist_ok"} for keyword in call.keywords)
+    if not isinstance(call.func, ast.Attribute):
+        return False
+    receiver = call.func.value
+    if call.func.attr == "get":
+        return (ast.unparse(receiver) in PYTHON_METADATA
+                or isinstance(receiver, ast.BoolOp) and isinstance(receiver.op, ast.Or)
+                or isinstance(receiver, ast.Call) and ast.unparse(receiver.func) == "_mapping")
+    return (call.func.attr == "read_text" and isinstance(receiver, ast.Call)
+            and ast.unparse(receiver.func) in {"Path", "_policy_path"})
 
 
-def _invoked_python_guard(path: Path, operation: str, entry: str, seen: set[tuple[Path, str]]) -> bool:
+def _python_admission(path: Path, operation: str, entry: str, seen: frozenset[tuple[Path, str]]) -> bool | None:
+    """Recognize a rejecting guard, a read-only function, or an unproven path."""
     key = (path, entry)
     if key in seen or not path.is_file():
         return False
-    seen.add(key)
     module = ast.parse(path.read_text(encoding="utf-8"))
     functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
     if entry not in functions:
         return False
-    body = functions[entry].body
-    if entry == "main":
-        body = _operation_body(body, operation)
-    nodes = list(_body_nodes(body))
-    if _python_rejects_head_mismatch(nodes):
-        return True
-    if entry == "recover_worker" and any(
-        isinstance(node, ast.If)
-        and ast.unparse(node.test) == "not validate_producer(run, workflow, repository)"
-        and any(isinstance(stmt, ast.Raise) for stmt in node.body)
-        for node in nodes
-    ):
-        producer = functions.get("validate_producer")
-        if producer and len(producer.body) == 1 and isinstance(producer.body[0], ast.Return):
-            condition = producer.body[0].value
-            if (isinstance(condition, ast.Call) and ast.unparse(condition.func) == "bool"
-                    and len(condition.args) == 1 and isinstance(condition.args[0], ast.BoolOp)
-                    and isinstance(condition.args[0].op, ast.And)
-                    and any(ast.unparse(term) == PYTHON_PRODUCER_REPO for term in condition.args[0].values)):
-                return True
     modules = {
         alias.asname or alias.name: path.with_name(f"{alias.name}.py")
         for node in module.body if isinstance(node, ast.Import)
         for alias in node.names if alias.name.isidentifier()
     }
-    for node in nodes:
-        if not isinstance(node, ast.Call):
-            continue
-        call = node.func
+
+    def call_status(expression: ast.Call) -> bool | None:
+        arguments = (*expression.args, *(keyword.value for keyword in expression.keywords))
+        if not all(only_reads(argument) for argument in arguments) or not only_reads(expression.func):
+            return False
+        call = expression.func
         if isinstance(call, ast.Name) and call.id in functions:
-            if _invoked_python_guard(path, operation, call.id, seen):
-                return True
+            return _python_admission(path, operation, call.id, seen | {key})
         elif isinstance(call, ast.Attribute) and isinstance(call.value, ast.Name):
-            if call.value.id in modules and _invoked_python_guard(modules[call.value.id], operation, call.attr, seen):
-                return True
-    return False
+            sibling = modules.get(call.value.id)
+            if sibling and sibling.is_file():
+                return _python_admission(sibling, operation, call.attr, seen | {key})
+        return None if _supported_python_read(expression, entry) else False
+
+    def only_reads(node: ast.AST, refusal: bool = False) -> bool:
+        for part in ast.walk(node):
+            if isinstance(part, (ast.Import, ast.ImportFrom, ast.Delete, ast.Global, ast.Nonlocal)):
+                return False
+            if isinstance(part, (ast.Attribute, ast.Subscript)) and isinstance(part.ctx, ast.Store):
+                return False
+            if isinstance(part, ast.Call) and not (refusal and ast.unparse(part) == "_output(needed='false')"):
+                if call_status(part) is not None:
+                    return False
+        return True
+
+    def scan(body: list[ast.stmt]) -> bool | None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(node, ast.If) and _python_rejects_head_mismatch(node, functions.get("validate_producer")):
+                return only_reads(node)
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+                selected = node.body if node.test.value else node.orelse
+                result = scan(selected)
+                if result is not None:
+                    return result
+                if selected and isinstance(selected[-1], (ast.Return, ast.Raise)):
+                    return None
+                continue
+            if isinstance(node, ast.Try) and not node.finalbody and not node.orelse:
+                if not all(isinstance(handler.body[-1], (ast.Raise, ast.Return)) and only_reads(handler, refusal=True)
+                           for handler in node.handlers):
+                    return False
+                result = scan(node.body)
+                if result is not None:
+                    return result
+                continue
+            value = getattr(node, "value", None)
+            if isinstance(value, ast.Call) and isinstance(node, (ast.Assign, ast.Expr, ast.Return)):
+                if isinstance(node, ast.Assign) and not all(only_reads(target) for target in node.targets):
+                    return False
+                result = call_status(value)
+                if result is not None:
+                    return result
+            elif not only_reads(node):
+                return False
+            if isinstance(node, (ast.Return, ast.Raise)):
+                return None
+        return None
+
+    body = functions[entry].body
+    return scan(_operation_body(body, operation) if entry == "main" else body)
 
 
 def _shell_repo_guard(command: str, env: dict) -> bool:
@@ -379,7 +425,7 @@ def _repo_rejection(doc: dict, job: dict, root: Path) -> dict[str, tuple[str, ..
                 continue
             if match := TRUSTED_SCRIPT.fullmatch(command):
                 script, operation = match.groups()
-                if _invoked_python_guard(root / script, operation, "main", set()):
+                if _python_admission(root / script, operation, "main", frozenset()) is True:
                     guarded = True
                     if operation == "prepare":
                         # A rejected worker may write false or stop before emitting an output.
@@ -461,6 +507,9 @@ def _checks_out_pr_head(
     for step in job.get("steps") or []:
         inputs = step.get("with") or {}
         env = {**_job_env(doc, job), **(step.get("env") or {})}
+        command_text = str(step.get("run", ""))
+        if GH_CHECKOUT_COMMAND.search(command_text):
+            return True
         if str(step.get("uses", "")).casefold().startswith("actions/checkout@"):
             for key in ("ref", "repository"):
                 value = str(inputs.get(key, ""))
@@ -468,7 +517,7 @@ def _checks_out_pr_head(
                     uses_head(env.get(dot or indexed, "")) for dot, indexed in ACTION_ENV_REFERENCE.findall(value)
                 ):
                     return True
-        for command in GIT_CHECKOUT_COMMAND.findall(str(step.get("run", ""))):
+        for command in GIT_CHECKOUT_COMMAND.findall(command_text):
             if uses_head(command) or any(
                 uses_head(env.get(braced or plain, "")) for braced, plain in SHELL_VARIABLE.findall(command)
             ):
@@ -664,7 +713,9 @@ def test_reference_to_head_repository_does_not_admit_a_job(tmp_path: Path) -> No
 def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) -> None:
     scripts = Path("scripts/ci")
     (tmp_path / scripts).mkdir(parents=True)
-    for name in ("codex_automation_worker.py", "codex_automation_request.py", "codex_review_worker.py"):
+    for name in (
+        "codex_automation_worker.py", "codex_automation_request.py", "codex_automation_hosted.py", "codex_review_worker.py",
+    ):
         (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
     workflow = _load(WORKFLOWS / "codex-automation-worker.yml")
     assert violations(workflow, tmp_path) == []
@@ -676,17 +727,21 @@ def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) ->
     assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
 
 
-def test_unreachable_python_guard_does_not_admit_automation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mutation", ["unreachable", "late"])
+def test_python_admission_precedes_privilege(mutation: str, tmp_path: Path) -> None:
     scripts = Path("scripts/ci")
     (tmp_path / scripts).mkdir(parents=True)
-    for name in ("codex_automation_worker.py", "codex_automation_request.py"):
+    for name in ("codex_automation_worker.py", "codex_automation_request.py", "codex_automation_hosted.py"):
         (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
     workflow = _load(WORKFLOWS / "codex-automation-worker.yml")
+    assert violations(workflow, tmp_path) == []
     worker = tmp_path / scripts / "codex_automation_worker.py"
     source = worker.read_text(encoding="utf-8")
     call = "    target = requests_.admit(github, event, allowed_bases=tuple(config[\"allowed_bases\"]),\n"
     assert call in source
-    worker.write_text(source.replace(call, f"    if False:\n    {call}", 1), encoding="utf-8")
+    changed = (f"    if False:\n    {call}" if mutation == "unreachable"
+               else f'    github.json("/example", method="POST")\n{call}')
+    worker.write_text(source.replace(call, changed, 1), encoding="utf-8")
     assert any("same-repository head check" in found for found in violations(workflow, tmp_path))
 
 
@@ -739,6 +794,15 @@ def test_workflow_environment_secret_requires_admission(tmp_path: Path) -> None:
     assert violations(workflow, tmp_path) == []
 
 
+def test_whole_secret_context_requires_admission(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT)
+    step = workflow["jobs"]["agent"]["steps"][0]
+    step["env"]["KEY"] = "${{ toJSON(secrets) }}"
+    assert any("author/actor allowlist" in found for found in violations(workflow, tmp_path))
+    step["env"]["KEY"] = "${{ 'toJSON(secrets)' }}"
+    assert violations(workflow, tmp_path) == []
+
+
 def test_yaml_workflows_are_checked_for_admission(tmp_path: Path) -> None:
     path = tmp_path / "secret-on-comment.yaml"
     path.write_text(SECRET_ON_COMMENT, encoding="utf-8")
@@ -779,6 +843,12 @@ def test_pull_request_head_metadata_is_allowed_without_checkout(tmp_path: Path) 
         "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
     }]
     assert any("checks out the PR head" in violation for violation in violations(workflow, tmp_path))
+
+
+def test_pull_request_target_refuses_github_cli_checkout(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(PRT_HEAD_CHECKOUT)
+    workflow["jobs"]["build"]["steps"] = [{"run": 'gh pr checkout "${{ github.event.pull_request.number }}"'}]
+    assert any("checks out the PR head" in found for found in violations(workflow, tmp_path))
 
 
 @pytest.mark.parametrize("checkout_ref", [
