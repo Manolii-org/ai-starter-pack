@@ -2,7 +2,7 @@
 """gha-cost-sample.py — GitHub Actions cost attribution sampler (stdlib only).
 
 Reimplements the method in the ci-cost task spec, section 5:
-  * list workflow runs per workflow per UTC day (stays under the ~1000-result cap)
+  * list workflow runs in UTC windows, splitting busy windows at the search cap
   * fetch each run's jobs (filter=latest)
   * classify jobs by runner labels -> hosted-linux / slim / arm / macos / self-hosted
   * billed minutes per job = max(1, ceil((completed_at - started_at) / 60))
@@ -140,34 +140,48 @@ def list_workflows(client: Client, repo: str):
     return out
 
 
-def list_runs_for_day(client: Client, repo: str, wf_id: int, day: str, event: str | None = None):
-    """All runs of workflow wf_id created on `day` (UTC), plus a truncated flag.
+RUN_SEARCH_LIMIT = 1000
+RUN_PAGE_SIZE = 100
 
-    Returns (runs, truncated): the GitHub runs listing caps at 1000 results
-    per query — a day over that returns a truncated list with truncated=True
-    so callers can mark the aggregation incomplete instead of presenting
-    it as a full census."""
-    runs = []
-    page = 1
-    ev = f"&event={event}" if event else ""
-    while True:
-        url = (f"{API}/repos/{repo}/actions/workflows/{wf_id}/runs"
-               f"?created={day}..{day}&per_page=100&page={page}{ev}")
-        # never cached — a rerun mutates the page for the run's original
-        # created day (run_attempt bumps) no matter how old it is, and the
-        # jobs-fetch keys on run_attempt, so a stale page drops retried
-        # minutes; queued runs completing are the same class
-        d = client.get(url, cache_key=f"runs-{repo}-{wf_id}-{day}-{page}{ev}",
-                       use_cache=False)
-        batch = d.get("workflow_runs", [])
-        runs.extend(batch)
-        total = d.get("total_count", 0)
-        if len(batch) < 100:
-            return runs, False
-        if len(runs) >= 1000:
-            log(f"  WARNING: {repo} wf {wf_id} {day}: hit 1000-result cap at total_count={total}; day needs finer split")
-            return runs, True
-        page += 1
+
+def list_runs_for_day(client: Client, repo: str, wf_id: int, day: str, event: str | None = None):
+    """Return (runs, incomplete) for one UTC day, including busy workflow days."""
+    start = dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc)
+    end = start + dt.timedelta(days=1)
+
+    def read_window(first: dt.datetime, stop: dt.datetime):
+        last = stop - dt.timedelta(seconds=1)
+        created = f"{first:%Y-%m-%dT%H:%M:%SZ}..{last:%Y-%m-%dT%H:%M:%SZ}"
+        runs: dict[int, dict] = {}
+        page = 1
+        while True:
+            query = {"created": created, "per_page": RUN_PAGE_SIZE, "page": page}
+            if event:
+                query["event"] = event
+            url = (f"{API}/repos/{repo}/actions/workflows/{wf_id}/runs?"
+                   f"{urllib.parse.urlencode(query)}")
+            # Reruns and queued jobs completing can change the latest run
+            # attempt/status even for older created windows.
+            result = client.get(url, use_cache=False)
+            batch = result["workflow_runs"]
+            total = result["total_count"]
+            duration = int((stop - first).total_seconds())
+            if total >= RUN_SEARCH_LIMIT and duration > 1:
+                midpoint = first + dt.timedelta(seconds=duration // 2)
+                newer, newer_incomplete = read_window(midpoint, stop)
+                older, older_incomplete = read_window(first, midpoint)
+                return newer + older, newer_incomplete or older_incomplete
+
+            runs.update((row["id"], row) for row in batch)
+            if total <= len(runs) or len(batch) < RUN_PAGE_SIZE or page * RUN_PAGE_SIZE >= RUN_SEARCH_LIMIT:
+                incomplete = total >= RUN_SEARCH_LIMIT or len(runs) != total
+                if incomplete:
+                    log(f"  WARNING: {repo} wf {wf_id} {created}: incomplete run listing "
+                        f"({len(runs)} of {total} reported runs)")
+                return list(runs.values()), incomplete
+            page += 1
+
+    return read_window(start, end)
 
 
 def list_push_events(client: Client, repo: str, since: str):
