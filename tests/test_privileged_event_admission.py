@@ -39,6 +39,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 COMMENT_EVENTS = {"issue_comment", "issues", "pull_request_review", "pull_request_review_comment"}
+COMMENT_AUTHOR = {
+    "issue_comment": "comment",
+    "pull_request_review": "review",
+    "pull_request_review_comment": "comment",
+}
 RUN_EVENTS = {"workflow_run"}
 TARGET_EVENTS = {"pull_request_target"}
 UNTRUSTED_EVENTS = COMMENT_EVENTS | RUN_EVENTS | TARGET_EVENTS
@@ -47,7 +52,7 @@ AGENT_USES = re.compile(r"(anthropics/claude-code-action|openai/codex-action|pr-
 AGENT_RUN = re.compile(r"(codex_[a-z_]*worker\.py|claude_[a-z_]*worker\.py|\bclaude\s+-p\b|\bcodex\s+exec\b)")
 ASSOC_ALLOWLIST = re.compile(
     r"""contains\(\s*fromJSON\(\s*'\[\s*("(OWNER|MEMBER|COLLABORATOR)"\s*,?\s*)+\]'\s*\)"""
-    r"\s*,\s*github\.event\.[a-z_.]*author_association\s*\)"
+    r"\s*,\s*github\.event\.(?P<author>comment|review|issue)\.author_association\s*\)"
 )
 ACTOR_ALLOWLIST = re.compile(
     r"github\.actor_id\s*==\s*'\d+'|github\.actor\s*==\s*'[\w.-]+\[bot\]'"
@@ -57,7 +62,9 @@ ACTOR_ALLOWLIST = re.compile(
 EVENT_COMPARISON = re.compile(r"github\.event_name\s*(==|!=)\s*'(\w+)'")
 EVENT_LIST = re.compile(r"""contains\(\s*fromJSON\(\s*'(\[(?:\s*"\w+"\s*,?)+\])'\s*\)\s*,\s*github\.event_name\s*\)""")
 CONDITION_TOKEN = re.compile(r"'(?:''|[^'])*'|[()]|&&|\|\|")
-SECRET_REFERENCE = re.compile(r"""\bsecrets(?:\.([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\])""", re.IGNORECASE)
+SECRET_REFERENCE = re.compile(
+    r"\bsecrets(?:\.([A-Za-z0-9_]+)|\[\s*'([A-Za-z0-9_]+)'\s*\]|\[)", re.IGNORECASE,
+)
 PR_HEAD_REFERENCE = re.compile(
     r"\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref|repo\.(?:full_name|clone_url|ssh_url)))\b"
 )
@@ -92,14 +99,15 @@ def _perms_write(perms) -> bool:
     return isinstance(perms, dict) and any(v == "write" for v in perms.values())
 
 
-def _text(value) -> str:
-    return yaml.safe_dump(value, sort_keys=True) if value is not None else ""
-
-
-def _secrets(job: dict) -> set[str]:
-    return {
-        (match.group(1) or match.group(2)).upper() for match in SECRET_REFERENCE.finditer(_text(job))
-    } - {"GITHUB_TOKEN"}
+def _has_secret(value) -> bool:
+    if isinstance(value, str):
+        return any(
+            (match.group(1) or match.group(2) or "").upper() != "GITHUB_TOKEN"
+            for match in SECRET_REFERENCE.finditer(value)
+        )
+    if isinstance(value, dict):
+        return any(_has_secret(item) for item in value.values())
+    return isinstance(value, list) and any(_has_secret(item) for item in value)
 
 
 def _runs_agent(job: dict) -> bool:
@@ -112,7 +120,7 @@ def _runs_agent(job: dict) -> bool:
 
 
 def _privileged(doc: dict, job: dict) -> bool:
-    if _secrets(job) or (job.get("uses") and job.get("secrets")):
+    if _has_secret(job) or (job.get("uses") and job.get("secrets")):
         return True
     perms = job.get("permissions", doc.get("permissions"))
     return _perms_write(perms) and _runs_agent(job)
@@ -258,14 +266,25 @@ def _condition_parts(condition: str) -> tuple[str, list[str]]:
     return operator, parts + [condition[start:]]
 
 
-def _may_admit_untrusted_actor(condition: str, event: str) -> bool:
+def _comment_author(doc: dict, event: str) -> str | None:
+    if event == "issues":
+        triggers = doc.get(True, doc.get("on"))
+        config = triggers.get(event) if isinstance(triggers, dict) else None
+        # Only the opener's event binds the issue author to the triggering actor.
+        return "issue" if isinstance(config, dict) and config.get("types") == ["opened"] else None
+    return COMMENT_AUTHOR.get(event)
+
+
+def _may_admit_untrusted_actor(condition: str, event: str, author: str | None) -> bool:
     operator, parts = _condition_parts(condition)
     if operator == "||":
-        return any(_may_admit_untrusted_actor(part, event) for part in parts)
+        return any(_may_admit_untrusted_actor(part, event, author) for part in parts)
     if operator == "&&":
-        return all(_may_admit_untrusted_actor(part, event) for part in parts)
+        return all(_may_admit_untrusted_actor(part, event, author) for part in parts)
     predicate = parts[0]
-    if predicate.lower() == "false" or ASSOC_ALLOWLIST.fullmatch(predicate) or ACTOR_ALLOWLIST.fullmatch(predicate):
+    if predicate.lower() == "false" or ACTOR_ALLOWLIST.fullmatch(predicate):
+        return False
+    if (association := ASSOC_ALLOWLIST.fullmatch(predicate)) and association["author"] == author:
         return False
     if match := EVENT_COMPARISON.fullmatch(predicate):
         comparison, named_event = match.groups()
@@ -319,7 +338,9 @@ def violations(doc: dict, root: Path = ROOT, label: str = "<fixture>") -> list[s
         unguarded = [
             event for event in sorted(events & COMMENT_EVENTS)
             if all(_may_admit_untrusted_actor(
-                str(a.get("if", "")).strip().removeprefix("${{").removesuffix("}}"), event,
+                str(a.get("if", "")).strip().removeprefix("${{").removesuffix("}}"),
+                event,
+                _comment_author(doc, event),
             ) for a in admitters)
         ]
         if unguarded:
@@ -485,9 +506,16 @@ def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) ->
     assert not _has_same_repo_check(execute, tmp_path)
 
 
-def test_indexed_secret_requires_admission(tmp_path: Path) -> None:
-    workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("secrets.ANTHROPIC_API_KEY", "secrets['ANTHROPIC_API_KEY']"))
+@pytest.mark.parametrize("secret_reference", ["secrets['ANTHROPIC_API_KEY']", "secrets[vars.MODEL_SECRET_NAME]"])
+def test_indexed_secret_requires_admission(secret_reference: str, tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("secrets.ANTHROPIC_API_KEY", secret_reference))
     assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+
+
+@pytest.mark.parametrize("secret_reference", ["secrets.GITHUB_TOKEN", "secrets['github_token']"])
+def test_builtin_token_alone_does_not_make_a_job_privileged(secret_reference: str, tmp_path: Path) -> None:
+    workflow = yaml.safe_load(SECRET_ON_COMMENT.replace("secrets.ANTHROPIC_API_KEY", secret_reference))
+    assert violations(workflow, tmp_path) == []
 
 
 def test_yaml_workflows_are_checked_for_admission(tmp_path: Path) -> None:
@@ -533,6 +561,28 @@ def test_negated_association_allowlist_is_refused(tmp_path: Path) -> None:
     preflight = workflow["jobs"]["preflight"]
     preflight["if"] = f"!({preflight['if']})"
     assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+
+
+@pytest.mark.parametrize(("event", "author"), [
+    ("issue_comment", "comment"),
+    ("pull_request_review", "review"),
+    ("pull_request_review_comment", "comment"),
+    ("issues", "issue"),
+])
+def test_association_must_belong_to_the_triggering_author(event: str, author: str, tmp_path: Path) -> None:
+    workflow = yaml.safe_load(ADMITTED_ON_COMMENT)
+    workflow[True] = {event: {"types": ["opened"]}} if event == "issues" else event
+    preflight = workflow["jobs"]["preflight"]
+    valid = preflight["if"].replace(".comment.", f".{author}.")
+    preflight["if"] = valid
+    assert violations(workflow, tmp_path) == []
+    for unrelated in {"review", "issue", "comment"} - {author}:
+        preflight["if"] = valid.replace(f".{author}.", f".{unrelated}.")
+        assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
+    if event == "issues":
+        workflow[True][event]["types"].append("edited")
+        preflight["if"] = valid
+        assert any("author/actor allowlist" in violation for violation in violations(workflow, tmp_path))
 
 
 def test_skipped_preflight_cannot_admit_a_job(tmp_path: Path) -> None:
