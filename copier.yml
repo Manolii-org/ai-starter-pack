@@ -386,6 +386,10 @@ _exclude:
   - scripts/skill-scan-gate.py
   - config/zizmor-baseline.json
   - tests/test_workflow_security.py
+  # Pack-only (WS1): Scorecard publishes results for this public repo only,
+  # and the commit-email guide is for pack maintainers.
+  - .github/workflows/scorecard.yml
+  - docs/commit-email-hygiene.md
   - tests/test_security_assurance_reusables.py
   # Template-internal master content — present only in the master's
   # distribution copy (templates/ai-starter-pack/), declared TEMPLATE_ONLY in
