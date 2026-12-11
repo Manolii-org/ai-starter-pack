@@ -21,7 +21,7 @@ on:
         description: "Tag name: pack release vX.Y.Z, or component email-capture-vX.Y.Z / feature-controls-vX.Y.Z[-alpha|beta|rc.N]"
         required: true
       sha:
-        description: "Commit SHA to tag (defaults to main HEAD)"
+        description: "Commit SHA to tag (defaults to main HEAD, must be on main for Pack releases)"
         required: false
         default: ""
       notes:
@@ -103,6 +103,25 @@ jobs:
             echo "Refusing source identity — must be one full 40-char lowercase hex commit hash" >&2
             exit 1
           fi
+          # A main-only dispatch still accepts an explicit source SHA.
+          # Confirm it is on main before creating any stable release objects.
+          if [[ "$TAG" == v* ]]; then
+            if ! printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -H @- \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/compare/$SHA...main?per_page=1" |
+              python3 -c '
+          import json
+          import sys
+
+          comparison = json.load(sys.stdin)
+          if comparison.get("behind_by") != 0 or comparison.get("status") not in {"identical", "ahead"}:
+              sys.exit(1)
+          '; then
+              echo "Refusing Pack release — source commit must be reachable from main" >&2
+              exit 1
+            fi
+          fi
+
           # ANNOTATED, not lightweight. `README.md` and master's CLAUDE.md both
           # describe pack releases as annotated tags, and v1.7.0–v1.7.3 are —
           # but v1.7.4, the first cut by this workflow, is a bare commit ref

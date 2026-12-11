@@ -76,6 +76,18 @@ try:
         if config.get('fail') == 'resolve':
             raise SystemExit(22)
         result = {'sha': config.get('resolve_sha', git('rev-parse', 'main'))}
+    elif method == 'GET' and '/compare/' in url:
+        if config.get('fail') == 'compare':
+            raise SystemExit(22)
+        assert url.startswith('https://api.github.com/repos/fixture/release/compare/')
+        assert url.endswith('...main?per_page=1')
+        base = url.split('/compare/', 1)[1].split('...', 1)[0]
+        behind, ahead = map(int, git('rev-list', '--left-right', '--count', base + '...main').split())
+        if behind:
+            status = 'diverged' if ahead else 'behind'
+        else:
+            status = 'ahead' if ahead else 'identical'
+        result = {'behind_by': behind, 'status': status}
     elif method == 'POST' and url.endswith('/git/tags'):
         if config.get('fail') == 'tag':
             raise SystemExit(22)
@@ -188,7 +200,8 @@ def test_pack_and_component_publication_preserve_all_retained_readers(tmp_path, 
     assert _git(repo, "rev-parse", "refs/tags/v1.0.0") == old_tag
     assert _git(repo, "show", "v1:reader.txt") == "retained reader"
     assert _git(repo, "tag", "-l", "v2") == ""
-    assert [c["method"] for c in result["calls"]] == ["GET", "POST", "POST"]
+    expected_reads = ["GET", "GET"] if tag.startswith("v") else ["GET"]
+    assert [c["method"] for c in result["calls"]] == expected_reads + ["POST", "POST"]
     assert result["calls"][-1]["payload"]["ref"] == "refs/tags/" + tag
     assert all(c["header_valid"] for c in result["calls"])
 
@@ -199,8 +212,8 @@ def test_explicit_source_and_literal_notes_are_not_reinterpreted(tmp_path):
     notes = f"quote '\" and newline\n$(touch {marker})"
     result = _publish(tmp_path / "api", repo, "v3.0.0", sha=retained, notes=notes)
     assert result["returncode"] == 0 and not marker.exists()
-    assert [c["method"] for c in result["calls"]] == ["POST", "POST"]
-    assert result["calls"][0]["payload"] == {
+    assert [c["method"] for c in result["calls"]] == ["GET", "POST", "POST"]
+    assert result["calls"][1]["payload"] == {
         "tag": "v3.0.0", "message": notes, "object": retained, "type": "commit"}
     assert _git(repo, "rev-parse", "v3.0.0^{}") == retained
 
@@ -212,7 +225,26 @@ def test_existing_immutable_tag_collision_never_overwrites_or_falls_back(tmp_pat
     assert result["returncode"] != 0 and result["output"] == ""
     assert _git(repo, "rev-parse", "refs/tags/v1.0.0") == old
     assert _git(repo, "rev-parse", "refs/tags/v1") == retained
-    assert [c["method"] for c in result["calls"]] == ["POST", "POST"]
+    assert [c["method"] for c in result["calls"]] == ["GET", "POST", "POST"]
+
+
+@pytest.mark.parametrize(("tag", "allowed"), [("v3.0.0", False), ("feature-controls-v0.3.0-rc.1", True)])
+def test_release_source_ancestry_applies_only_to_stable_pack_tags(tmp_path, tag, allowed):
+    repo, _, _ = _repository(tmp_path)
+    _git(repo, "switch", "-qc", "candidate")
+    _git(repo, "commit", "-qm", "candidate", "--allow-empty")
+    source = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    result = _publish(tmp_path / "api", repo, tag, sha=source)
+    if allowed:
+        assert result["returncode"] == 0
+        assert _git(repo, "rev-parse", tag + "^{}") == source
+        assert [c["method"] for c in result["calls"]] == ["POST", "POST"]
+    else:
+        assert result["returncode"] != 0 and result["output"] == ""
+        assert _git(repo, "tag", "-l", tag) == ""
+        assert [c["method"] for c in result["calls"]] == ["GET"]
+        assert "source commit must be reachable from main" in result["stdout_stderr"]
 
 
 @pytest.mark.parametrize("bad", ["a" * 39, "A" * 40, "a" * 40 + "\n",
@@ -243,7 +275,7 @@ def test_api_identity_requires_full_raw_token_before_shell_normalization(tmp_pat
     assert not any(c["url"].endswith("/git/refs") for c in result["calls"])
 
 
-@pytest.mark.parametrize("phase", ["resolve", "tag", "ref"])
+@pytest.mark.parametrize("phase", ["resolve", "compare", "tag", "ref"])
 def test_api_failure_is_failed_evidence_without_alias_fallback(tmp_path, phase):
     repo, retained, _ = _repository(tmp_path)
     result = _publish(tmp_path / "api", repo, "v1.2.3", responses={"fail": phase})

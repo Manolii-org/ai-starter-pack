@@ -25,7 +25,8 @@ Both rulesets target tags matching `refs/tags/v*`.
 
 - `release-tags-v-creation` restricts **creation**. The release App is the only bypass actor.
 - `release-tags-v-immutable` restricts **updates** and **deletion** and has no bypass actors.
-- A maintainer cuts a release by dispatching `release-tag.yml`.
+- A maintainer cuts a release by dispatching `release-tag.yml` on `main`. The workflow verifies
+  that the chosen source is reachable from `main` before creating a pack tag.
 
 **Floating major tags.** The WS0 inventory found no parsed consumer pin using `@v1` or `@v2`.
 Before retiring `v1`, the operator verifies references that the inventory could not parse. If
@@ -53,6 +54,8 @@ REPO=Manolii-org/ai-starter-pack
 TAG=vX.Y.Z
 ARCHIVE="ai-starter-pack-${TAG}.tar.gz"
 SHA=$(git ls-remote --exit-code "https://github.com/$REPO" "refs/tags/$TAG^{}" | awk 'NR == 1 {print $1}')
+gh api "repos/$REPO/compare/$SHA...main?per_page=1" \
+  --jq '.behind_by == 0 and (.status == "identical" or .status == "ahead")' | grep -qx true
 gh release download "$TAG" -R "$REPO" -p "$ARCHIVE" -p "$ARCHIVE.sha256"
 sha256sum --check "$ARCHIVE.sha256"
 gh attestation verify "$ARCHIVE" -R "$REPO" \
