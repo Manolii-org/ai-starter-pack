@@ -56,7 +56,7 @@ def repo_slug(root: Path) -> str:
 
 def session_id(env: dict[str, str]) -> str:
     for key in (
-        "DEVIN_SESSION_ID", "CLAUDE_SESSION_ID", "CURSOR_SESSION_ID",
+        "DEVIN_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CURSOR_SESSION_ID",
         "CODEX_SESSION_ID", "OPENHANDS_SESSION_ID",
     ):
         value = env.get(key)
@@ -66,7 +66,7 @@ def session_id(env: dict[str, str]) -> str:
 
 
 def mesh_enabled(env: dict[str, str]) -> bool:
-    return env.get("MESH_ENABLED", "").lower() in {"1", "true", "yes", "on"}
+    return env.get("MESH_ENABLED", "").strip().lower() != "false"
 
 
 def build_event(args: argparse.Namespace, env: dict[str, str], root: Path) -> dict[str, Any]:

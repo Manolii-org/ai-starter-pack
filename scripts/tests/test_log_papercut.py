@@ -48,12 +48,23 @@ class TestLogPapercut(unittest.TestCase):
             self.assertNotIn("credential=abc123", json.dumps(detail))
             self.assertNotIn("MESH_BEARER_AGENT", json.dumps(detail))
 
+    def test_session_id_uses_canonical_claude_hook_variable(self):
+        self.assertEqual(
+            log_papercut.session_id({"CLAUDE_CODE_SESSION_ID": "claude-sess"}),
+            "claude-sess",
+        )
+
+    def test_mesh_enabled_defaults_on_unless_explicitly_false(self):
+        self.assertTrue(log_papercut.mesh_enabled({}))
+        self.assertTrue(log_papercut.mesh_enabled({"MESH_ENABLED": "true"}))
+        self.assertFalse(log_papercut.mesh_enabled({"MESH_ENABLED": "false"}))
+
     def test_mesh_disabled_still_writes_local_spill_and_exits_zero(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             rc, path, post = self.run_capture(
                 tmpdir,
                 "The wrapper required a second manual retry",
-                env={},
+                env={"MESH_ENABLED": "false"},
                 post_result=(False, "unused"),
             )
             self.assertEqual(rc, 0)
