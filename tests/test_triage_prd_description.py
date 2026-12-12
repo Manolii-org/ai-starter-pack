@@ -18,7 +18,7 @@ GENERATED_COPIES = (
 def _expects_generated_copies(root: Path) -> bool:
     return any(
         (root / marker).exists()
-        for marker in ("plugin", "registry", ".claude-plugin", ".devin-plugin")
+        for marker in (".claude-plugin", ".devin-plugin")
     )
 
 
@@ -77,6 +77,16 @@ class TestTriagePrdDescription(unittest.TestCase):
             skill.write_text("description: \"x\"\n", encoding="utf-8")
             with self.assertRaisesRegex(AssertionError, "generated copy missing"):
                 _assert_generated_copies_match(root)
+
+    def test_consumer_registry_tree_is_not_a_source_marker(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "registry/example").mkdir(parents=True)
+            (root / "plugin/example").mkdir(parents=True)
+            skill = root / ".claude/skills/triage-and-prd/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("description: \"x\"\n", encoding="utf-8")
+            _assert_generated_copies_match(root)
 
 
 if __name__ == "__main__":
