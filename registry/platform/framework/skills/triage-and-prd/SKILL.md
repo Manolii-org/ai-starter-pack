@@ -1,7 +1,7 @@
 ---
 name: triage-and-prd
-version: 1.2.0
-description: "Quiet safety net for a non-engineer product owner (typically Clayton) working across product code. Use judgement to decide whether the user is about to author a genuinely load-bearing change that a solutions architect should see first — the sort of change that, if it goes wrong, is expensive or dangerous to unwind (data model, sign-in / session mechanics, payment / subscription state, a brand-new deployable service). If yes, pause and offer to draft a short Product Requirements Document (PRD) instead of coding. If no — and this is the default — stay silent and let the user work. Bias hard toward silent: it's better to let the user code and course-correct than to interrupt their flow. Do not invoke on ordinary product work (new pages, new endpoints, refactors, config, workflow YAML, styling, copy, bug fixes near sensitive areas). When genuinely uncertain, do not invoke."
+version: 1.2.1
+description: "Quiet safety net for a non-engineer product owner (typically Clayton). Use only when the user is about to make a genuinely load-bearing change a solutions architect should review first: data-model/schema, sign-in/session/access, payment/subscription state, or a new deployable service. Offer a short PRD; otherwise stay silent. Never invoke for ordinary product work or uncertainty."
 type: skill
 model: inherit
 data_sensitivity: internal
