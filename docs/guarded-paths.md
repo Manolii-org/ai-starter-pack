@@ -56,14 +56,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { contents: read, pull-requests: read }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with: { fetch-depth: 0 }
       - id: labels
         run: |
           labels=$(jq -r '.pull_request.labels[].name // empty' "$GITHUB_EVENT_PATH" \
             | sed -n 's/^guard-ok://p' | paste -sd,)
           echo "bypass=$labels" >> "$GITHUB_OUTPUT"
-      - uses: Manolii-org/ai-starter-pack/.github/actions/check-guarded-paths@v1
+      - uses: Manolii-org/ai-starter-pack/.github/actions/check-guarded-paths@b6e158b57710e064c1dd627bd80591ab234305cb # v2.2.0
         with:
           base_ref: origin/${{ github.base_ref }}
           head_ref: ${{ github.sha }}
