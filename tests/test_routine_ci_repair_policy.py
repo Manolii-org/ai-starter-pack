@@ -26,7 +26,7 @@ def test_routine_ci_policy_preserves_release_contract_and_fails_closed():
     assert "requested post-merge verification" in done_row
     assert "Merge alone is not `done`" in done_row
     release = (ROOT / "docs/agent-release-experience.md").read_text()
-    assert "Contract version:** 1.0.0" in release
+    assert "Contract version:** 1.1.0" in release
     assert "one human production" in release
 
 
