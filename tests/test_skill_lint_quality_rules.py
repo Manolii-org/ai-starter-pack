@@ -38,6 +38,34 @@ class TestDescriptionCap(unittest.TestCase):
         self.assertIn("description-too-long", {f.rule for f in report.findings})
         self.assertTrue(report.passed)
 
+    def test_folded_description_over_400_warns(self):
+        long_part = "x" * 210
+        text = (
+            "---\nname: example\ndescription: >-\n"
+            f"  {long_part}\n  {long_part}\n"
+            "---\nBody.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "skills/example/SKILL.md", text)
+            report = skill_lint.lint_skill(path)
+        self.assertIn("description-too-long", {f.rule for f in report.findings})
+
+    def test_literal_multiline_description_is_parsed(self):
+        text = (
+            "---\nname: example\ndescription: |\n"
+            "  Route operational workflow changes safely.\n"
+            "  Use when deployment state is affected.\n"
+            "---\nBody.\n"
+        )
+        fm, _body = skill_lint.parse_frontmatter(text)
+        self.assertIsNotNone(fm)
+        self.assertIn("deployment state", fm["description"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "skills/example/SKILL.md", text)
+            report = skill_lint.lint_skill(path)
+        self.assertNotIn("description-too-short", {f.rule for f in report.findings})
+        self.assertNotIn("description-too-long", {f.rule for f in report.findings})
+
     def test_command_description_over_400_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), "commands/run.md", _command("Body.", "x" * 401))

@@ -107,7 +107,13 @@ class SkillReport:
 
 
 def parse_frontmatter(text: str) -> tuple[dict | None, str]:
-    """Return (frontmatter dict, body). frontmatter is None if missing/malformed."""
+    """Return (frontmatter dict, body). frontmatter is None if missing/malformed.
+
+    This intentionally small parser is not a YAML implementation, but it must
+    understand the scalar forms this repository actually uses. In particular,
+    routing descriptions are often YAML folded/literal blocks; treating those
+    as `>` or `|` would bypass the length and routing-signal rules.
+    """
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return None, text
@@ -115,13 +121,60 @@ def parse_frontmatter(text: str) -> tuple[dict | None, str]:
         end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
     except StopIteration:
         return None, text
-    fm_block = "\n".join(lines[1:end])
+    fm_lines = lines[1:end]
     body = "\n".join(lines[end + 1:])
     fm: dict = {}
-    for line in fm_block.splitlines():
-        if ":" in line and not line.lstrip().startswith("#"):
-            key, _, val = line.partition(":")
-            fm[key.strip()] = val.strip()
+
+    def folded(parts: list[str]) -> str:
+        out: list[str] = []
+        paragraph: list[str] = []
+        for part in parts:
+            stripped = part.strip()
+            if stripped:
+                paragraph.append(stripped)
+            else:
+                if paragraph:
+                    out.append(" ".join(paragraph))
+                    paragraph = []
+                out.append("")
+        if paragraph:
+            out.append(" ".join(paragraph))
+        return "\n".join(out).strip()
+
+    idx = 0
+    while idx < len(fm_lines):
+        line = fm_lines[idx]
+        if not line.strip() or line.lstrip().startswith("#") or line[:1] in (" ", "\t", "-") or ":" not in line:
+            idx += 1
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip()
+        val = val.strip()
+        if val in {">", ">-", ">+", "|", "|-", "|+"}:
+            parts: list[str] = []
+            idx += 1
+            while idx < len(fm_lines) and (not fm_lines[idx].strip() or fm_lines[idx][:1] in (" ", "\t")):
+                parts.append(fm_lines[idx])
+                idx += 1
+            fm[key] = folded(parts) if val.startswith(">") else "\n".join(part.strip() for part in parts).strip()
+            continue
+        if len(val) >= 2 and val[0] in "\"'" and val[-1] != val[0]:
+            quote = val[0]
+            pieces = [val[1:]]
+            idx += 1
+            while idx < len(fm_lines):
+                piece = fm_lines[idx].strip()
+                if piece.endswith(quote):
+                    pieces.append(piece[:-1])
+                    break
+                pieces.append(piece)
+                idx += 1
+            fm[key] = " ".join(part for part in pieces if part).strip()
+        elif len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]:
+            fm[key] = val[1:-1]
+        else:
+            fm[key] = val
+        idx += 1
     return fm, body
 
 
