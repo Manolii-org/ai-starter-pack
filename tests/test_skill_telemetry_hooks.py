@@ -61,6 +61,21 @@ class PackSkillTelemetryTests(unittest.TestCase):
         self.assertEqual(row["detail"]["artifact_type"], "skill")
         self.assertRegex(row["detail"]["version_sha"], r"^[0-9a-f]{40}$")
 
+    def test_skill_artifact_keeps_plugin_qualified_name(self):
+        event = skill_telemetry.emit_invocation(
+            repo_root=self.consumer,
+            skill="manolii-framework:agent-validation",
+            invoked_by="agent",
+            provider="claude",
+            session_id="direct-sess-qual",
+            remote=False,
+        )
+        self.assertIsNotNone(event)
+        row = self.rows("direct-sess-qual")[0]
+        self.assertEqual(row["agent_name"], "skill:manolii-framework:agent-validation")
+        self.assertEqual(row["detail"]["skill"], "manolii-framework:agent-validation")
+        self.assertEqual(row["detail"]["artifact_type"], "skill")
+
     def test_post_tool_hook_captures_agent_skill_invocation(self):
         payload = {
             "session_id": "post-sess",
