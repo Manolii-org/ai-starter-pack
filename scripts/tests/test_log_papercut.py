@@ -48,6 +48,26 @@ class TestLogPapercut(unittest.TestCase):
             self.assertNotIn("credential=abc123", json.dumps(detail))
             self.assertNotIn("MESH_BEARER_AGENT", json.dumps(detail))
 
+    def test_redacts_other_self_identifying_github_token_prefixes(self):
+        # Synthetic regression cases for ghs_, gho_, ghu_, ghr_ prefixes that
+        # GitHub issues alongside ghp_; a standalone token with one of these
+        # prefixes is self-identifying and must be redacted.
+        suffix = "abcdefghij" * 3
+        tokens = [
+            f"ghs_{suffix}",
+            f"gho_{suffix}",
+            f"ghu_{suffix}",
+            f"ghr_{suffix}",
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary = "Leak in log: " + " ".join(tokens) + " should be redacted"
+            rc, path, _post = self.run_capture(tmpdir, summary)
+            self.assertEqual(rc, 0)
+            row = json.loads(path.read_text().strip())
+            for token in tokens:
+                self.assertNotIn(token, row["summary"], msg=f"{token} not redacted")
+            self.assertIn("[redacted]", row["summary"])
+
     def test_session_id_uses_canonical_claude_hook_variable(self):
         self.assertEqual(
             log_papercut.session_id({"CLAUDE_CODE_SESSION_ID": "claude-sess"}),
