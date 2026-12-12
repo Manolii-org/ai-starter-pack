@@ -92,6 +92,14 @@ def test_pack_workflow_pins_are_converted_to_sha_pins() -> None:
     assert "automerge" not in rule
 
 
+def test_third_party_release_soak_uses_valid_negative_package_patterns() -> None:
+    rules = json.loads((ROOT / "default.json").read_text())["packageRules"]
+    rule = next(rule for rule in rules if rule.get("minimumReleaseAge") == "3 days")
+    # Renovate forbids combining the standalone wildcard with other patterns.
+    assert rule["matchPackageNames"] == [r"!/^manolii-org\//i", "!@manolii/**", "!manolii-*"]
+    assert rule["minimumReleaseAgeBehaviour"] == "timestamp-optional"
+
+
 def test_pack_pins_are_grouped_into_one_reviewed_pr() -> None:
     rules = json.loads((ROOT / "default.json").read_text())["packageRules"]
     index, rule = next(

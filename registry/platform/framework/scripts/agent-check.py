@@ -8,6 +8,8 @@ just like package.json; never run a fork's configuration with privileged env.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 import fnmatch
 import hashlib
 import hmac
@@ -17,15 +19,20 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 SCHEMA = "agent-check/v1"
 STATE = ".ai/agent-checks"
+LAYOUT_RECOVERY = f"{STATE}/layout-recovery.json"
+MAX_LAYOUT_RECOVERY_BYTES = 32 * 1024 * 1024
 GIT_TIMEOUT = 30
+EVIDENCE_GIT = ("git", "-c", "core.fsmonitor=false")
 # Owner check/environment names cannot shadow framework stability failures.
 INTERNAL_STABILITY_IDS = {"input-stability", "context-stability", "dependency-stability"}
 
@@ -589,6 +596,16 @@ TOOLS = {
     "bwrap": ["/usr/bin/bwrap", "--version"],
     "cc": ["/usr/bin/cc", "--version"],
     "python": [sys.executable, "--version"],
+    "python3": ["python3", "-I", "-c", """
+import hashlib, json, os, sys
+from pathlib import Path
+path = Path(sys.executable).resolve(strict=True)
+identity = hashlib.sha256(os.fsencode(path) + b"\\0")
+with path.open("rb") as stream:
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        identity.update(chunk)
+print(json.dumps([sys.version.split()[0], identity.hexdigest()]))
+"""],
     "node": ["node", "--version"],
     "npm": ["npm", "--version"],
     "pnpm": ["pnpm", "--version"],
@@ -656,9 +673,16 @@ def require_git_side_inputs(root: Path) -> None:
     for path in paths:
         selected = path if path.is_absolute() else root / path
         try:
-            declared = _source_scope_roots(selected.parent)[1]
+            resolved = _source_scope_resolved_path(selected)
+            declared = (_source_scope_roots(selected.parent)[1]
+                        or _source_scope_roots(resolved.parent)[1])
+            if not declared and resolved.exists():
+                declared = (source_scope_declared(selected.parent)
+                            or (resolved.parent != selected.parent and source_scope_declared(resolved.parent)))
         except FileNotFoundError:
             continue
+        except SourceScopeError:
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise _source_scope_failure(error) from None
         if declared:
@@ -672,7 +696,10 @@ def git(root: Path, *args: str) -> bytes:
     if args and args[0] == "diff":
         # Evidence must describe bytes, independently of display-only drivers.
         args = (args[0], "--no-ext-diff", "--no-textconv", "--no-color", *args[1:])
-    result = subprocess.run(["git", *args], cwd=root, env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True)
+    # Evidence collection must not launch a working-tree watcher after the
+    # dependency observations or let a watcher's stat hints hide inputs.
+    result = subprocess.run([*EVIDENCE_GIT, *args], cwd=root,
+                            env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True)
     return result.stdout
 
 
@@ -685,7 +712,7 @@ def private_cache_key(root: Path) -> bytes:
     """Create one ignored private key without exposing inherited secret values."""
     require_source_scope(root)
     path = inside(root, f"{STATE}/environment.key")
-    if subprocess.run(["git", "check-ignore", "-q", str(path.relative_to(root))],
+    if subprocess.run([*EVIDENCE_GIT, "check-ignore", "-q", str(path.relative_to(root))],
                       cwd=root, env=git_environment(), timeout=GIT_TIMEOUT).returncode:
         raise ValueError(f"ignore {STATE}/environment.key before executing")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -742,9 +769,9 @@ def require_unfiltered_tracked_inputs(root: Path, *, text_checkout_lf: bool = Fa
     """Reject Git metadata that can conceal raw working-file changes."""
     require_source_scope(root)
     require_git_side_inputs(root)
-    names = subprocess.run(["git", "ls-files", "-z"], cwd=root,
+    names = subprocess.run([*EVIDENCE_GIT, "ls-files", "-z"], cwd=root,
                            env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
-    attributes = subprocess.run(["git", "check-attr", "--all", "-z", "--stdin"],
+    attributes = subprocess.run([*EVIDENCE_GIT, "check-attr", "--all", "-z", "--stdin"],
                                 input=names, cwd=root, env=git_environment(),
                                 capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout.split(b"\0")
     if attributes[-1:] == [b""]:
@@ -754,7 +781,7 @@ def require_unfiltered_tracked_inputs(root: Path, *, text_checkout_lf: bool = Fa
     if any(attributes[i + 1] == b"filter" for i in range(0, len(attributes), 3)):
         raise ValueError("Git filter attributes are unsupported for local validation; "
                          "filtered working files need a raw-input validation adapter")
-    flagged = subprocess.run(["git", "ls-files", "-v", "-z"], cwd=root,
+    flagged = subprocess.run([*EVIDENCE_GIT, "ls-files", "-v", "-z"], cwd=root,
                              env=git_environment(), capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
     for entry in flagged.split(b"\0"):
         if not entry:
@@ -846,7 +873,13 @@ def raw_tracked_inputs(root: Path) -> dict:
     if algorithm not in {"sha1", "sha256"}:
         raise ValueError("unsupported Git object format for raw-input validation")
     physical_root = root.resolve()
-    result = {}
+    index_modes = {}
+    for index_entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if index_entry:
+            metadata, index_name = index_entry.split(b"\t", 1)
+            mode, index_identity, index_stage = metadata.decode("ascii").split()
+            index_modes[os.fsdecode(index_name)] = (mode, index_stage, index_identity)
+    result: dict[str, tuple[str, str]] = {}
     for entry in git(root, "ls-files", "-t", "-z").split(b"\0"):
         if not entry:
             continue
@@ -858,15 +891,25 @@ def raw_tracked_inputs(root: Path) -> dict:
             require_content_path_scope(path)
             raise ValueError(f"linked tracked parent: {name}")
         if not os.path.lexists(path):
-            if entry[:1] != b"S":
+            index_state = index_modes.get(name)
+            if entry[:1] == b"S" and index_state is not None and index_state[:2] == ("160000", "0"):
+                result[name] = ("160000-sparse", index_state[2])
+            elif entry[:1] != b"S":
                 result[name] = ("missing", "")
             continue
         if path.is_symlink():
             mode, content = "120000", os.fsencode(os.readlink(path))
         elif path.is_file():
-            mode = "100755" if path.stat().st_mode & 0o100 else "100644"
+            named = path.lstat()
             require_routed_read(root, path)
-            content = path.read_bytes()
+            with os.fdopen(open_qualified_file(physical_root / name), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or directory_state(opened) != directory_state(named):
+                    raise ValueError(f"tracked input changed before read: {name}")
+                content = stream.read()
+                if directory_state(os.fstat(stream.fileno())) != directory_state(named):
+                    raise ValueError(f"tracked input changed during read: {name}")
+            mode = "100755" if opened.st_mode & 0o100 else "100644"
         else:
             # Git creates empty directories for uninitialized submodules. They
             # contain no working bytes; bind their stage-zero gitlink instead.
@@ -912,34 +955,49 @@ def snapshot(root: Path) -> dict:
         "head": git(root, "rev-parse", "HEAD").decode().strip(),
         "tree": git(root, "rev-parse", "HEAD^{tree}").decode().strip(),
         "diff": sha(git(root, "diff", "--binary", "HEAD")),
+        "index": sha(git(root, "ls-files", "--stage", "-z")),
         "tracked_raw": raw_tracked_inputs(root),
         "untracked": untracked,
         "symlinks": symlinks,
     }
 
 
-def config_for(root: Path) -> dict:
-    require_source_scope(root)
-    config = json.loads(inside(root, "config/agent-checks.json").read_text(encoding="utf-8"))
-    if config.get("schema_version") != 1 or not config.get("base"):
+def validate_config_contract(config: dict, root: Path) -> None:
+    """Validate the owner recipe contract shared by installer and runner."""
+    if (not isinstance(config, dict) or config.get("schema_version") != 1
+            or not isinstance(config.get("base"), str) or not config.get("base")):
         raise ValueError("config/agent-checks.json requires schema_version=1 and base")
+    if not isinstance(config.get("checks"), list):
+        raise ValueError("config/agent-checks.json requires checks")
     identifiers = set()
     for kind in ("checks", "environments"):
-        for item in config.get(kind, []):
+        entries = config.get(kind, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{kind} must be an array")
+        for item in entries:
+            if not isinstance(item, dict):
+                raise ValueError(f"{kind} entries must be objects")
             identifier = item.get("id", "")
-            if not identifier or identifier in identifiers:
+            if not isinstance(identifier, str) or not identifier or identifier in identifiers:
                 raise ValueError("check and environment ids must be nonempty and unique")
             if identifier in INTERNAL_STABILITY_IDS:
                 raise ValueError(f"{identifier}: reserved validation result id; rename the owner check or environment")
             identifiers.add(identifier)
-            inside(root, item.get("cwd", "."))
-            if not item.get("commands") or not all(
+            cwd = item.get("cwd", ".")
+            if not isinstance(cwd, str):
+                raise ValueError(f"{identifier}: cwd must be a repository-relative path")
+            inside(root, cwd)
+            commands = item.get("commands")
+            if not isinstance(commands, list) or not commands or not all(
                 isinstance(cmd, list) and cmd and all(isinstance(s, str) and s for s in cmd)
-                for cmd in item["commands"]
+                for cmd in commands
             ):
                 raise ValueError(f"{identifier}: commands must be nonempty argv arrays")
-            if not isinstance(item.get("paths", ["*"]), list):
+            if (not isinstance(item.get("paths", ["*"]), list)
+                    or any(not isinstance(path, str) for path in item.get("paths", ["*"]))):
                 raise ValueError(f"{identifier}: paths must be an array")
+            if "cache" in item and (kind != "checks" or not isinstance(item["cache"], bool)):
+                raise ValueError(f"{identifier}: cache must be a boolean on a check")
             dotenv_dirs = item.get("dotenv_directories", [])
             if not isinstance(dotenv_dirs, list) or any(
                 not isinstance(directory, str) or Path(directory).is_absolute()
@@ -958,10 +1016,26 @@ def config_for(root: Path) -> dict:
                     for output in outputs
                 ):
                     raise ValueError(f"{identifier}: ready_build_outputs must name exact workspace paths")
+            ci_sources = item.get("ci_sources", [])
+            if not isinstance(ci_sources, list) or any(
+                not isinstance(source, dict) or not isinstance(source.get("path"), str)
+                or not isinstance(source.get("contains"), str)
+                for source in ci_sources
+            ):
+                raise ValueError(f"{identifier}: ci_sources must be objects with path and contains strings")
+            for source in ci_sources:
+                inside(root, source["path"])
     environments = {item["id"] for item in config.get("environments", [])}
     for check in config.get("checks", []):
         if check.get("environment") and check["environment"] not in environments:
             raise ValueError(f"unknown environment for {check['id']}")
+
+
+def config_for(root: Path) -> dict:
+    require_source_scope(root)
+    config = json.loads(inside(root, "config/agent-checks.json").read_text(encoding="utf-8"))
+    validate_config_contract(config, root)
+    for check in config.get("checks", []):
         for source in check.get("ci_sources", []):
             text = inside(root, source["path"]).read_text(encoding="utf-8")
             if source["contains"] not in text:
@@ -985,7 +1059,7 @@ def working_tree_matches_base(root: Path, name: str, actual: tuple, baseline: tu
         return False
     mode, identity = baseline
     if mode == "160000":
-        return actual == baseline
+        return actual[1] == identity and actual[0] in {"160000", "160000-sparse"}
     if actual[0] != mode:
         regular = {"100644", "100755"}
         file_mode = git(root, "config", "--type=bool", "--default=true", "--get", "core.filemode").strip()
@@ -1015,17 +1089,49 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
     base_sha = git(root, "merge-base", ref, "HEAD").decode().strip()
     changed: set[str] = set()
     for command in (("diff", "--no-renames", "--name-only", "-z", base_sha),
+                    ("diff", "--cached", "--no-renames", "--name-only", "-z", base_sha),
                     ("ls-files", "--others", "--exclude-standard", "-z")):
         changed.update(os.fsdecode(p) for p in git(root, *command).split(b"\0") if p)
     baseline = {}
     for entry in git(root, "ls-tree", "-r", "--full-tree", "-z", base_sha).split(b"\0"):
         if entry:
-            metadata, name = entry.split(b"\t", 1)
+            metadata, raw_name = entry.split(b"\t", 1)
             mode, _, identity = metadata.decode().split()
-            baseline[os.fsdecode(name)] = (mode, identity)
-    changed.update(name for name, value in raw_tracked_inputs(root).items()
+            baseline[os.fsdecode(raw_name)] = (mode, identity)
+    working = raw_tracked_inputs(root)
+    changed.update(name for name, value in working.items()
                    if (value != baseline.get(name) or name in conversion_paths or global_conversion)
                    and not working_tree_matches_base(root, name, value, baseline.get(name)))
+    staged = {os.fsdecode(name) for name in git(
+        root, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split(b"\0") if name}
+    mismatches = []
+    if staged:
+        index = {}
+        for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+            if not entry:
+                continue
+            metadata, raw_name = entry.split(b"\t", 1)
+            mode, identity, stage = metadata.decode("ascii").split()
+            if stage != "0":
+                raise ValueError("resolve unmerged Git index entries before validating")
+            index[os.fsdecode(raw_name)] = (mode, identity)
+        for name in sorted(staged):
+            if name not in index:
+                path = root / name
+                # A directory can occupy a deleted file's name after a valid
+                # file-to-directory transition. A file or link still disagrees.
+                matches_working = not os.path.lexists(path) or (not path.is_symlink() and path.is_dir())
+            else:
+                actual = working.get(name)
+                # An uninitialized Gitlink may have no working directory.
+                # Preserve the existing rule to bind its index and avoid reuse.
+                matches_working = actual is not None and (
+                    (index[name][0] == "160000" and actual[0] in {"missing", "160000-sparse"}
+                     and (actual[0] == "missing" or actual[1] == index[name][1]))
+                    or (actual == index[name] and name not in conversion_paths and not global_conversion)
+                    or working_tree_matches_base(root, name, actual, index[name]))
+            if not matches_working:
+                mismatches.append(name)
     paths = sorted(changed)
     # Owners explicitly declare global inputs in each recipe. Framework-only
     # changes must not implicitly install/build every application in the repo.
@@ -1044,6 +1150,7 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
         checks.append(check)
     needed = {c.get("environment") for c in checks}
     return {"base": base_sha, "paths": paths, "checks": checks,
+            "staged_worktree_mismatches": mismatches,
             "environments": [e for e in config.get("environments", []) if e["id"] in needed],
             "review_paths": [p for p in paths if matches([p], config.get("review_paths", []))],
             "tool_requirements": config.get("tool_requirements", {})}
@@ -1079,10 +1186,26 @@ def versions(root: Path, plan: dict, inherited: dict | None = None) -> dict:
         key = tool_context_key(name, cwd, env_json)
         env = execution_environment({"env": declared_env}, inherited)
         try:
-            proc = subprocess.run(TOOLS[name], cwd=inside(root, cwd), env=env,
+            directory = inside(root, cwd)
+            proc = subprocess.run(TOOLS[name], cwd=directory, env=env,
                                   capture_output=True, text=True, timeout=15)
             result[key] = (proc.stdout or proc.stderr).strip() if proc.returncode == 0 else "unavailable"
-        except (OSError, subprocess.TimeoutExpired):
+            if name == "python3" and proc.returncode == 0:
+                version, interpreter_digest = json.loads(proc.stdout)
+                search_path = os.pathsep.join(str(directory / entry) for entry in os.get_exec_path(env))
+                launcher = shutil.which("python3", path=search_path)
+                if not launcher or not isinstance(version, str) or not isinstance(interpreter_digest, str) \
+                        or not re.fullmatch(r"[0-9a-f]{64}", interpreter_digest):
+                    raise ValueError("Python executable unavailable")
+                path = Path(launcher).resolve(strict=True)
+                if not path.is_file():
+                    raise ValueError("Python launcher is not a regular file")
+                identity = hashlib.sha256(os.fsencode(path) + b"\0")
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        identity.update(chunk)
+                result[key] = f"Python {version} ({identity.hexdigest()}, {interpreter_digest})"
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
             result[key] = "unavailable"
     return result
 
@@ -1206,6 +1329,110 @@ READY_IDENTITY_MAX_BYTES = 2_000_000_000
 READY_IDENTITY_CONTRACT = "agent-ready-content/v3"
 
 
+def output_contains_dependency_root(root: Path, output: Path, *, entries_budget: list[int] | None = None) -> bool:
+    """Fail closed when generated output cannot be scanned inside the owner root."""
+    if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
+            or os.open not in os.supports_dir_fd or os.scandir not in os.supports_fd):
+        return True
+    try:
+        relative = output.relative_to(root)
+    except ValueError:
+        return True
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    root_fd = -1
+    output_fd = -1
+    frames: list[dict[str, int | list[str] | None]] = []
+
+    def close_frame(frame: dict[str, int | list[str] | None]) -> None:
+        descriptor = frame["fd"]
+        if isinstance(descriptor, int) and descriptor != -1:
+            os.close(descriptor)
+            frame["fd"] = -1
+
+    try:
+        root_fd = os.open(root, directory_flags)
+        current = os.dup(root_fd)
+        try:
+            try:
+                for part in relative.parts[:-1]:
+                    following = os.open(part, directory_flags, dir_fd=current)
+                    os.close(current)
+                    current = following
+                if relative.parts:
+                    output_fd = os.open(relative.parts[-1], leaf_flags, dir_fd=current)
+                else:
+                    output_fd = os.dup(current)
+            except FileNotFoundError:
+                return False
+        finally:
+            os.close(current)
+        details = os.fstat(output_fd)
+        if stat.S_ISREG(details.st_mode):
+            return details.st_nlink != 1
+        if not stat.S_ISDIR(details.st_mode):
+            return True
+        frames.append({"fd": output_fd, "children": None, "index": 0})
+        output_fd = -1
+        if entries_budget is None:
+            entries_budget = [READY_IDENTITY_MAX_ENTRIES]
+        visited: set[tuple[int, int]] = set()
+        while frames:
+            frame = frames[-1]
+            descriptor = frame["fd"]
+            assert isinstance(descriptor, int)
+            if frame["children"] is None:
+                target = os.fstat(descriptor)
+                identity = (target.st_dev, target.st_ino)
+                if identity in visited:
+                    close_frame(frame)
+                    frames.pop()
+                    continue
+                visited.add(identity)
+                children = []
+                with os.scandir(descriptor) as stream:
+                    for entry in stream:
+                        entries_budget[0] -= 1
+                        if entries_budget[0] < 0 or entry.name == "node_modules":
+                            return True
+                        try:
+                            entry_details = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(entry_details.st_mode):
+                                return True
+                            if stat.S_ISDIR(entry_details.st_mode):
+                                children.append(entry.name)
+                            elif not stat.S_ISREG(entry_details.st_mode) or entry_details.st_nlink != 1:
+                                return True
+                        except OSError:
+                            return True
+                frame["children"] = children
+            frame_children = frame["children"]
+            assert isinstance(frame_children, list)
+            index = frame["index"]
+            assert isinstance(index, int)
+            if index >= len(frame_children):
+                close_frame(frame)
+                frames.pop()
+                continue
+            frame["index"] = index + 1
+            child_fd = os.open(frame_children[index], directory_flags, dir_fd=descriptor)
+            frames.append({"fd": child_fd, "children": None, "index": 0})
+    except (OSError, RuntimeError, ValueError):
+        return True
+    finally:
+        for frame in frames:
+            close_frame(frame)
+        if output_fd != -1:
+            os.close(output_fd)
+        if root_fd != -1:
+            os.close(root_fd)
+    return False
+
+
+def outermost_outputs(paths: set[Path]) -> set[Path]:
+    return {output for output in paths if not any(parent in paths for parent in output.parents)}
+
+
 def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str | None:
     """Bind owned dependency bytes, or return None to require fresh execution.
 
@@ -1223,9 +1450,51 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
     digest = hmac.new(key, domain, hashlib.sha256) if key is not None else hashlib.sha256(domain)
     remaining_entries = READY_IDENTITY_MAX_ENTRIES
     remaining_bytes = READY_IDENTITY_MAX_BYTES
-    build_outputs = {root / output for output in item.get("ready_build_outputs", [])}
+    try:
+        dependency_roots = []
+        for name in item.get("ready_paths", []):
+            parts = Path(name).parts
+            if "node_modules" not in parts:
+                continue
+            # Bind the containing dependency container, not a package target
+            # inside it. A linked workspace package may legitimately resolve
+            # back into the repository while its generated output is excluded.
+            for index, part in enumerate(parts):
+                if part != "node_modules":
+                    continue
+                container = Path(*parts[:index + 1])
+                dependency_root = ready_path(root, str(container)).resolve()
+                try:
+                    dependency_root.relative_to(root)
+                except ValueError:
+                    return None
+                dependency_roots.append(dependency_root)
+        build_outputs = set()
+        for output in item.get("ready_build_outputs", []):
+            declared_output = root / output
+            resolved = declared_output.parent.resolve() / declared_output.name
+            try:
+                relative_output = resolved.relative_to(root)
+            except ValueError:
+                return None
+            # A symlink alias can collapse a workspace path into the installed
+            # dependency tree; an exclusion inside that tree would silently
+            # omit installed dependency bytes from the readiness hash. Compare
+            # physical roots as well as lexical names because node_modules may
+            # itself be a link to another in-repository directory.
+            if ("node_modules" in relative_output.parts
+                    or any(resolved.is_relative_to(dependency_root)
+                           for dependency_root in dependency_roots)):
+                return None
+            build_outputs.add(resolved)
+    except SourceScopeError:
+        raise  # A scope hold is not an unknown identity that permits execution.
+    except (OSError, RuntimeError, ValueError):
+        return None
     directory_states: dict[str, tuple[tuple[int, ...], tuple[int, ...], Path]] = {}
     active_directories: set[int] = set()
+    discovered_dependency_roots: set[Path] = set()
+    reached_build_outputs: set[Path] = set()
     missing_paths: list[Path] = []
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -1285,6 +1554,8 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 row = [relative, "link", link, "dir", stat.S_IMODE(target.st_mode), target.st_ino] if link is not None else [
                     relative, "dir", stat.S_IMODE(target.st_mode), target.st_ino]
                 directory_states[relative] = (state(target), state(details), resolved)
+                if Path(relative).name == "node_modules":
+                    discovered_dependency_roots.add(resolved)
             elif stat.S_ISREG(target.st_mode):
                 if target.st_size > remaining_bytes:
                     return False
@@ -1308,6 +1579,7 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
         finally:
             os.close(descriptor)
 
+    scan_budget = [READY_IDENTITY_MAX_ENTRIES]
     visited: set[Path] = set()
     try:
         root_identity = state(os.fstat(root_fd))[:3]
@@ -1322,6 +1594,14 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
             remaining_entries -= 1
             if remaining_entries < 0 or not add(name, path, details):
                 return None
+            try:
+                resolved_ready_path = path.resolve(strict=True)
+            except (FileNotFoundError, RuntimeError):
+                resolved_ready_path = path
+            if resolved_ready_path in build_outputs:
+                reached_build_outputs.add(resolved_ready_path)
+                if output_contains_dependency_root(root, resolved_ready_path, entries_budget=scan_budget):
+                    return None
             # Exit frames keep each ancestor descriptor live until its whole
             # subtree has been inspected. A buffered listing alone is not proof
             # that new or replaced inputs were absent during the content walk.
@@ -1367,6 +1647,9 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                     # Match the declared physical path and keep symlinks and installed packages bound.
                     if real / entry in build_outputs and (stat.S_ISDIR(entry_details.st_mode)
                                                           or stat.S_ISREG(entry_details.st_mode)):
+                        reached_build_outputs.add(real / entry)
+                        if output_contains_dependency_root(root, real / entry, entries_budget=scan_budget):
+                            return None
                         continue
                     relative = f"{logical}/{entry}"
                     if not add(relative, full, entry_details):
@@ -1376,6 +1659,26 @@ def ready_identity(root: Path, item: dict, *, key: bytes | None = None) -> str |
                 stack.extend(reversed(children))
         if state(root.lstat())[:3] != root_identity or any(os.path.lexists(path) for path in missing_paths):
             return None
+        # A linked workspace can expose a nested dependency container that is
+        # not named in ready_paths. If a declared build-output exclusion
+        # resolves inside any dependency container reached during the walk,
+        # that exclusion could omit installed dependency bytes; decline reuse.
+        if any(
+            output in reached_build_outputs and output.is_relative_to(dependency_root)
+            for output in build_outputs
+            for dependency_root in discovered_dependency_roots
+        ):
+            return None
+        # Scan only exclusions actually encountered in the dependency walk. An
+        # unrelated stale output cannot disqualify an otherwise exact identity.
+        # Parent outputs already cover nested outputs, and one shared entry
+        # budget bounds the total post-walk scan rather than each output alone.
+        # Walk each output's own ancestors instead of comparing it against every
+        # other output, which scales as O(n * depth) rather than O(n^2).
+        scan_outputs = outermost_outputs(reached_build_outputs)
+        for output in scan_outputs:
+            if output_contains_dependency_root(root, output, entries_budget=scan_budget):
+                return None
         return digest.hexdigest()
     except SourceScopeError:
         raise  # A scope hold is not an unknown identity that permits execution.
@@ -1482,24 +1785,106 @@ def file_digest(path: Path) -> str:
         return unreadable_state(path).hex()
 
 
-class UnqualifiedDotenvRead(ValueError):
-    """A dotenv payload could not be bound to its qualified file."""
+class UnqualifiedFileRead(ValueError):
+    """A payload could not be bound to its qualified file."""
 
 
-def open_resolved_dotenv_file(path: Path) -> int:
+def open_qualified_file(path: Path) -> int:
+    return open_qualified_path(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+
+
+def open_qualified_path(path: Path, mode: int) -> int:
     if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
             or os.open not in os.supports_dir_fd):
-        raise UnqualifiedDotenvRead("no qualified dotenv descriptor reader")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        raise UnqualifiedFileRead("no qualified file descriptor reader")
+    search_mode = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+    flags = search_mode | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, flags)
     try:
         for part in path.parts[1:-1]:
             child = os.open(part, flags, dir_fd=parent)
             os.close(parent)
             parent = child
-        return os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
+        return os.open(path.name, mode | os.O_NOFOLLOW, dir_fd=parent)
     finally:
         os.close(parent)
+
+
+class CheckoutValidation(NamedTuple):
+    require_owner: Callable[[], None]
+    revoke_receipt: Callable[[], None]
+
+
+@contextmanager
+def checkout_validation_lock(root: Path) -> Iterator[CheckoutValidation]:
+    """Give one validator or installer exclusive ownership in this worktree."""
+    try:
+        import fcntl
+    except ImportError:
+        raise ValueError("checkout validation requires advisory file locking") from None
+
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = open_qualified_path(root, directory_flags)
+    try:
+        details = os.fstat(descriptor)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another validation or installation owns this checkout") from None
+
+        def require_owner() -> None:
+            if not os.path.samestat(root.lstat(), details):
+                raise ValueError("checkout validation lock was replaced")
+
+        def revoke_receipt() -> None:
+            require_owner()
+            with suppress(FileNotFoundError):
+                parent = open_qualified_path(root / STATE, directory_flags)
+                try:
+                    os.unlink("receipt.json", dir_fd=parent)
+                finally:
+                    os.close(parent)
+
+        require_owner()
+        yield CheckoutValidation(require_owner, revoke_receipt)
+    finally:
+        os.close(descriptor)
+
+
+def require_completed_layout_install(root: Path) -> None:
+    """Read private recovery evidence without following links or logging it."""
+    path = root / LAYOUT_RECOVERY
+    try:
+        descriptor = open_qualified_file(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ValueError("invalid layout recovery journal path") from None
+    with os.fdopen(descriptor, "rb") as stream:
+        details = os.fstat(stream.fileno())
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+            raise ValueError("invalid layout recovery journal")
+        raw = stream.read(MAX_LAYOUT_RECOVERY_BYTES + 1) if details.st_size <= MAX_LAYOUT_RECOVERY_BYTES else None
+    if raw is None or len(raw) > MAX_LAYOUT_RECOVERY_BYTES:
+        raise ValueError("layout recovery journal exceeds 32 MiB and requires reconciliation")
+
+    def unique_mapping(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate recovery journal field")
+        return record
+
+    try:
+        record = json.loads(raw, object_pairs_hook=unique_mapping)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid layout recovery journal") from None
+    if (not isinstance(record, dict) or set(record) != {"schema", "status", "before", "completed"}
+            or record["schema"] != "agent-validation-recovery/v1"
+            or record["status"] not in ("prepared", "complete")
+            or not isinstance(record["before"], dict) or not isinstance(record["completed"], list)):
+        raise ValueError("invalid layout recovery journal")
+    if record["status"] == "prepared":
+        raise ValueError("layout installation recovery is incomplete")
 
 
 def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None:
@@ -1522,9 +1907,9 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
             require_content_path_scope(resolved)
             details = resolved.lstat()
         except (FileNotFoundError, RuntimeError):
-            raise UnqualifiedDotenvRead("dotenv route changed during qualification") from None
+            raise UnqualifiedFileRead("dotenv route changed during qualification") from None
         if not stat.S_ISREG(details.st_mode):
-            raise UnqualifiedDotenvRead("dotenv input is no longer a regular file")
+            raise UnqualifiedFileRead("dotenv input is no longer a regular file")
         if details.st_size > budget[1]:
             raise OverflowError("dotenv identity byte limit")
 
@@ -1541,23 +1926,23 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
 
         digest = hashlib.sha256()
         try:
-            descriptor = open_resolved_dotenv_file(resolved)
+            descriptor = open_qualified_file(resolved)
             try:
                 if observation(os.fstat(descriptor)) != expected or not route_matches():
-                    raise UnqualifiedDotenvRead("dotenv route changed before reading")
+                    raise UnqualifiedFileRead("dotenv route changed before reading")
                 while block := os.read(descriptor, min(1 << 20, budget[1] + 1)):
                     budget[1] -= len(block)
                     if budget[1] < 0:
                         raise OverflowError("dotenv identity byte limit")
                     digest.update(block)
                 if observation(os.fstat(descriptor)) != expected or not route_matches():
-                    raise UnqualifiedDotenvRead("dotenv route changed while reading")
+                    raise UnqualifiedFileRead("dotenv route changed while reading")
             finally:
                 os.close(descriptor)
             return digest.hexdigest()
         except OSError:
             if not route_matches():
-                raise UnqualifiedDotenvRead("dotenv route changed during descriptor access") from None
+                raise UnqualifiedFileRead("dotenv route changed during descriptor access") from None
             return unreadable_state(file).hex()
 
     try:
@@ -1608,18 +1993,29 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
                 else:
                     rows.append([relative, "other"])
         return b"directory\0" + encoded(sorted(rows))
-    except (OverflowError, UnqualifiedDotenvRead):
+    except (OverflowError, UnqualifiedFileRead):
         return None
     except OSError:
         return unreadable_state(path)
 
 
-def write_json(path: Path, value: dict) -> None:
+def write_json(path: Path, value: dict, *, before_publish: Callable[[], bool] | None = None) -> bool:
     require_content_path_scope(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_bytes(encoded(value) + b"\n")
-    temporary.replace(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".agent-check-", suffix=".tmp", dir=path.parent,
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(encoded(value) + b"\n")
+        if before_publish is not None and not before_publish():
+            return False
+        temporary.replace(path)
+        return True
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def main(argv=None) -> int:
@@ -1637,6 +2033,8 @@ def main(argv=None) -> int:
     requested_root = args.repo_root.absolute()
     inherited = git_environment()
     receipt_path = None
+    validation_lock = ExitStack()
+    checkout: CheckoutValidation | None = None
     try:
         require_source_scope(requested_root)
         try:
@@ -1645,13 +2043,18 @@ def main(argv=None) -> int:
             raise _source_scope_failure(error) from None
         if not args.plan:
             state = inside(root, STATE)
+            checkout = validation_lock.enter_context(checkout_validation_lock(root))
             receipt_path = state / "receipt.json"
             # Revoke old evidence before config, Git or setup can block this
             # execution. Planning remains a read-only operation.
-            receipt_path.unlink(missing_ok=True)
+            checkout.revoke_receipt()
+            require_completed_layout_install(root)
             before = snapshot(root)
         config = config_for(root)
         plan = plan_for(root, config, args.base)
+        if not args.plan and plan["staged_worktree_mismatches"]:
+            raise ValueError("staged paths differ from the working files the checks would read: "
+                             + json.dumps(plan["staged_worktree_mismatches"]))
         if args.plan and args.select_only:
             print(json.dumps(plan, indent=2))
             return 0
@@ -1659,14 +2062,20 @@ def main(argv=None) -> int:
         if args.plan:
             print(json.dumps({**plan, "tool_versions": tools}, indent=2))
             return 0
+        assert receipt_path is not None
+        assert checkout is not None
+        require_lock_owner = checkout.require_owner
         # Receipts must be ignored even before first use; never commit local
         # evidence or accidentally add it to its own cache fingerprint.
-        if subprocess.run(["git", "check-ignore", "-q", f"{STATE}/receipt.json"],
+        if subprocess.run([*EVIDENCE_GIT, "check-ignore", "-q", f"{STATE}/receipt.json"],
                           cwd=root, env=git_environment(), timeout=GIT_TIMEOUT).returncode:
             raise ValueError(f"ignore {STATE}/ in .gitignore before executing")
         key = private_cache_key(root)
         index_entries = git(root, "ls-files", "--stage", "-z").split(b"\0")
-        cache_reusable = not before["symlinks"] and not any(entry.startswith(b"160000 ") for entry in index_entries)
+        # Checks against live services must run even when local inputs match.
+        cache_reusable = (all(check.get("cache", True) for check in plan["checks"])
+                          and not before["symlinks"]
+                          and not any(entry.startswith(b"160000 ") for entry in index_entries))
         results = []
         provisioned = []
         reused_environments = []
@@ -1674,7 +2083,7 @@ def main(argv=None) -> int:
         # setup/reuse. A later scan may compare it, never replace this baseline.
         ready_identities: dict[str, str | None] = {}
         setup_input_digests: dict[str, EnvironmentIdentity] = {}
-        results.append(execute(root, {"id": "diff-check", "commands": [["git", "diff", "--check", plan["base"]]]}, inherited))
+        results.append(execute(root, {"id": "diff-check", "commands": [[*EVIDENCE_GIT, "diff", "--check", plan["base"]]]}, inherited))
         for environment in plan["environments"]:
             env_digest = environment_digest(root, environment, tools, key, inherited, plan=plan)
             cache_reusable = cache_reusable and env_digest.reusable
@@ -1817,11 +2226,20 @@ def main(argv=None) -> int:
                 if context.partition("@")[0] == name and not version.startswith(prefix):
                     results.append({"id": f"toolchain-{context}", "status": "unavailable",
                                     "reason": f"requires {prefix}; provision the CI toolchain before validation"})
+        def record_stability(identifier: str, status: str, reason: str, changed: list[str]) -> None:
+            previous = next((r for r in results if r["id"] == identifier), None)
+            if status != "passed" and (previous is None or
+                                       (status == "failed" and previous["status"] == "unavailable")):
+                if previous is None:
+                    results.append({"id": identifier, "status": status, "reason": reason})
+                else:
+                    previous.update(status=status, reason=reason)
+                report_context_change(identifier, changed)
+
         def require_stable_inputs() -> None:
             nonlocal cache_reusable
             # These are repeated observations, not an atomic filesystem snapshot.
             # Recheck after reading a cache entry as well as after fresh checks.
-            source_stable = snapshot(root) == before
             current_dotenv = dotenv_identity(root, plan, key)
             if any(value is None for value in current_dotenv.values()):
                 cache_reusable = False
@@ -1842,12 +2260,21 @@ def main(argv=None) -> int:
                 changed_context.append("setup-inputs")
                 for identifier in changed_setup:
                     (state / "environments" / f"environment-{sha(encoded(identifier))}.json").unlink(missing_ok=True)
+            source_stable = snapshot(root) == before
+            record_stability("input-stability", "passed" if source_stable else "failed",
+                             "inputs changed during validation; inspect diff and rerun", ["source-inputs"])
+            record_stability("context-stability", "passed" if context_stable else "failed",
+                             "dotenv or tool context changed during validation; inspect setup and rerun", changed_context)
+
+        def dependencies_stable() -> bool:
+            nonlocal cache_reusable
             current_ready_identities = {
                 item["id"]: ready_identity(root, item, key=key) for item in plan["environments"]}
+            incomplete = {item["id"] for item in plan["environments"] if missing_ready_paths(root, item)}
             dependency_statuses = []
             for identifier, previous in ready_identities.items():
                 current = current_ready_identities[identifier]
-                comparison = readiness_status(previous, current)
+                comparison = "failed" if identifier in incomplete else readiness_status(previous, current)
                 dependency_statuses.append(comparison)
                 if comparison != "passed" or current is None:
                     # No setup receipt may outlive a changed or unqualified
@@ -1859,28 +2286,21 @@ def main(argv=None) -> int:
                                  "unavailable" if "unavailable" in dependency_statuses else "passed")
             if "unavailable" in dependency_statuses:
                 cache_reusable = False
-            checks = [
-                ("input-stability", "passed" if source_stable else "failed",
-                 "inputs changed during validation; inspect diff and rerun", ["source-inputs"]),
-                ("context-stability", "passed" if context_stable else "failed",
-                 "dotenv or tool context changed during validation; inspect setup and rerun", changed_context),
-                ("dependency-stability", dependency_status,
-                 "dependency readiness comparison unavailable during validation; inspect setup and rerun"
-                 if dependency_status == "unavailable" else
-                 "dependency inputs changed during validation; inspect setup and rerun",
-                 ["dependency-readiness-unavailable" if dependency_status == "unavailable" else "dependency-readiness"]),
-            ]
-            for identifier, status, reason, changed in checks:
-                previous_result = next((r for r in results if r["id"] == identifier), None)
-                if status != "passed" and (previous_result is None or
-                                           (status == "failed" and previous_result["status"] == "unavailable")):
-                    if previous_result is None:
-                        results.append({"id": identifier, "status": status, "reason": reason})
-                    else:
-                        previous_result.update(status=status, reason=reason)
-                    report_context_change(identifier, changed)
+            unavailable = dependency_status == "unavailable"
+            record_stability("dependency-stability", dependency_status,
+                             "dependency readiness comparison unavailable during validation; inspect setup and rerun"
+                             if unavailable else "dependency inputs changed during validation; inspect setup and rerun",
+                             ["dependency-readiness-unavailable" if unavailable else "dependency-readiness"])
+            return dependency_status == "passed"
+
+        def ready_to_publish() -> bool:
+            stable = dependencies_stable()
+            require_lock_owner()
+            require_completed_layout_install(root)
+            return stable
 
         require_stable_inputs()
+        dependencies_stable()
         if cache_reusable and all(r["status"] == "passed" for r in results) and cache.is_file() and not args.no_cache:
             require_evidence_route(root, cache)
             try:
@@ -1893,19 +2313,30 @@ def main(argv=None) -> int:
                 require_stable_inputs()
                 if all(r["status"] == "passed" for r in results):
                     previous = {**previous, "provider": args.provider, "cached": True}
-                    write_json(state / "receipt.json", previous)
-                    print(f"AGENT-CHECK-CACHED {candidate_digest[:12]}")
-                    return 0
+                    if write_json(receipt_path, previous, before_publish=ready_to_publish):
+                        print(f"AGENT-CHECK-CACHED {candidate_digest[:12]}")
+                        return 0
         if all(r["status"] == "passed" for r in results):
             results.extend(execute(root, check, inherited) for check in plan["checks"])
         require_stable_inputs()
-        outcome = "passed" if all(r["status"] == "passed" for r in results) else "failed"
         receipt = {"schema": SCHEMA, "digest": candidate_digest, "provider": args.provider, "cached": False,
                    "cache_reusable": cache_reusable,
-                   "created_at": time.time(), "outcome": outcome, "snapshot": before,
+                   "created_at": time.time(), "outcome": "passed", "snapshot": before,
                    "base": plan["base"], "tool_versions": tools, "results": results,
                    "review_paths": plan["review_paths"], "merge_authority": False}
-        write_json(state / "receipt.json", receipt)
+        # Compare ready paths after the source scan and after staging the
+        # receipt, immediately before replacing the public path.
+        if all(r["status"] == "passed" for r in results):
+            published = write_json(receipt_path, receipt, before_publish=ready_to_publish)
+        else:
+            dependencies_stable()
+            published = False
+        outcome = "passed" if published else "failed"
+        if not published:
+            require_lock_owner()
+            require_completed_layout_install(root)
+            receipt.update(outcome=outcome, cache_reusable=cache_reusable)
+            write_json(receipt_path, receipt)
         if outcome == "passed" and cache_reusable:
             write_json(cache, receipt)
         elif outcome == "failed":
@@ -1929,13 +2360,15 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return SOURCE_SCOPE_EXIT
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        if receipt_path is not None:
+        if receipt_path is not None and checkout is not None:
             try:
-                receipt_path.unlink(missing_ok=True)
-            except OSError as cleanup_error:
+                checkout.revoke_receipt()
+            except (OSError, ValueError) as cleanup_error:
                 print(f"AGENT-CHECK-BLOCKED: cannot revoke receipt: {cleanup_error}", file=sys.stderr)
         print(f"AGENT-CHECK-BLOCKED: {exc}", file=sys.stderr)
         return 2
+    finally:
+        validation_lock.close()
 
 
 if __name__ == "__main__":

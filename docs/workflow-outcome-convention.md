@@ -84,6 +84,11 @@ do not prove upload. Verify the upload receipt before relying on persistence.
 A repository that legitimately has one ecosystem reports the other audit as
 `inert` through its output, without an annotation on every run.
 
+Playwright callers can opt into `journeys_verified` for a stricter question:
+did each selected journey pass in the current invocation? `activation` still
+describes whether any test ran. Keep selection and deferral reasons in the
+caller. A reused receipt should name the original run and candidate.
+
 Reviewed and deliberately left without an activation output:
 
 - `migration-run-gate-reusable`: every run applies all migrations to a

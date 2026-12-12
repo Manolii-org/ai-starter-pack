@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.1.0] — pending qualification
+
+### Added
+
+- Shared skills for retry-safe writes and evaluation of AI product changes.
+- Autonomous external-system testing contracts, maturity validation, reusable readiness workflow, synthetic conformance fixtures and adoption skill.
+- `templates/coderabbit/`: standard CodeRabbit opt-in profile for organization defaults and repositories without a PR-assessment judge (label `coderabbit-review`, no incremental re-reviews, no draft reviews).
+
+### Fixed
+
+- Codex subscription automation no longer reports `blocked_quota` for every run when an account with a credit balance returns `spendControlReached: null` (documented as unavailable). A capacity refusal now names its condition in the result and assessment comment.
+
+### Improved
+
+- Release verification for TestFlight processing, tester distribution and
+  device acceptance.
+- Browser QA, staged cutovers, verification of unattended outcomes, and
+  analysis of CI cost and automation value.
+- Autonomous external-testing readiness validation now fails closed on recursive
+  YAML, ambiguous same-time evidence, future evidence, duplicate matrix cells,
+  cross-product matrices, stale product revisions, and incomplete synthetic
+  meeting attendance.
+
 ## [2.0.0] — pending qualification
 
 ### Fixed

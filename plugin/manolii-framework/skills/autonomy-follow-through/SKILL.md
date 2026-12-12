@@ -1,7 +1,7 @@
 ---
 name: autonomy-follow-through
-version: 1.1.10
-description: "Shared termination + escalation loop for routine-native autonomy and /watch-pr. Stops on done/blocked_on_human/blocked_on_infra/superseded/gave_up; merges when safe."
+version: 1.2.0
+description: "Continue an owned PR or unattended run through a verified outcome. Use for stale review, partial provider reads, uncertain completion, recovery, or /watch-pr."
 type: skill
 model: sonnet
 data_sensitivity: internal
@@ -73,6 +73,14 @@ Use for an existing scheduled or event-driven owner after a stale wake, missing 
 3. Check existing claims or delivery receipts before dispatch. Deduplicate on the owner's existing stable input/run key. An incomplete read or uncertain acknowledgement calls for bounded readback of the exact key. Preserve the claim and hold dependent mutations until reconciled.
 4. Classify remaining work as runnable, waiting on a named event, blocked on infrastructure, or awaiting a specific human decision. Continue independent runnable work. Honor shared incidents and provider backoff. A transient boot or registration delay uses the existing bounded readiness reader. Reserve new attempts for materially changed inputs or a qualified retry.
 5. Retain owner, exact input, pending commitments, unblock condition and the latest verified outcome in the existing checkpoint. Record delivery, admitted execution and verified effect separately. Use the existing receipt and yield schema. Quiet no-change wakes do not spend repair budget. Once terminal outcomes and requested follow-up are verified, retire the existing monitor through its owning controls.
+
+### Verify reported outcomes
+
+- Bind PR checks and reviews to the live repository, PR, head and relevant base. Bind scheduled results to their source, run and attempt. Read the authoritative outcome for the claimed effect before closing work or issuing another mutation.
+- Preserve valid results from independent scopes when a page, repository or provider read is incomplete. Record missing scope as unknown and retain the existing claim. Under shared throttling, honor retry timing and the existing budget so a failed batch cannot crowd out other owners.
+- Distinguish a delivered notification, a successful run, an accepted review and a verified effect. Use the owner's existing receipt and review verifier to resolve discrepancies.
+
+[GitHub check runs](https://docs.github.com/en/rest/checks/runs) · [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 
 ## Examples
 

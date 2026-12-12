@@ -247,9 +247,9 @@ def build_hooks_config() -> dict:
         '_GT="$(cd "$_R" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)"; '
         'if [ "$_GT" != "$_RP" ] && { { [ -n "$_HP" ] && [ "$_RP" = "$_HP" ]; } || _mp "$_R"; }; then '
         'echo "[manolii-hook] no repository root resolved (would run in the home '
-        'directory or a multi-repo parent) — skipping to avoid writing .ai/ state '
+        'directory or a multi-repo parent) — skipping repository-local work to avoid writing .ai/ state '
         'outside a repo" >&2; '
-        'exit 0; fi; '
+        'false; else '
         # `cd` alone is NOT sufficient (Codex #71, second P1). Several bundled
         # entrypoints read CLAUDE_PROJECT_DIR directly and fall back to their OWN
         # __file__ location, not cwd — hooks/post-tool.py:50, hooks/pre-compact.sh:14,
@@ -257,11 +257,11 @@ def build_hooks_config() -> dict:
         # after `cd $CLAUDE_PROJECT_DIR`). Left unset, those three resolve their state
         # root to the PLUGIN INSTALL TREE. Exporting the resolved root fixes all of
         # them at once and keeps cwd and the variable in agreement.
-        'CLAUDE_PROJECT_DIR="$_R"; export CLAUDE_PROJECT_DIR; cd "$_R"'
+        'CLAUDE_PROJECT_DIR="$_R"; export CLAUDE_PROJECT_DIR; cd "$_R"; fi'
     )
 
-    def cmd(c: str, timeout: int) -> dict:
-        """Wrap one hook command so it runs only after the root probe succeeds."""
+    def cmd(c: str, timeout: int, *, on_unresolved: str = ":") -> dict:
+        """Keep the repository payload behind the root probe."""
         # `( … )` around the payload is load-bearing (CodeRabbit #71, Major). `&&`
         # binds only to the FIRST segment of `c`; several commands are compound. The
         # Stop self-check is `python3 … && python3 …; _rc=$?; mkdir -p .ai/memory; echo
@@ -273,7 +273,7 @@ def build_hooks_config() -> dict:
         # the payload behind the probe's success.
         return {
             "type": "command",
-            "command": f"{CWD_PROBE} && ( {c} )",
+            "command": f"if {CWD_PROBE}; then ( {c} ); else ( {on_unresolved} ); fi",
             "timeout": timeout,
         }
 
@@ -288,10 +288,11 @@ def build_hooks_config() -> dict:
         '>> .ai/memory/eval-failures.jsonl'
     )
 
+    pre_tool = f'python3 "{P}/scripts/pre-tool-use.py"'
     return {
         "hooks": {
             "PreToolUse":   [
-                {"hooks": [cmd(f'python3 "{P}/scripts/pre-tool-use.py"', 5)]},
+                {"hooks": [cmd(pre_tool, 5, on_unresolved=f'unset CLAUDE_PROJECT_DIR; {pre_tool} --without-project')]},
                 # Finalise gate: affected agent checks at the push / PR seam.
                 {"matcher": "Bash|mcp__.*__create_pull_request",
                  "hooks": [cmd(f'sh "{P}/scripts/qa/finalise-gate.sh" claude', 1200)]},

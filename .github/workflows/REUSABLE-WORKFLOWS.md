@@ -184,13 +184,14 @@ table.
 
 | Workflow | Inputs (`name=default: type`; type shown when not string; `(req)` = required) | Secrets | Outputs |
 |----------|--------|---------|---------|
+| **autonomous-testing-readiness-reusable** | `declarations_path` (req), `pack_ref` (req), `require_state=designed`, `release_evidence_max_age_hours=24: number`, `product_revision=''`, `runs_on=ubuntu-latest`, `python_version=3.12` | none | `report` |
 | **backup-kernel-validate-reusable** | `manifest_path` (req), `pack_ref=''` | none | none |
 | **ci-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `package_manager=npm`, `pnpm_version=''`, `install_command=''`, `lint_command=npx eslint .`, `typecheck_command=npx tsc --noEmit`, `test_command=npm test -- --coverage`, `test_timeout_minutes=15: number`, `build_command=npm run build`, `build_timeout_minutes=15: number`, `audit_command=''`, `skip_lint=false: boolean`, `skip_typecheck=false: boolean`, `skip_test=false: boolean`, `skip_build=false: boolean`, `skip_security_audit=false: boolean` | none | none |
 | **claude-md-contract-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `require_contract=false: boolean` | none | none |
 | **codex-automation-request-reusable** | none | none | none |
 | **codex-automation-worker-reusable** | `pack_sha` (req), `policy_path=.github/codex-automation.json`, `enabled: boolean` (req), `publish=false: boolean` | `CODEX_AUTOMATION_DOPPLER_TOKEN` (req), `CODEX_AUTOMATION_PUBLISH_TOKEN` | none |
 | **coverage-ratchet-reusable** | `runs_on=ubuntu-latest`, `node_version=''`, `python_version=''`, `setup_command=''`, `install_command=npm ci`, `coverage_command` (req), `metric_command` (req), `baseline_file=.ci/coverage-baseline.txt`, `mode=enforce`, `require_baseline=false: boolean`, `fail_on_inert=false: boolean`, `auto_commit_baseline=false: boolean`, `cache_path=''`, `cache_key=''`, `timeout_minutes=30: number`, `job_timeout_minutes=65: number` | `GH_PAT` | `activation` |
-| **e2e-playwright-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `workdir=.`, `install_command=npm ci`, `build_command=''`, `browsers=chromium`, `playwright_args_json=[]`, `test_env=''`, `artifact_name=''`, `artifact_paths=playwright-report/\ntest-results/\ne2e-artifacts/`, `retention_days=14: number`, `timeout_minutes=30: number`, `job_timeout_minutes=90: number`, `pack_ref=v1`, `classify_results=test-results/`, `fail_on_inert=false: boolean` | `E2E_TEST_USER_EMAIL`, `E2E_TEST_USER_PASSWORD`, `VERCEL_BYPASS_SECRET` | `activation`, `test_failure_class`, `autofix_eligible`, `retryable` |
+| **e2e-playwright-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `workdir=.`, `install_command=npm ci`, `build_command=''`, `browsers=chromium`, `playwright_args_json=[]`, `test_env=''`, `artifact_name=''`, `artifact_paths=playwright-report/\ntest-results/\ne2e-artifacts/`, `retention_days=14: number`, `timeout_minutes=30: number`, `job_timeout_minutes=90: number`, `pack_ref=v1`, `classify_results=test-results/`, `fail_on_inert=false: boolean`, `journey_evidence_mode=off`, `expected_journeys=[]` | `E2E_TEST_USER_EMAIL`, `E2E_TEST_USER_PASSWORD`, `VERCEL_BYPASS_SECRET` | `journeys_verified`, `activation`, `test_failure_class`, `autofix_eligible`, `retryable` |
 | **email-quality-reusable** | `pack_ref` (req), `profile_path=config/email-quality.json`, `sender_path` (req) | `UNSPAM_API_TOKEN` (req), `SENDER_TOKEN` | none |
 | **fast-tier-reusable** | `gates` (req), `budget_minutes=5: number`, `job_timeout_minutes=15: number`, `runs_on=ubuntu-latest`, `max_parallel=10: number`, `checkout_fetch_depth=0: number` | none | `verdict`, `breakdown` |
 | **integration-admission-reusable** | `config_path=config/integration-admission.json`, `base_sha` (req), `head_sha` (req), `installation_id` (req), `accepted_producer` (req), `pack_ref=v1`, `evidence_bundle_json=[]`, `runs_on=ubuntu-latest`, `shadow=true: boolean`, `timeout_minutes=15: number` | none | `plan`, `verdict` |
@@ -887,6 +888,26 @@ failures. Credentials travel via `secrets:` (GitHub forbids the secrets
 context inside `with:`); `test_env` carries NON-secret env only.
 `artifact_paths` are relative to `workdir`. Full input list in the file
 header.
+
+To verify named journeys in the same run, set `journey_evidence_mode: advisory`
+and supply `expected_journeys`, for example
+`[{"project":"smoke","file":"login.spec.ts","title":"Sign in"}]`.
+Selectors match exact report fields. Use an empty project name for Playwright's
+unnamed default project. A selector with a title must match exactly one test.
+A project or file selector requires at least one passing test in that scope.
+
+Include the built-in JSON reporter alongside the current reporters, for
+example `--reporter=html,github,json`, and set `pack_ref` to the workflow's
+commit SHA. In this mode the workflow assigns a private
+`PLAYWRIGHT_JSON_OUTPUT_FILE` for the current invocation. Use the default
+JSON reporter output options so it honors that path. The raw report is
+removed before artifact upload.
+
+Once qualified, switch to `journey_evidence_mode: required` to fail when the
+`journeys_verified` output would be false. This verification supplements the
+Playwright exit status. For product-owned workflows,
+`verify-playwright-journeys` can read one or more explicitly supplied reports
+from the current job without starting another browser.
 
 Failure classification (v1.20.0+, advisory): every run ends with a
 `test_failure_class` — `none`, `product`, `test-defect`, `environment`,

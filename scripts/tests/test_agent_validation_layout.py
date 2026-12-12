@@ -40,6 +40,8 @@ def commit(root, message="fixture"):
 def snapshot(root):
     result = {}
     for path in root.rglob("*"):
+        if str(path.relative_to(root)) == ".git/objects/maintenance.lock":
+            continue
         if path.is_symlink():
             result[str(path.relative_to(root))] = ("link", path.lstat().st_mode, os.readlink(path))
         elif path.is_file():
@@ -113,6 +115,15 @@ def imported(source):
     spec.loader.exec_module(module)
     module.SOURCE = source
     return module
+
+
+def test_recovery_journal_state_rejects_hardlinked_file(tmp_path):
+    module = imported(ROOT)
+    journal = tmp_path / "layout-recovery.json"
+    journal.write_text("{}")
+    os.link(journal, tmp_path / "layout-recovery-alias.json")
+    with pytest.raises(ValueError, match="single-link"):
+        module.state(journal, max_bytes=1024, single_link=True)
 
 
 def test_local_git_reads_refuse_network_protocols(tmp_path, monkeypatch):
@@ -212,6 +223,74 @@ def test_legacy_install_rechecks_approved_branch_before_writes(producers, consum
     assert snapshot(consumer) == before
 
 
+def test_legacy_install_rechecks_approved_head_before_writes(producers, consumer, monkeypatch, capsys):
+    module = imported(producers["source"][0])
+    (consumer / ".claude/skills").unlink()
+    original = module.require_task_branch
+
+    def advance_head(*args):
+        branch = original(*args)
+        git(consumer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "Advance owner head")
+        return branch
+
+    monkeypatch.setattr(module, "require_task_branch", advance_head)
+    before = {path: state for path, state in snapshot(consumer).items() if not path.startswith(".git/")}
+    assert module.main(["--repo-root", str(consumer)]) == 2
+    assert "task HEAD changed during installation" in capsys.readouterr().err
+    assert {path: state for path, state in snapshot(consumer).items() if not path.startswith(".git/")} == before
+
+
+def test_explicit_layout_loads_scope_runner_from_commit(producers, consumer, monkeypatch, capsys):
+    source, _ = producers["source"]
+    module = imported(source)
+    path = source / "scripts/agent-check.py"
+    committed = path.read_bytes()
+    path.write_bytes(committed + b"\n# Local draft annotation\n")
+    original = module.load_module
+    observed = []
+
+    def observe(name, path, data=None):
+        if name == "agent_check_scope":
+            observed.append(data)
+        return original(name, path, data)
+
+    monkeypatch.setattr(module, "load_module", observe)
+    try:
+        assert module.main(["--repo-root", str(consumer), "--layout", LAYOUT_NAME, "--check"]) == 2
+    finally:
+        path.write_bytes(committed)
+    assert observed == [committed]
+    assert "source differs from its immutable commit: scripts/agent-check.py" in capsys.readouterr().err
+
+
+def test_explicit_layout_refuses_a_source_commit_changed_after_scope_probe(
+        producers, consumer, tmp_path, monkeypatch, capsys):
+    source = tmp_path / "separate-producer"
+    shutil.copytree(producers["source"][0], source)
+    module = imported(source)
+    original = module.load_module
+
+    def switch_after_probe(name, path, data=None):
+        loaded = original(name, path, data)
+        if name == "agent_check_scope":
+            probe = loaded.require_source_scope
+
+            def observe_then_switch(root):
+                probe(root)
+                (source / "docs/agent-validation.md").write_text("Another documented revision.\n")
+                commit(source, "Advance producer during scope probe")
+
+            loaded.require_source_scope = observe_then_switch
+        return loaded
+
+    monkeypatch.setattr(module, "load_module", switch_after_probe)
+    before = snapshot(consumer)
+    assert module.main(["--repo-root", str(consumer), "--layout", LAYOUT_NAME, "--check"]) == 2
+    assert "source commit changed after the scope probe" in capsys.readouterr().err
+    assert snapshot(consumer) == before
+
+
 def test_module_loader_uses_snapshot_even_with_valid_disk_bytecode(tmp_path):
     module = imported(ROOT)
     path = tmp_path / "bundled.py"
@@ -297,6 +376,27 @@ def test_absolute_layout_under_ambient_alias_uses_selected_owner(producers, cons
     assert set(receipt["files"]) == set(NAMES)
     assert (consumer / ".github/skills/agent-validation/SKILL.md").is_file()
     assert alias.is_symlink()
+
+
+def test_explicit_install_defers_to_receipt_owner_then_revokes_old_evidence(producers, consumer):
+    source, _ = producers["source"]
+    module = imported(source)
+    runner = module.load_module("receipt_fixture_runner", source / "scripts/agent-check.py")
+    receipt = consumer / runner.STATE / "receipt.json"
+    receipt.parent.mkdir()
+    receipt.write_text('{"outcome":"passed"}')
+    before = snapshot(consumer)
+
+    with runner.checkout_validation_lock(consumer):
+        blocked = invoke(source, consumer)
+        assert blocked.returncode == 2, blocked.stderr
+        assert "another validation or installation owns this checkout" in blocked.stderr
+    assert snapshot(consumer) == before
+
+    applied = invoke(source, consumer)
+    assert applied.returncode == 0, applied.stderr
+    assert not receipt.exists()
+    assert json.loads((consumer / RECOVERY).read_text())["status"] == "complete"
 
 
 @pytest.mark.parametrize("kind", ["source", "plugin", "registry"])
@@ -451,6 +551,36 @@ def test_partial_batch_keeps_recovery_and_never_restores_over_writer(producers, 
     assert "scripts/agent-check.py" in journal["before"]
     assert "AGENT-VALIDATION-RECOVERY" in capsys.readouterr().err
     assert invoke(producers["source"][0], consumer, "--check").returncode == 2
+
+
+def test_check_snapshots_recovery_journal_before_completion_gate(producers, consumer, monkeypatch):
+    module = imported(producers["source"][0])
+    events = []
+    original_loader = module.load_module
+
+    def observing_loader(name, path, data=None):
+        loaded = original_loader(name, path, data)
+        if name == "agent_check_scope":
+            original_gate = loaded.require_completed_layout_install
+
+            def gate(root):
+                events.append("gate")
+                return original_gate(root)
+
+            loaded.require_completed_layout_install = gate
+        return loaded
+
+    original_regular_path = module.OutputPlan.regular_path
+
+    def observing_regular_path(plan, path, *args, **kwargs):
+        if path == consumer / RECOVERY:
+            events.append("snapshot")
+        return original_regular_path(plan, path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "load_module", observing_loader)
+    monkeypatch.setattr(module.OutputPlan, "regular_path", observing_regular_path)
+    assert module.main(["--repo-root", str(consumer), "--layout", LAYOUT_NAME, "--check"]) in (0, 1)
+    assert events.index("snapshot") < events.index("gate")
 
 
 @pytest.mark.parametrize("field", ["extra", "hash", "mapping", "source", "alias", "layout-digest"])
@@ -911,7 +1041,8 @@ def test_gitless_initial_source_is_not_given_an_invented_origin(producers, consu
     assert snapshot(consumer) == before
 
 
-def test_regular_default_retains_portable_replacement(producers, consumer, monkeypatch):
+@pytest.mark.parametrize("windows", [False, True])
+def test_regular_default_retains_portable_replacement(producers, consumer, monkeypatch, windows):
     module = imported(producers["source"][0])
     monkeypatch.setattr(module, "DIRFD_ATOMIC", False)
     before = snapshot(consumer)
@@ -921,6 +1052,12 @@ def test_regular_default_retains_portable_replacement(producers, consumer, monke
         path = consumer / rel
         path.unlink()
         path.mkdir()
+    if windows:
+        def unexpected_fchmod(*args):
+            pytest.fail("Windows must close the original descriptor before replacement")
+
+        monkeypatch.setattr(module.sys, "platform", "win32")
+        monkeypatch.setattr(module.os, "fchmod", unexpected_fchmod, raising=False)
     assert module.main(["--repo-root", str(consumer)]) == 0
     assert module.main(["--repo-root", str(consumer), "--check"]) == 0
     assert not (consumer / RECOVERY).exists()

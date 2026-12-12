@@ -30,8 +30,10 @@ pass. Run draft-skipped lanes on `ready_for_review`; honor owner feature/release
 Local receipts are reusable only for matching inputs, commands and tools;
 they grant no merge or protected-path authority. Run any additional owning
 preflight/review gate. Classify recurring infrastructure failures separately
-from source defects; use one owning incident and bounded recovery rather
-than repeated code pushes. The originating task owns the PR through review and
+from source defects. Fix CI or tooling you can change (workflows, scripts,
+retries, timeouts, caches) in a scoped infrastructure change through the normal
+review and merge gates, instead of re-pushing product code; escalate only what
+needs access you lack. The originating task owns the PR through review and
 merge. A qualified wake re-reads the current head and collects failed checks and
 unresolved findings once. Batch the repair locally, then validate and publish
 that head once. If a handoff is necessary, require an accepted continuation
@@ -72,6 +74,18 @@ bounded repeated observations, not an atomic filesystem snapshot: concurrent
 writes that occur after an observation or fully reverse between observations
 cannot be ruled out. Observable changes fail closed.
 
+Execution and explicit-layout installation take an advisory lock on the local
+checkout directory. An overlapping invocation holds before it can replace or
+remove another run's receipt. Separate worktrees continue independently.
+Planning remains read-only. Cached and fresh passes both require any local
+recovery journal to be complete when the receipt is published.
+
+The explicit-layout installer and validator share a 32 MiB recovery journal
+limit. The installer checks the largest possible journal before replacing any
+managed files. Keep an older oversized journal private and have the checkout
+owner verify its status and installed file state before archiving a completed
+record. Keep prepared records in place until the owner reconciles the install.
+
 Install only on an isolated task branch. The installer preserves the owner's
 integration `base` and optional `protected_branches`, including the current
 recipe when a replacement is supplied. Policy sync keeps every previously
@@ -83,7 +97,7 @@ This block is generated from `docs/agent-validation.md` by
 <!-- agent-validation:end -->
 
 <!-- ai-starter-pack:development-policy:begin -->
-<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.2; sha256 86f31e6b7915c0d7b72af5b7d1c6a219f89ceaaafebfe7dac4d6787b6d4b85d2. -->
+<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.3; sha256 f48398988f0db87dcb90b9b2a586cea11e13b941748ca83541e0fc903f28e7c1. -->
 
 # Adaptable development and design fidelity
 
@@ -99,9 +113,9 @@ Preserve stable identifiers, existing defaults, configuration precedence, stored
 
 Prefer small, understandable boundaries. Introduce packages, generic engines or infrastructure when concrete reuse and lifecycle needs justify them.
 
-For design handoffs, new features and substantial redesigns, first read `.claude/skills/design-feature-adoption/SKILL.md`: reconcile current approved intent, map requirements to the real application, identify shared versus variable behaviour, and verify visual fidelity and complete functionality.
+For design handoffs, new features and substantial redesigns, read the installed `design-feature-adoption` skill first. Reconcile approved intent, map real dependencies, identify shared versus variable behaviour, and verify visual fidelity and functionality.
 
-For existing-app refactoring, first read `.claude/skills/compatibility-improvement/SKILL.md`: establish the current baseline, map affected consumers, make small reversible changes and prove preservation of relevant journeys, outputs and in-flight work.
+For existing-app refactoring or staged cutovers, including retiring old paths, read the installed `compatibility-improvement` skill first. Establish the baseline, map affected consumers and verify that journeys, outputs and in-flight work remain compatible.
 
 For material changes to shared boundaries, exercise one representative variation with proportionate existing tooling. Briefly record customisation locations, evidence, limitations and deferred work. Proceed through the authorised stage using the repository's current release rules.
 

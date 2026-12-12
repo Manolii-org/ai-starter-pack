@@ -62,6 +62,24 @@ def test_specialist_wire_refusal_is_durable_missing_coverage(monkeypatch, tmp_pa
     assert json.loads((tmp_path / 'scope-adherence.json').read_text())['skipped'] == 'unsafe_review_input'
 
 
+def test_specialist_wire_admits_exact_environment_reference_diff_only(monkeypatch, tmp_path):
+    module = load('run-specialists.py')
+    monkeypatch.setattr(module, '_load_skill', lambda _: ({'model': 'sonnet'}, 'Review'))
+    calls = []
+    def transport(request, **_):
+        calls.append(json.loads(request.data))
+        return io.BytesIO(json.dumps({'content': [{'type': 'text', 'text': '{"source":"scope-adherence","findings":[]}'}],
+                                      'stop_reason': 'end_turn'}).encode())
+    monkeypatch.setattr(module, '_urlopen_https', transport)
+    safe = 'diff --git a/x.mjs b/x.mjs\n@@\n+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    _, error = module._invoke_skill('scope-adherence', safe, tmp_path)
+    assert error is None and len(calls) == 1
+    unsafe = safe.replace('process.env.SUPABASE_SECRET_KEY', 'process.env.SUPABASE_SECRET_KEY || "literal-fallback"')
+    with pytest.raises(ValueError, match='unsafe_review_input'):
+        module._call_api('Review', unsafe, 'sonnet', 800)
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize('model,allowed', [('haiku', False), ('sonnet', True)])
 @pytest.mark.parametrize('kind', ['broad', 'specialist'])
 def test_actual_protected_http_route_uses_declared_ceiling(monkeypatch, tmp_path, model, allowed, kind):
@@ -133,6 +151,51 @@ def test_existing_source_proof_survives_known_json_and_fences_without_new_infere
     assert policy.admit_review_wire(wire, proved_value=body) == wire
     with pytest.raises(policy.ReviewInputError, match='unsafe_review_input'):
         policy.admit_review_wire(wire)  # JSON/model fields alone convey no proof.
+
+
+def test_strict_reference_diff_proof_survives_json_wire_projection():
+    judge, policy = load('run-judge.py'), load('lib/agent_capabilities.py')
+    diff = 'diff --git a/x.mjs b/x.mjs\n@@\n+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    assert judge._reference_assignment_spans(diff)  # Recognizer self-proof survives serialization.
+    encoded = judge._review_json({'untrusted_diff': diff}, escape_angles=True)
+    message = judge._join_review_text('Fixed fence\n', encoded, '\nEnd fence')
+    body = {'system': 'Review', 'messages': [{'role': 'user', 'content': message}]}
+    wire = json.dumps(body).encode()
+    assert policy.admit_review_wire(wire, proved_value=body) == wire
+
+    unsafe = diff.replace('process.env.SUPABASE_SECRET_KEY', 'process.env.SUPABASE_SECRET_KEY || "literal-fallback"')
+    assert judge._reference_assignment_spans(unsafe) == []  # Recognizer refuses literal fallback, not just the generic regex.
+    encoded = judge._review_json({'untrusted_diff': unsafe}, escape_angles=True)
+    message = judge._join_review_text('Fixed fence\n', encoded, '\nEnd fence')
+    body = {'system': 'Review', 'messages': [{'role': 'user', 'content': message}]}
+    wire = json.dumps(body).encode()
+    with pytest.raises(policy.ReviewInputError, match='unsafe_review_input'):
+        policy.admit_review_wire(wire, proved_value=body)
+
+    # Boundary: an os.getenv reference without a `;` terminator is not admitted by the
+    # line-oriented recognizer, so it falls back to the generic credential heuristic.
+    nosemi = 'diff --git a/x.py b/x.py\n@@\n+secret = os.getenv("SUPABASE_SECRET_KEY")\n'
+    assert judge._reference_assignment_spans(nosemi) == []  # Missing terminator forces refusal.
+
+
+def test_reference_json_projection_encodes_source_segments_once(monkeypatch):
+    judge = load('run-judge.py')
+    line = '+const secret = process.env.SUPABASE_SECRET_KEY;\n'
+    diff = 'diff --git a/x.mjs b/x.mjs\n@@\n' + line * 2000
+    assert len(judge._reference_assignment_spans(diff)) == 2000
+    measured = []
+    real_dumps = json.dumps
+
+    def counting_dumps(value, **kwargs):
+        if isinstance(value, str):
+            measured.append(len(value))
+        return real_dumps(value, **kwargs)
+
+    monkeypatch.setattr(judge.json, 'dumps', counting_dumps)
+    encoded = judge._review_json(diff, escape_angles=True)
+    assert json.loads(encoded) == diff
+    assert len(measured) == 2001
+    assert sum(measured) <= 2 * len(diff)
 
 
 @pytest.mark.parametrize('kind', ['substitution', 'duplicate', 'malformed_span', 'catalog', 'model_claim'])

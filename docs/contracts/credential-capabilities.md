@@ -132,8 +132,26 @@ HTTP reviewers enforce the selected route's declared data clearance before
 dispatch. The complete serialized review body is screened by the existing
 catalog and credential-assignment policy. Existing locally proved source
 identifier spans survive known JSON/fence encoding only when the frozen body
-matches the outgoing bytes exactly; catalog matches and unproved diff text
-remain strict. Refusal is unavailable remote coverage, never a clean review.
+matches the outgoing bytes exactly. Complete one-line semicolon-terminated
+Python/JavaScript environment-reference assignments are self-proving only when
+their strict shape uses conventional uppercase environment-variable names and
+contains no literal value, literal fallback, concatenation, comment,
+continuation, or trailing statement; only the target identifier is exempt from
+the generic assignment heuristic. Fallbacks composed solely of further
+environment references, such as `process.env.API_KEY ?? process.env.BACKUP_KEY`
+or `os.environ.get("API_KEY") or os.environ.get("BACKUP_KEY")`, remain
+recognised rather than rejected. Unterminated raw lines remain refused because
+line-oriented evidence cannot prove that an enclosing expression or automatic
+semicolon insertion does not continue the assignment on the next line. Complete
+tracked Python source may still be proved by the existing AST/source binding.
+Catalog matches and every other unproved diff text remain strict. Judge's
+complete-source-file evidence screen is file-wide: one non-exempt assignment
+anywhere in a file refuses that file's complete serialized review input, so
+unrelated windows from that file must not be adjudicated as safely admitted
+source evidence. Specialist diff-window review is narrower: it screens the
+actual serialized diff window, so a safe window can remain admissible even
+when unsafe text exists elsewhere in the same file. Either refusal is
+unavailable remote coverage, never a clean review.
 
 Classifier, specialist, broad-agent and Judge calls default to the owner's
 configured HTTPS review router (`SECURITY_REVIEW_MODE=governed`). A Messages
