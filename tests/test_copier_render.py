@@ -1209,30 +1209,27 @@ def test_executor_pack_recipe_renders_without_linux_consumer_dependencies():
     environment.filters["from_json"] = json.loads
     template = environment.get_template("config/agent-checks.json.jinja")
     owner = json.loads((ROOT / "config/agent-checks.json").read_text())
+    owner_checks = {check["id"]: check for check in owner["checks"]}
+    portable_ids = {"agent-validation-contract", "shared-python-types"}
+    assert owner_checks.keys() == PACK_ONLY_CHECK_IDS | portable_ids
+    assert len(owner_checks) == len(owner["checks"])
+    executor_check = owner_checks["agent-validation-contract"]
     command = ["python3", "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_source_executor.py", "-v"]
-    assert command in owner["checks"][0]["commands"]
-    assert owner["checks"][0]["tools"] == ["python", "git", "bwrap", "cc"]
+    assert command in executor_check["commands"]
+    assert executor_check["tools"] == ["python", "git", "bwrap", "cc"]
     # Fingerprint the actual fixed binaries used by the reviewed executor/tests,
     # rather than a same-named executable earlier on an unrelated PATH.
     runner = runpy.run_path(str(ROOT / "scripts/agent-check.py"))
     assert runner["TOOLS"]["bwrap"] == ["/usr/bin/bwrap", "--version"]
     assert runner["TOOLS"]["cc"] == ["/usr/bin/cc", "--version"]
-    # 11 accepted owner checks plus this train's pack-only subscription contract.
-    assert len(owner["checks"]) == 12
-    assert "subscription-automation-text-contract" in {check["id"] for check in owner["checks"]}
-    assert {"installer-layout-contract", "native-owner-recipe-contract", "source-qualification-contract"} <= {
-        check["id"] for check in owner["checks"]
-    }
     assert len(owner["environments"]) == 3
     for base in ("origin/trunk", "master"):
         rendered = json.loads(template.render(agent_validation_base=base))
         assert rendered["base"] == base
-        assert {"installer-layout-contract", "native-owner-recipe-contract", "source-qualification-contract"}.isdisjoint(
-            check["id"] for check in rendered["checks"]
-        )
+        rendered_checks = {check["id"]: check for check in rendered["checks"]}
+        assert rendered_checks.keys() == portable_ids
         assert "release-contract-python" not in {e["id"] for e in rendered["environments"]}
-        portable = rendered["checks"][0]
-        assert portable["id"] == "agent-validation-contract"
+        portable = rendered_checks["agent-validation-contract"]
         assert portable["tools"] == ["python", "git"]
         assert portable["commands"] == [
             ["python3", "scripts/sync-agent-validation.py", "--check"],
