@@ -375,6 +375,7 @@ _exclude:
   - tests/test_native_owner_recipe.py
   # Release capability consumers use the portable action and their own product
   # qualification. These suites require the Pack-only registry/build machinery.
+  - scripts/tests/test_coordinated_release.py
   - scripts/tests/test_release_manifest.py
   - scripts/tests/test_release_admission_git.py
   - scripts/tests/test_release_vector.py

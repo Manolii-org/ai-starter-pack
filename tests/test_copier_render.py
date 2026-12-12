@@ -30,6 +30,20 @@ FEATURE_FLAGS = (
     "mesh_telemetry",
 )
 
+PACK_ONLY_CHECK_IDS = {
+    "coordinated-release-contract",
+    "release-manifest-contract",
+    "feature-controls",
+    "feature-controls-distribution",
+    "assessment-sast-failure-contract",
+    "subscription-automation-text-contract",
+    "registry-bootstrap-contract",
+    "source-qualification-contract",
+    "native-owner-recipe-contract",
+    "installer-layout-contract",
+    "watch-continuity-contract",
+}
+
 
 def render(dst, **data):
     """Render template to dst directory. Bool values as 'true'/'false' strings."""
@@ -425,6 +439,7 @@ def test_release_capability_distribution_boundary(default_render, branded_render
         for rel in paths:
             assert (rendered / rel).read_bytes() == (ROOT / rel).read_bytes()
         maintenance_paths = list((ROOT / "scripts/tests").glob("test_release_*.py"))
+        maintenance_paths.append(ROOT / "scripts/tests/test_coordinated_release.py")
         # Finalise-gate assertions are maintainer-only too: the portable
         # six-file installer does not ship that optional QA helper.
         assert ROOT / "scripts/tests/test_release_validation_gate.py" in maintenance_paths
@@ -440,7 +455,7 @@ def test_release_capability_distribution_boundary(default_render, branded_render
         for path in maintenance_paths:
             assert not (rendered / path.relative_to(ROOT)).exists()
         config = json.loads((rendered / "config/agent-checks.json").read_text())
-        assert all(c["id"] not in {"release-manifest-contract", "feature-controls", "feature-controls-distribution", "assessment-sast-failure-contract", "subscription-automation-text-contract", "registry-bootstrap-contract", "source-qualification-contract", "native-owner-recipe-contract", "installer-layout-contract", "watch-continuity-contract"} for c in config["checks"])
+        assert all(check["id"] not in PACK_ONLY_CHECK_IDS for check in config["checks"])
         assert all(e["id"] not in {"release-contract-python", "feature-controls-python"} for e in config["environments"])
         fixture = ROOT / "scripts/tests/fixtures/release-manifest.v1.json"
         release_id = json.loads(fixture.read_text())["release_id"]
@@ -567,7 +582,7 @@ def test_branded_attribution(branded_render, default_render):
 def test_agent_validation_base_uses_owner_ref(tmp_path, default_render, base_ref):
     """A real rendered CLI plans correctly with remote or local owner refs."""
     canonical = json.loads((ROOT / "config/agent-checks.json").read_text())
-    canonical["checks"] = [c for c in canonical["checks"] if c["id"] not in {"release-manifest-contract", "feature-controls", "feature-controls-distribution", "assessment-sast-failure-contract", "subscription-automation-text-contract", "registry-bootstrap-contract", "source-qualification-contract", "native-owner-recipe-contract", "installer-layout-contract", "watch-continuity-contract"}]
+    canonical["checks"] = [check for check in canonical["checks"] if check["id"] not in PACK_ONLY_CHECK_IDS]
     canonical["environments"] = [e for e in canonical["environments"] if e["id"] not in {"release-contract-python", "feature-controls-python"}]
     pack_only_paths = {"scripts/tests/test_source_scope_boundary.py", "scripts/tests/test_source_projection.py",
                        "scripts/lib/source_projection.py", "scripts/lib/source_executor.py",
@@ -1194,30 +1209,27 @@ def test_executor_pack_recipe_renders_without_linux_consumer_dependencies():
     environment.filters["from_json"] = json.loads
     template = environment.get_template("config/agent-checks.json.jinja")
     owner = json.loads((ROOT / "config/agent-checks.json").read_text())
+    owner_checks = {check["id"]: check for check in owner["checks"]}
+    portable_ids = {"agent-validation-contract", "shared-python-types"}
+    assert owner_checks.keys() == PACK_ONLY_CHECK_IDS | portable_ids
+    assert len(owner_checks) == len(owner["checks"])
+    executor_check = owner_checks["agent-validation-contract"]
     command = ["python3", "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_source_executor.py", "-v"]
-    assert command in owner["checks"][0]["commands"]
-    assert owner["checks"][0]["tools"] == ["python", "git", "bwrap", "cc"]
+    assert command in executor_check["commands"]
+    assert executor_check["tools"] == ["python", "git", "bwrap", "cc"]
     # Fingerprint the actual fixed binaries used by the reviewed executor/tests,
     # rather than a same-named executable earlier on an unrelated PATH.
     runner = runpy.run_path(str(ROOT / "scripts/agent-check.py"))
     assert runner["TOOLS"]["bwrap"] == ["/usr/bin/bwrap", "--version"]
     assert runner["TOOLS"]["cc"] == ["/usr/bin/cc", "--version"]
-    # 11 accepted owner checks plus this train's pack-only subscription contract.
-    assert len(owner["checks"]) == 12
-    assert "subscription-automation-text-contract" in {check["id"] for check in owner["checks"]}
-    assert {"installer-layout-contract", "native-owner-recipe-contract", "source-qualification-contract"} <= {
-        check["id"] for check in owner["checks"]
-    }
     assert len(owner["environments"]) == 3
     for base in ("origin/trunk", "master"):
         rendered = json.loads(template.render(agent_validation_base=base))
         assert rendered["base"] == base
-        assert {"installer-layout-contract", "native-owner-recipe-contract", "source-qualification-contract"}.isdisjoint(
-            check["id"] for check in rendered["checks"]
-        )
+        rendered_checks = {check["id"]: check for check in rendered["checks"]}
+        assert rendered_checks.keys() == portable_ids
         assert "release-contract-python" not in {e["id"] for e in rendered["environments"]}
-        portable = rendered["checks"][0]
-        assert portable["id"] == "agent-validation-contract"
+        portable = rendered_checks["agent-validation-contract"]
         assert portable["tools"] == ["python", "git"]
         assert portable["commands"] == [
             ["python3", "scripts/sync-agent-validation.py", "--check"],

@@ -206,6 +206,9 @@ jobs:
       - name: Review evidence regressions
         run: python3 -m pytest scripts/tests/test_review_evidence.py -q
 
+      - name: Coordinated release and installed-client regressions
+        run: python3 -m unittest discover -s scripts/tests -p test_coordinated_release.py -q
+
       - name: Fleet wake acceptance regressions
         run: python3 -m unittest discover -s scripts/tests -p test_fleet_wake_acceptance.py
 

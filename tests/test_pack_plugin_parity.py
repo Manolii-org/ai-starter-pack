@@ -103,6 +103,17 @@ def test_review_evidence_and_companion_ship_without_drift():
         assert (root / prefix / "skills/autonomy-follow-through/SKILL.md").read_bytes() == (root / ".claude/skills/autonomy-follow-through/SKILL.md").read_bytes()
 
 
+def test_release_guidance_and_contract_ship_together_without_drift():
+    for prefix in ("plugin/manolii-framework", "registry/platform/framework"):
+        for relative in (
+            "docs/agent-release-experience.md",
+            ".github/actions/qualify-coordinated-release/action.yml",
+            ".github/actions/qualify-coordinated-release/README.md",
+            ".github/actions/qualify-coordinated-release/validate.py",
+        ):
+            assert (ROOT / prefix / relative).read_bytes() == (ROOT / relative).read_bytes()
+
+
 def test_exact_release_subject_and_contract_are_present_in_each_distribution():
     for prefix in ("plugin/manolii-framework", "registry/platform/framework"):
         runtime = ROOT / prefix / "scripts/lib/release_subject.py"
