@@ -2,11 +2,36 @@
 """Regression coverage for the shortened triage-and-prd routing description."""
 
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / ".claude/skills/triage-and-prd/SKILL.md"
+
+GENERATED_COPIES = (
+    "plugin/manolii-framework/skills/triage-and-prd/SKILL.md",
+    "registry/platform/framework/skills/triage-and-prd/SKILL.md",
+)
+
+
+def _expects_generated_copies(root: Path) -> bool:
+    return any(
+        (root / marker).exists()
+        for marker in ("plugin", "registry", ".claude-plugin", ".devin-plugin")
+    )
+
+
+def _assert_generated_copies_match(root: Path) -> None:
+    if not _expects_generated_copies(root):
+        return
+    source = (root / ".claude/skills/triage-and-prd/SKILL.md").read_text(encoding="utf-8")
+    for rel in GENERATED_COPIES:
+        generated = root / rel
+        if not generated.is_file():
+            raise AssertionError(f"generated copy missing in source checkout: {rel}")
+        if generated.read_text(encoding="utf-8") != source:
+            raise AssertionError(f"generated copy drifted from source: {rel}")
 
 
 def _description(text: str) -> str:
@@ -39,12 +64,19 @@ class TestTriagePrdDescription(unittest.TestCase):
     def test_generated_copies_match_after_build(self):
         # This is a source consistency contract, not a substitute for running
         # build-plugin/build-registry in the change that edits the skill.
-        source = SOURCE.read_text(encoding="utf-8")
-        for rel in (
-            "plugin/manolii-framework/skills/triage-and-prd/SKILL.md",
-            "registry/platform/framework/skills/triage-and-prd/SKILL.md",
-        ):
-            self.assertEqual((ROOT / rel).read_text(encoding="utf-8"), source, rel)
+        # Generated artifacts are intentionally excluded from consumer renders,
+        # so this check is active only in the pack source checkout.
+        _assert_generated_copies_match(ROOT)
+
+    def test_source_checkout_requires_generated_copies(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / ".claude-plugin").mkdir()
+            skill = root / ".claude/skills/triage-and-prd/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("description: \"x\"\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "generated copy missing"):
+                _assert_generated_copies_match(root)
 
 
 if __name__ == "__main__":
