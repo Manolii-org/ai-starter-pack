@@ -15,14 +15,15 @@ GENERATED_COPIES = (
 )
 
 
-def _is_source_checkout(root: Path) -> bool:
-    return (root / "scripts/build-plugin.py").is_file() and (
-        root / "scripts/build-registry.py"
-    ).is_file()
+def _expects_generated_copies(root: Path) -> bool:
+    return any(
+        (root / marker).exists()
+        for marker in ("plugin", "registry", ".claude-plugin", ".devin-plugin")
+    )
 
 
 def _assert_generated_copies_match(root: Path) -> None:
-    if not _is_source_checkout(root):
+    if not _expects_generated_copies(root):
         return
     source = (root / ".claude/skills/triage-and-prd/SKILL.md").read_text(encoding="utf-8")
     for rel in GENERATED_COPIES:
@@ -70,9 +71,7 @@ class TestTriagePrdDescription(unittest.TestCase):
     def test_source_checkout_requires_generated_copies(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            (root / "scripts").mkdir()
-            (root / "scripts/build-plugin.py").write_text("", encoding="utf-8")
-            (root / "scripts/build-registry.py").write_text("", encoding="utf-8")
+            (root / ".claude-plugin").mkdir()
             skill = root / ".claude/skills/triage-and-prd/SKILL.md"
             skill.parent.mkdir(parents=True)
             skill.write_text("description: \"x\"\n", encoding="utf-8")
