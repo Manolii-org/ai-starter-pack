@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack hook coverage for metadata-only skill invocation telemetry."""
+"""Hook coverage for metadata-only skill invocation telemetry."""
 
 import hashlib
 import json
@@ -12,7 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin" / "manolii-framework"
-sys.path.insert(0, str(PLUGIN / "scripts"))
+RUNTIME_ROOT = PLUGIN if (PLUGIN / "scripts" / "skill_telemetry.py").is_file() else ROOT
+HOOKS_ROOT = RUNTIME_ROOT / "hooks" if RUNTIME_ROOT == PLUGIN else RUNTIME_ROOT / ".claude" / "hooks"
+sys.path.insert(0, str(RUNTIME_ROOT / "scripts"))
 
 import skill_telemetry
 
@@ -25,7 +27,7 @@ class PackSkillTelemetryTests(unittest.TestCase):
         self._old_env = os.environ.copy()
         os.environ.update({
             "CLAUDE_PROJECT_DIR": str(self.consumer),
-            "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
+            "CLAUDE_PLUGIN_ROOT": str(RUNTIME_ROOT),
             "MESH_TELEMETRY_DIR": str(self.telemetry),
             "MESH_SCOPE_ID": "project:test",
             "MESH_ENDPOINT": "",
@@ -44,10 +46,10 @@ class PackSkillTelemetryTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
-    def test_plugin_skill_artifact_gets_blob_version(self):
+    def test_skill_artifact_gets_blob_version(self):
         event = skill_telemetry.emit_invocation(
             repo_root=self.consumer,
-            skill="manolii-framework:adaptable-development",
+            skill="agent-validation",
             invoked_by="agent",
             provider="claude",
             session_id="direct-sess",
@@ -55,7 +57,7 @@ class PackSkillTelemetryTests(unittest.TestCase):
         )
         self.assertIsNotNone(event)
         row = self.rows("direct-sess")[0]
-        self.assertEqual(row["agent_name"], "skill:manolii-framework:adaptable-development")
+        self.assertEqual(row["agent_name"], "skill:agent-validation")
         self.assertEqual(row["detail"]["artifact_type"], "skill")
         self.assertRegex(row["detail"]["version_sha"], r"^[0-9a-f]{40}$")
 
@@ -67,7 +69,7 @@ class PackSkillTelemetryTests(unittest.TestCase):
             "tool_response": {"success": True},
         }
         proc = subprocess.run(
-            [sys.executable, str(PLUGIN / "hooks" / "post-tool.py")],
+            [sys.executable, str(HOOKS_ROOT / "post-tool.py")],
             input=json.dumps(payload),
             check=False,
             text=True,
@@ -86,7 +88,7 @@ class PackSkillTelemetryTests(unittest.TestCase):
     def test_user_prompt_hook_captures_typed_command_without_args(self):
         payload = {"session_id": "prompt-sess", "prompt": "/audit-diff secret arguments"}
         proc = subprocess.run(
-            [sys.executable, str(PLUGIN / "hooks" / "user-prompt.py")],
+            [sys.executable, str(HOOKS_ROOT / "user-prompt.py")],
             input=json.dumps(payload),
             check=False,
             text=True,
@@ -134,7 +136,7 @@ class PackSkillTelemetryTests(unittest.TestCase):
             "transcript_path": str(self.consumer / "missing-transcript.jsonl"),
         }
         proc = subprocess.run(
-            [sys.executable, str(PLUGIN / "scripts" / "classify-message.py")],
+            [sys.executable, str(RUNTIME_ROOT / "scripts" / "classify-message.py")],
             input=json.dumps(payload),
             check=False,
             text=True,
