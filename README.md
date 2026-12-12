@@ -3,6 +3,8 @@
 Canonical home for the AI Starter Pack: a [Copier](https://copier.readthedocs.io) template, Claude Code plugin marketplace, and reusable CI workflows for production-grade AI-assisted development.
 
 - **Render / update an instance:** `copier copy --vcs-ref=<release-commit-sha> gh:manolii-org/ai-starter-pack <dest>` then `copier update`.
+- **Install, upgrade, roll back:** [docs/install-upgrade-rollback.md](docs/install-upgrade-rollback.md) (one Copier command, pinned to the stable channel).
+- **Policies:** [compatibility and deprecation](docs/compatibility-policy.md) · [support boundaries](docs/support-boundaries.md) · [telemetry](docs/telemetry.md) · [platform connection](docs/platform-connection.md) · [security](SECURITY.md) · [contributing](CONTRIBUTING.md)
 - **Full pack docs:** [README-STARTER-PACK.md](./README-STARTER-PACK.md)
 - **License:** [Apache-2.0](./LICENSE) — free to deploy into your own and client environments.
 - **Native Muse subscription tasks:** [isolated executor and read-only smoke check](docs/muse-subscription.md), using only the consumer's own CLI credential.
