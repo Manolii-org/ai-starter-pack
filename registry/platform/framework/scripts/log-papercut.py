@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
@@ -27,7 +28,8 @@ LOCAL_SPILL = Path(".ai/papercuts.jsonl")
 
 SECRET_PATTERNS = [
     re.compile(r"(?i)(bearer|token|api[_-]?key|secret|password|credential)\s*[:=]\s*[^\s,;]+"),
-    re.compile(r"\bghp_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"(?i)\bbearer\s+[^\s,;]+"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
@@ -138,7 +140,7 @@ def post_mesh(endpoint: str, bearer: str, event: dict[str, Any]) -> tuple[bool, 
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- endpoint is the operator-configured mesh sink; never user input
             return 200 <= resp.status < 300, f"http-{resp.status}"
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+    except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
         return False, type(exc).__name__
 
 

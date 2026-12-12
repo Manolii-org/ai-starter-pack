@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for redacted fail-open papercut capture."""
 
+import http.client
 import importlib.util
 import json
 import sys
@@ -47,6 +48,42 @@ class TestLogPapercut(unittest.TestCase):
             detail = post.call_args.args[2]
             self.assertNotIn("credential=abc123", json.dumps(detail))
             self.assertNotIn("MESH_BEARER_AGENT", json.dumps(detail))
+
+    def test_redacts_space_bearer_and_github_token_prefixes(self):
+        suffix = "abcdefghij" * 3
+        text = " ".join([
+            "Authorization: Bearer opaque-example-value",
+            "ghs_" + suffix,
+            "gho_" + suffix,
+            "ghu_" + suffix,
+            "ghr_" + suffix,
+        ])
+        cleaned = log_papercut.clean_text(text, log_papercut.MAX_SUMMARY)
+        self.assertNotIn("opaque-example-value", cleaned)
+        for prefix in ("ghs_", "gho_", "ghu_", "ghr_"):
+            self.assertNotIn(prefix, cleaned)
+        self.assertGreaterEqual(cleaned.count("[redacted]"), 5)
+
+    def test_mesh_http_protocol_error_is_fail_open_after_local_write(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(
+                log_papercut.urllib.request,
+                "urlopen",
+                side_effect=http.client.BadStatusLine("malformed"),
+            ):
+                ok, status = log_papercut.post_mesh(
+                    "https://mesh.example.invalid",
+                    "runtime-secret",
+                    {"summary": "safe"},
+                )
+            self.assertFalse(ok)
+            self.assertEqual(status, "BadStatusLine")
+
+    def test_skill_command_uses_plugin_root_with_consumer_fallback(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        skill = (repo_root / ".claude/skills/log-papercut/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/log-papercut.py"', skill)
+        self.assertIn("consumer repository as the working directory", skill)
 
     def test_session_id_uses_canonical_claude_hook_variable(self):
         self.assertEqual(

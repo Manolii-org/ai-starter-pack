@@ -27,7 +27,7 @@ Use this when the session exposes a repeatable framework papercut: a correction 
 4. Run:
 
 ```bash
-python3 scripts/log-papercut.py \
+python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/log-papercut.py" \
   --category <category> \
   --surface <devin|claude|cursor|codex|openhands> \
   --summary '<one-sentence papercut>' \
@@ -36,6 +36,8 @@ python3 scripts/log-papercut.py \
 ```
 
    Add `--skill <name>` or `--command <name>` when the friction belongs to one. Add `--context '<short recovery note>'` only when it is non-sensitive and needed to reproduce or prioritise the issue.
+
+   Use the consumer repository as the working directory so `.ai/papercuts.jsonl` stays local to that repository. When the skill is loaded outside a plugin installation and `${CLAUDE_PLUGIN_ROOT}` is unset, the fallback expects the consumer/framework checkout to contain the shipped script at `scripts/log-papercut.py`.
 
 5. Treat a mesh failure as non-blocking. The script keeps a local redacted spill in `.ai/papercuts.jsonl` and exits successfully so the primary task continues.
 6. Reply with one line only: what was captured and whether it went to mesh or local spill. Do not paste the whole event.
