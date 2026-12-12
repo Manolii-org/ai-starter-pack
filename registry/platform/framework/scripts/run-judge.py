@@ -21,6 +21,7 @@ import importlib.util
 import json
 import logging
 import os
+import pathlib
 import re
 import sys
 import subprocess
@@ -75,6 +76,15 @@ _ANTHROPIC_API_VERSION = "2023-06-01"
 _ANTHROPIC_HOST = "api.anthropic.com"
 
 
+def _review_mode():
+    resolver = getattr(globals().get("_policy_module"), "review_mode", None)
+    if callable(resolver):
+        return resolver()
+    if os.environ.get("SECURITY_REVIEW_MODE", "governed") == "direct":
+        return "direct"
+    raise RouteAdmissionError("compatible governed review policy runtime missing")
+
+
 def _proxy_transport_key() -> str:
     """Credential for a non-Anthropic endpoint.
 
@@ -103,18 +113,13 @@ def _proxy_transport_key() -> str:
 
 
 def _endpoint(direct: bool = False) -> tuple[str, str, bool]:
-    """Resolve (api_key, url, proxied).
+    """Resolve the owner-selected review lane, never a vendor default.
 
-    Transport uses ANTHROPIC_API_KEY when calling Anthropic directly. When
-    LITELLM_PROXY_URL or ANTHROPIC_BASE_URL points at a non-Anthropic host the
-    request goes through that proxy with _proxy_transport_key().
-
-    direct=True forces the Anthropic endpoint regardless of proxy config —
-    used when adjudicating first_party findings (security review stays on a
-    first-party model per docs/us-oss-eligibility-matrix.md). Under a
-    configured proxy only ANTHROPIC_DIRECT_API_KEY authenticates there; the
-    LiteLLM credential in ANTHROPIC_API_KEY must never cross the boundary.
+    Legacy first-party metadata cannot override the governed default.
+    Explicit external/direct consumers retain their committed admission.
     """
+    if _review_mode() == "governed":
+        return _policy_module.governed_review_endpoint()
     base = (os.environ.get("LITELLM_PROXY_URL") or os.environ.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
     proxied = bool(base) and (urllib.parse.urlparse(base).hostname or "").lower().rstrip(".") != _ANTHROPIC_HOST
     if direct:
@@ -281,6 +286,159 @@ def _sensitive_evidence_path(name: str) -> bool:
 
 
 _CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd))(\s*(?::=|[:=])\s*)(['\"]?)[^\s'\"]{8,}\3")
+_ENV_NAME = r"[A-Z_][A-Z0-9_]*"
+_PY_ENV_REFERENCE = re.compile(
+    rf"(?:(?:os\.getenv|os\.environ\.get)\([ \t]*['\"]{_ENV_NAME}['\"][ \t]*\)"
+    rf"|os\.environ\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
+)
+_JS_ENV_REFERENCE = re.compile(
+    rf"(?:process\.env\.{_ENV_NAME}|process\.env\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
+)
+_JS_DECLARATION = re.compile(r"(?:(?:export[ \t]+)?(?:const|let|var)[ \t]+)")
+_LOWERCASE_ENV_NAME = r"[a-z][A-Za-z0-9_]*"
+_LOWERCASE_ENV_REFERENCE = (
+    rf"(?:(?:os\.getenv|os\.environ\.get)\(\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\)"
+    rf"|os\.environ\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\]"
+    rf"|process\.env\.{_LOWERCASE_ENV_NAME}"
+    rf"|process\.env\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\])"
+)
+# Identifier is bounded once with `+` so the regex engine cannot partition a
+# long run of identifier characters across the keyword at many boundaries
+# (which produced quadratic backtracking on inputs like
+# `"token".repeat(4000)`). The credential keyword membership is verified
+# separately against the captured `ident` group by
+# `_lowercase_assignment_identifier` after the match.
+_LOWERCASE_CREDENTIAL_KEYWORD = re.compile(r"(?i:api[_-]?key|secret|token|password|passwd)")
+_LOWERCASE_ENV_ASSIGNMENT = re.compile(
+    rf"\b(?P<ident>[A-Za-z0-9_]+)\s*(?::=|[:=])\s*(?:\(\s*)?{_LOWERCASE_ENV_REFERENCE}"
+)
+
+
+def _lowercase_assignment_identifier(name: str) -> bool:
+    return _LOWERCASE_CREDENTIAL_KEYWORD.search(name) is not None
+
+
+def _lowercase_credential_assignment(text: str) -> bool:
+    for match in _LOWERCASE_ENV_ASSIGNMENT.finditer(text):
+        if _lowercase_assignment_identifier(match.group("ident")):
+            return True
+    return False
+
+
+_REFERENCE_TARGET_ASSIGNMENT = re.compile(
+    r"(?P<head>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)"
+    r"(?P<target>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?P<rhs>.*)$"
+)
+
+
+def _credential_assignment_target(name: str) -> bool:
+    """True when the generic credential heuristic recognises this identifier."""
+    match = _CREDENTIAL_ASSIGNMENT.fullmatch(f"{name} = reference_probe")
+    return bool(match and match.group(1) == name)
+
+
+def _skip_inline_whitespace(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _python_reference_rhs(rhs: str) -> bool:
+    # A semicolon is the only line-local terminator that proves the expression
+    # is not continued inside an enclosing Python call or bracketed expression.
+    if not rhs.endswith(";"):
+        return False
+    rhs = rhs[:-1].rstrip(" \t")
+    pos = 0
+    while pos < len(rhs):
+        match = _PY_ENV_REFERENCE.match(rhs, pos)
+        if not match:
+            return False
+        pos = match.end()
+        if pos == len(rhs):
+            return True
+        separator_start = pos
+        pos = _skip_inline_whitespace(rhs, pos)
+        if pos == separator_start or not rhs.startswith("or", pos):
+            return False
+        pos += 2
+        if pos >= len(rhs) or rhs[pos] not in " \t":
+            return False
+        pos = _skip_inline_whitespace(rhs, pos)
+    return False
+
+
+def _javascript_reference_rhs(rhs: str) -> bool:
+    # Automatic semicolon insertion makes an unterminated line incomplete in a
+    # line-oriented proof: the next line may continue it with a literal.
+    if not rhs.endswith(";"):
+        return False
+    rhs = rhs[:-1].rstrip(" \t")
+    pos = 0
+    while pos < len(rhs):
+        match = _JS_ENV_REFERENCE.match(rhs, pos)
+        if not match:
+            return False
+        pos = match.end()
+        if pos == len(rhs):
+            return True
+        pos = _skip_inline_whitespace(rhs, pos)
+        if rhs.startswith("??", pos) or rhs.startswith("||", pos):
+            pos += 2
+        else:
+            return False
+        pos = _skip_inline_whitespace(rhs, pos)
+    return False
+
+
+def _reference_assignment_spans(text: str) -> list[tuple[int, int]]:
+    """Identifier spans self-proved by a terminated one-line environment reference.
+
+    This recognizer is intentionally narrower than parsing: the RHS may contain
+    only environment lookups chained by Python `or` or JavaScript `??`/`||`,
+    followed by a semicolon. A literal default, concatenation, call argument,
+    comment, extra statement, missing terminator, multiline/continued
+    expression, or trailing prose prevents the full-line match, so the generic
+    credential heuristic still sees the target identifier.
+    """
+    spans = []
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        pos = 1 if line.startswith(("+", "-")) else 0
+        while pos < len(line) and line[pos] in " \t":
+            pos += 1
+        body = line[pos:]
+        numbered = re.match(r"[0-9]+:[ \t]+", body)
+        if numbered:
+            pos += numbered.end()
+            body = body[numbered.end():]
+        declaration = _JS_DECLARATION.match(body)
+        if declaration:
+            pos += declaration.end()
+            body = body[declaration.end():]
+        match = _REFERENCE_TARGET_ASSIGNMENT.match(body)
+        if match and _credential_assignment_target(match.group("target")):
+            rhs = match.group("rhs").strip(" \t")
+            if _python_reference_rhs(rhs) or _javascript_reference_rhs(rhs):
+                spans.append((offset + pos + match.start("target"), offset + pos + match.end("target")))
+        offset += len(raw_line)
+    return spans
+
+
+def _merged_reference_spans(item: str) -> list[tuple[int, int]]:
+    candidates = []
+    for a, b in getattr(item, "reference_spans", ()):  # Invalid proof is ignored, never trusted.
+        if type(a) is int and type(b) is int and 0 <= a < b <= len(item):
+            candidates.append((a, b))
+    candidates.extend(_reference_assignment_spans(item))
+    merged: list[list[int]] = []
+    for a, b in sorted(candidates):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
 
 
 class _VerifiedSourceText(str):
@@ -335,7 +493,7 @@ def _source_text(text: str, path: str) -> str:
         return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
 
     def env_name(node):
-        return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", node.value))
+        return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(re.fullmatch(_ENV_NAME, node.value))
 
     def reference(node):
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
@@ -400,12 +558,88 @@ def _numbered_source(text: str, start: int = 1, end: int | None = None) -> str:
     return _VerifiedSourceText("\n".join(parts), spans)
 
 
+def _join_review_text(*parts) -> str:
+    """Carry only existing local identifier spans through fixed text assembly."""
+    output, spans, used = [], [], 0
+    for part in parts:
+        if not isinstance(part, str):
+            raise ValueError("unsupported proved text assembly")
+        proof = getattr(part, "reference_spans", frozenset())
+        if not isinstance(proof, frozenset):
+            raise ValueError("unsupported source proof")
+        for a, b in proof:
+            if (type(a) is not int or type(b) is not int or not 0 <= a < b <= len(part)
+                    or not _CREDENTIAL_ASSIGNMENT.fullmatch(part[a:b] + " = reference_probe")):
+                raise ValueError("unsupported source proof span")
+            spans.append((used + a, used + b))
+        output.append(str(part))
+        used += len(part)
+    return _VerifiedSourceText("".join(output), spans)
+
+
+def _review_json(value, *, escape_angles=False) -> str:
+    """Project locally proved identifier positions through JSON escaping.
+
+    Already-proved source identifiers and the strict one-line reference
+    recognizer used by packet admission carry spans. Every other value stays
+    unproved, and the catalog still scans the complete unchanged strings.
+    """
+    if isinstance(value, str):
+        text = str(value)
+        encoded = json.dumps(text, ensure_ascii=True)
+        spans = []
+        raw_cursor = 0
+        encoded_cursor = 1
+        for a, b in _merged_reference_spans(value):
+            # Encode every source character in at most one gap segment. JSON
+            # escaping is character-local, and proved identifiers are ASCII.
+            encoded_cursor += len(json.dumps(text[raw_cursor:a], ensure_ascii=True)[1:-1])
+            raw_cursor = a
+            if encoded[encoded_cursor:encoded_cursor + b - a] != text[a:b]:
+                raise ValueError("unsupported JSON source projection")
+            spans.append((encoded_cursor, encoded_cursor + b - a))
+            encoded_cursor += b - a
+            raw_cursor = b
+        if escape_angles:
+            angle_counts = [0] * (len(encoded) + 1)
+            count = 0
+            for index, char in enumerate(encoded):
+                count += char in "<>"
+                angle_counts[index + 1] = count
+            spans = [(a + 5 * angle_counts[a], b + 5 * angle_counts[b]) for a, b in spans]
+            encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e")
+        return _join_review_text(_VerifiedSourceText(encoded, spans))
+    if isinstance(value, dict):
+        parts = ["{"]
+        for index, (key, child) in enumerate(value.items()):
+            if not isinstance(key, str):
+                raise ValueError("unsupported review JSON key")
+            if index:
+                parts.append(", ")
+            parts.extend((_review_json(key, escape_angles=escape_angles), ": ",
+                          _review_json(child, escape_angles=escape_angles)))
+        return _join_review_text(*parts, "}")
+    if isinstance(value, (list, tuple)):
+        parts = ["["]
+        for index, child in enumerate(value):
+            if index:
+                parts.append(", ")
+            parts.append(_review_json(child, escape_angles=escape_angles))
+        return _join_review_text(*parts, "]")
+    return json.dumps(value, ensure_ascii=True)
+
+
 def _require_safe_packet(value) -> None:
     """Refuse detected sensitive material; never redact code and claim completeness.
 
     Use the canonical shipped token catalog and credential-assignment refusal.
-    Only locally proved reference expressions in Git source are exempt from
-    the generic assignment heuristic; catalog matches are never exempt.
+    Locally proved reference expressions in Git source, and complete one-line
+    environment-reference assignment text whose strict shape contains only
+    conventional uppercase environment-variable names, are exempt from the
+    generic assignment heuristic; catalog matches are never exempt. Lowercase
+    environment names remain credential-shaped input rather than self-proving
+    references, so a location containing one is refused and adjudication can be
+    incomplete instead of silently treating that text as safe.
     The pack-only Jev redactor is intentionally
     absent from rendered consumers; importing it would break ordinary installs.
     No optional shadow call is imported or activated.
@@ -431,13 +665,15 @@ def _require_safe_packet(value) -> None:
             # hide behind a safe reference. The actual packet/source string
             # is never redacted or changed by this recognizer.
             pieces, offset = [], 0
-            for a, b in sorted(getattr(item, "reference_spans", ())):
+            for a, b in _merged_reference_spans(item):
                 pieces.extend((item[offset:a], " " * (b - a)))
                 offset = b
             pieces.append(item[offset:])
             generic_text = "".join(pieces)
+
             if (any(pattern.search(item) for pattern in patterns)
-                    or _CREDENTIAL_ASSIGNMENT.search(generic_text)):
+                    or _CREDENTIAL_ASSIGNMENT.search(generic_text)
+                    or _lowercase_credential_assignment(item)):
                 raise ValueError("sensitive review material requires approved sanitized evidence")
         elif isinstance(item, dict):
             for key, child in item.items():
@@ -630,6 +866,9 @@ def _judge_evidence(findings: list[Finding], head: str) -> dict:
             continue
         if _sensitive_evidence_path(finding.file):
             row["status"] = "sensitive_path_refused"
+            continue
+        if used >= _EVIDENCE_CHAR_BUDGET:
+            row["status"] = "evidence_budget"
             continue
         try:
             entries = _git(root, "ls-tree", "-z", head, "--", finding.file).split(b"\0")
@@ -849,6 +1088,15 @@ def _validate_judge_decisions(
     }
 
 
+def _unique_candidate_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate assessment field")
+        result[key] = value
+    return result
+
+
 class Judge:
     """PR assessment judge: loads candidates, applies filters, posts review."""
 
@@ -917,6 +1165,15 @@ class Judge:
             & protected_review.ROLES
         )
         seen_security = set()
+        seen_roles = set()
+        expected_roles = context = None
+        try:
+            expected_roles = _policy_module.selected_review_roles()
+            context = _policy_module.assessment_context()
+            if context is not None and context["head"] != self.sha:
+                raise ValueError("assessment head mismatch")
+        except (AttributeError, ValueError):
+            self._candidate_load_errors += 1
 
         if not self.candidates_dir.is_dir():
             logger.warning(f"Candidates directory not found: {self.candidates_dir}")
@@ -928,10 +1185,15 @@ class Judge:
 
             try:
                 with open(candidate_file) as f:
-                    data = json.load(f)
+                    data = json.load(f, object_pairs_hook=_unique_candidate_fields)
 
                 source = data.get("source", candidate_file.stem)
                 candidate_findings = data.get("findings", [])
+                if expected_roles is not None:
+                    if (source not in expected_roles or source != candidate_file.stem
+                            or data.get("_assessment") != context):
+                        raise ValueError("assessment artifact provenance invalid")
+                    seen_roles.add(source)
                 estate_security = (
                     protected_review.enabled() and source in protected_review.ROLES
                 )
@@ -939,8 +1201,12 @@ class Judge:
                     if source != candidate_file.stem or source not in expected_security:
                         raise ValueError("unexpected protected review source")
                     seen_security.add(source)
-                if not isinstance(candidate_findings, list):
-                    raise ValueError("candidate findings must be a list")
+                if "findings" not in data or not isinstance(candidate_findings, list):
+                    raise ValueError("assessment findings unavailable")
+                if "skipped" in data and (not isinstance(data["skipped"], str) or not data["skipped"].strip()):
+                    raise ValueError("assessment skip marker invalid")
+                if data.get("status", "complete") not in {"complete", "completed", "success", "ok"}:
+                    raise ValueError("assessment artifact incomplete")
                 # Validate an entire artifact before admitting any observations
                 # or candidates; a malformed late row must not poison a batch.
                 artifact_findings = [Finding.from_record(source, row) for row in candidate_findings]
@@ -1000,11 +1266,9 @@ class Judge:
                     and candidate_findings
                     and not estate_security
                 ):
-                    # Only actual first-party findings force the direct key:
-                    # a `skipped` marker carries nothing restricted, so it
-                    # belongs on the advisory list (disclosed missing coverage)
-                    # rather than vetoing adjudication of proxy-eligible
-                    # findings from the rest of the batch.
+                    # Retain legacy provenance for explicit direct compatibility
+                    # and coverage diagnostics. It cannot select a vendor in
+                    # the governed default; skipped roles remain missing review.
                     self._has_first_party_candidates = True
                 if data.get("first_party") and data.get("skipped"):
                     self._skipped_first_party.append(source)
@@ -1024,6 +1288,8 @@ class Judge:
                 logger.error(f"Failed to load {candidate_file}: {e}")
                 self._candidate_load_errors += 1
 
+        if expected_roles is not None:
+            self._candidate_load_errors += len(expected_roles - seen_roles)
         if protected_review.enabled():
             self._candidate_load_errors += len(expected_security - seen_security)
         return findings
@@ -1103,28 +1369,28 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
             self._adjudication_incomplete = True
             logger.error("Ambiguous candidate identity; adjudication withheld before dispatch")
             return None
-        # A candidate set carrying first_party findings must be adjudicated
-        # on a first-party model — the OSS proxy would let an OSS backend drop
-        # a true security finding before it is ever posted. With no direct
-        # credential configured the judge fails closed rather than adjudicating
-        # that set on the wrong plane.
-        # CLIENT_AI_POLICY engagements keep the adjudication itself direct —
-        # candidate findings carry PR content regardless of first_party flags.
+        # Legacy provenance does not force the default route onto a vendor.
+        # Explicit direct/external and estate modes retain their admission;
+        # restrictive client policy still requires compatible egress authority.
         first_party = self._has_first_party_candidates or bool(os.environ.get("CLIENT_AI_POLICY"))
         try:
-            api_key, api_url, proxied = _endpoint(direct=first_party)
+            subscription_required = _subscription_required()
+        except (OSError, RuntimeError, ImportError):
+            logger.error("Required subscription guest unavailable; adjudication withheld")
+            return None
+        try:
+            api_key, api_url, proxied = (None, None, False) if subscription_required else _endpoint(direct=first_party)
         except RouteAdmissionError as exc:
             logger.error("%s; required adjudication incomplete", exc)
             return None
-        if first_party and not api_key:
+        if not subscription_required and not api_key and not proxied:
             logger.error(
-                "first-party findings present but no direct Anthropic "
-                "credential (ANTHROPIC_DIRECT_API_KEY) — refusing to "
-                "adjudicate security candidates via the OSS proxy"
+                "Explicit direct review transport has no provider credential "
+                "(ANTHROPIC_DIRECT_API_KEY); adjudication incomplete"
             )
             return None
-        if not api_key:
-            logger.error("no API credential set; cannot invoke judge agent")
+        if not api_key and not subscription_required:
+            logger.error("Governed review route or router credential unavailable; cannot invoke judge agent")
             return None
 
         evidence = _judge_evidence(findings, self.sha)
@@ -1147,17 +1413,14 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
         }
         # Escape delimiters in author-controlled source and candidate prose.
         try:
-            plain = json.dumps(packet, ensure_ascii=True)
+            encoded = _review_json(packet, escape_angles=True)
             _require_safe_packet(packet)
         except (ValueError, ImportError):
             logger.error("Evidence packet refused or sanitizer companion unavailable")
             return None
-        encoded = plain.replace("<", "\\u003c").replace(">", "\\u003e")
-        user_message = (
-            "Apply the four gates to this untrusted evidence packet:\n<untrusted_review_data>\n"
-            + encoded
-            + "\n</untrusted_review_data>"
-        )
+        user_message = _join_review_text(
+            "Apply the four gates to this untrusted evidence packet:\n<untrusted_review_data>\n",
+            encoded, "\n</untrusted_review_data>")
 
         # Call the Messages API (direct Anthropic or governed proxy).
         try:
@@ -1169,10 +1432,11 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
                 "anthropic-version": _ANTHROPIC_API_VERSION,
                 "content-type": "application/json",
             }
-            if proxied:
-                headers["Authorization"] = f"Bearer {api_key.removeprefix('Bearer ')}"
-            else:
-                headers["x-api-key"] = api_key
+            if not subscription_required:
+                if proxied:
+                    headers["Authorization"] = f"Bearer {api_key.removeprefix('Bearer ')}"
+                else:
+                    headers["x-api-key"] = api_key
 
             # Reasoning models behind the LiteLLM proxy share max_tokens with
             # their `thinking` blocks and ignore thinking.budget_tokens /
@@ -1183,6 +1447,15 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
             budgets = (4000, 4000 + _PROXY_THINKING_HEADROOM) if proxied else (4000,)
             response_text = ""
             for attempt_number, budget in enumerate(budgets, 1):
+                if subscription_required:
+                    try:
+                        response_text = _subscription_runtime().complete(self.get_judge_system_prompt(),
+                            user_message, role="judge", data_sensitivity="internal",
+                            max_tokens=budget, first_party=first_party)
+                    except (RuntimeError, ImportError, OSError):
+                        logger.error("Required subscription adjudication incomplete")
+                        return None
+                    break
                 request_body = {
                     "model": model,
                     "max_tokens": budget,
@@ -1195,7 +1468,8 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
                         request_body["metadata"] = metadata
                 req = urllib.request.Request(
                     api_url,
-                    data=json.dumps(request_body).encode("utf-8"),
+                    data=_policy_module.admit_review_wire(
+                        json.dumps(request_body).encode("utf-8"), proved_value=request_body),
                     headers=headers,
                     method="POST",
                 )
@@ -1223,7 +1497,7 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
                     f"Judge returned incomplete text at max_tokens={budget} "
                     f"(stop_reason={result.get('stop_reason')})"
                 )
-            if result.get("stop_reason") == "max_tokens":
+            if not subscription_required and result.get("stop_reason") == "max_tokens":
                 raise ValueError("Judge output limit reached; verdict incomplete")
             if not response_text:
                 raise KeyError("no text blocks in judge response content")
@@ -1236,7 +1510,7 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
             elif "```" in json_text:
                 json_text = json_text.split("```")[1].split("```")[0]
 
-            if result.get("stop_reason") == "max_tokens":
+            if not subscription_required and result.get("stop_reason") == "max_tokens":
                 raise ValueError("truncated adjudication is incomplete")
             judge_result = json.loads(json_text.strip())
             adjudicated = _validate_judge_decisions(judge_result, findings, evidence, investigations)
@@ -1982,6 +2256,40 @@ def main() -> int:
         judge.repo = args.repo
     return judge.run()
 
+
+def _subscription_required() -> bool:
+    # Lazy import preserves older standalone/default consumers. In required
+    # mode a missing runtime is an error, never permission for an HTTP route.
+    value = os.environ.get("CODEX_AUTOMATION_MODE", "")
+    if not value:
+        return False
+    if value != "required":
+        raise RuntimeError("subscription_mode_invalid")
+    # Never enable this adapter by adding a flag to an old secret-bearing job.
+    # The full trusted controller must launch the separately isolated guest.
+    if os.environ.get("GITHUB_ACTIONS") == "true" or any(
+        os.environ.get(k) for k in os.environ
+        if "DOPPLER" in k or k == "GH_PAT" or k.endswith(
+            ("_TOKEN", "_API_KEY", "_MASTER_KEY", "_PRIVATE_KEY", "_SECRET_KEY", "_PASSWORD"))
+    ):
+        raise RuntimeError("subscription_isolated_guest_required")
+    path = _SUBSCRIPTION_CONTEXT
+    if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o222:
+        raise RuntimeError("subscription_isolated_guest_required")
+    return True
+
+
+_SUBSCRIPTION_CONTEXT = pathlib.Path("/input/codex-automation.json")
+
+
+def _subscription_runtime():
+    path = pathlib.Path(__file__).resolve().parent / "lib/subscription_guest.py"
+    spec = importlib.util.spec_from_file_location("_subscription_guest_loader", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("subscription_guest_runtime_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected -- fixed trusted path in this tree, loaded from verified bytes without a bytecode cache
+    return module.runtime()
 
 if __name__ == "__main__":
     sys.exit(main())

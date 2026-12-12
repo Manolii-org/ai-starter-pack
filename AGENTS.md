@@ -1,4 +1,5 @@
 <!-- agent-validation:begin -->
+
 ## Validate candidates in the coding session
 
 Before the first edit, inspect the integration branch, owning instructions,
@@ -11,28 +12,79 @@ Before pushing a candidate, run:
 python3 scripts/agent-check.py --provision --provider codex
 ```
 
-Use your actual provider (`claude`, `cursor`, `codex` or `devin`). The
-repository owns commands in `config/agent-checks.json`; keep them aligned
-with CI and its toolchain. Missing tools or failed installs are incomplete
-validation. This explicit command is required until this host's hook
-execution has a receipt. File presence alone proves no hook ran.
+Use your actual provider (`claude`, `cursor`, `codex` or `devin`).
+Keep owner `config/agent-checks.json` aligned with CI/toolchains.
+Missing tools or failed installs mean incomplete validation. Run explicitly
+until this host has a hook-execution receipt; files alone prove no hook ran.
 
-Iterate with focused tests, batch corrections and independently review the
-settled diff once at the required scope/tier. Review contracts, generated
-outputs and process seams; add regression tests for recurring defects.
-Keep PRs draft while iterating; expensive draft-skipped lanes must also run
-on `ready_for_review`. Follow the owning repository's feature/release lanes.
+Keep intermediate commits local when the task does not need a remote preview,
+an independent review or an explicit checkpoint. Validate the affected candidate
+against its owning integration base, then batch fixes into one push. Run focused
+tests after edits and add regression tests for recurring defects.
+Independently review settled diffs,
+contracts, generated files and seams once at required scope/tier. Open ready only
+with a passing exact-head `agent-check` receipt, no expected pushes and no
+multi-repo/provider iteration. Else draft until final-head Fast Tier + secret scan
+pass. Run draft-skipped lanes on `ready_for_review`; honor owner feature/release lanes.
 
 Local receipts are reusable only for matching inputs, commands and tools;
 they grant no merge or protected-path authority. Run any additional owning
 preflight/review gate. Classify recurring infrastructure failures separately
-from source defects; use one owning incident and bounded recovery rather
-than repeated code pushes. Measure total agent, workspace and CI cost.
+from source defects. Fix CI or tooling you can change (workflows, scripts,
+retries, timeouts, caches) in a scoped infrastructure change through the normal
+review and merge gates, instead of re-pushing product code; escalate only what
+needs access you lack. The originating task owns the PR through review and
+merge. A qualified wake re-reads the current head and collects failed checks and
+unresolved findings once. Batch the repair locally, then validate and publish
+that head once. If a handoff is necessary, require an accepted continuation
+receipt before a second owner acts. Recheck the candidate when its base or
+inputs change. Measure time to first green and merge, pushes per PR, and total
+agent, workspace and CI cost.
 
 Reusable results also bind the effective execution environment without recording
 its values. Keep the ignored private cache key and dependency state local; do
 not upload them. Candidates containing symlinks still run their checks, but
-cannot reuse or save a cached PASS based only on Git's link text.
+cannot reuse or save a cached PASS based only on Git's link text. Tracked files
+with Git filter attributes block local validation before selection or cache reuse;
+filtered working files require a raw-input adapter to validate their actual bytes.
+
+Declared dependency readiness binds regular file bytes rather than relying on
+timestamps. Tool-cache exclusions stay excluded. Unsafe/external links, special
+files and bounded-scan limits disable setup/PASS reuse; fresh provisioning and
+checks still run. The cache walker never reads file bytes or directory entries
+outside the owning repository. Dependency identities use the private cache key
+and remain in local evidence.
+
+Ignored dotenv identities share the dependency walk's entry and byte ceilings
+across the selected working directories. Exhaustion is recorded as an unknown
+(`null`) dotenv identity, disables PASS reuse and still permits fresh checks.
+File payloads are streamed and oversized files are refused before reading.
+Text-only attributes on a proven LF checkout need no filtered Git comparison;
+explicit EOL, ident, encoding and global CRLF conversions remain checked.
+
+The portable `READY_IDENTITY_CONTRACT` is `agent-ready-content/v3`; its hash
+domain separates earlier readiness evidence without changing receipt schemas,
+the CLI or the optional private-key call interface.
+
+Directory membership and physical identity are checked again after each subtree.
+Directory timestamps detect drift during a walk but never enter the persisted
+directory digest. Cached and freshly executed PASS results both recheck source,
+declared dependencies, dotenv and tool identities before publication. These are
+bounded repeated observations, not an atomic filesystem snapshot: concurrent
+writes that occur after an observation or fully reverse between observations
+cannot be ruled out. Observable changes fail closed.
+
+Execution and explicit-layout installation take an advisory lock on the local
+checkout directory. An overlapping invocation holds before it can replace or
+remove another run's receipt. Separate worktrees continue independently.
+Planning remains read-only. Cached and fresh passes both require any local
+recovery journal to be complete when the receipt is published.
+
+The explicit-layout installer and validator share a 32 MiB recovery journal
+limit. The installer checks the largest possible journal before replacing any
+managed files. Keep an older oversized journal private and have the checkout
+owner verify its status and installed file state before archiving a completed
+record. Keep prepared records in place until the owner reconciles the install.
 
 Install only on an isolated task branch. The installer preserves the owner's
 integration `base` and optional `protected_branches`, including the current
@@ -41,10 +93,12 @@ managed Claude instruction surface current and preserves other owner prose.
 
 This block is generated from `docs/agent-validation.md` by
 `python3 scripts/sync-agent-validation.py`; `--check` detects surface drift.
+
 <!-- agent-validation:end -->
 
 <!-- ai-starter-pack:development-policy:begin -->
-<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.1; sha256 e065684e4ad947ac3b6b8fdac475b4ba2ad80bdb37e40d8ea376b0c6d66b7371. -->
+<!-- Generated from platform/framework/skills/adaptable-development/SKILL.md; policy 1.0.3; sha256 f48398988f0db87dcb90b9b2a586cea11e13b941748ca83541e0fc903f28e7c1. -->
+
 # Adaptable development and design fidelity
 
 Build the current approved feature so likely changes stay local. Scale preparation and verification to the impact of the work; keep trivial unrelated edits proportionate.
@@ -59,11 +113,14 @@ Preserve stable identifiers, existing defaults, configuration precedence, stored
 
 Prefer small, understandable boundaries. Introduce packages, generic engines or infrastructure when concrete reuse and lifecycle needs justify them.
 
-For design handoffs, new features and substantial redesigns, first read `.claude/skills/design-feature-adoption/SKILL.md`: reconcile current approved intent, map requirements to the real application, identify shared versus variable behaviour, and verify visual fidelity and complete functionality.
+For design handoffs, new features and substantial redesigns, read the installed `design-feature-adoption` skill first. Reconcile approved intent, map real dependencies, identify shared versus variable behaviour, and verify visual fidelity and functionality.
 
-For existing-app refactoring, first read `.claude/skills/compatibility-improvement/SKILL.md`: establish the current baseline, map affected consumers, make small reversible changes and prove preservation of relevant journeys, outputs and in-flight work.
+For existing-app refactoring or staged cutovers, including retiring old paths, read the installed `compatibility-improvement` skill first. Establish the baseline, map affected consumers and verify that journeys, outputs and in-flight work remain compatible.
 
 For material changes to shared boundaries, exercise one representative variation with proportionate existing tooling. Briefly record customisation locations, evidence, limitations and deferred work. Proceed through the authorised stage using the repository's current release rules.
+
+Own authorised delivery through actionable feedback, CI repair, independent current-head review, protected merge and requested post-merge checks. Keep one owner and original commitments. On qualified hosts, use native queued continuation; pause external waits, retain a checkpoint and accepted wake, and bound unchanged recovery. Preserve permissions, budgets and human holds. Verify actual actions and outcomes; notification delivery alone is insufficient. Report unavailable continuation as infrastructure. Use installed `autonomy-follow-through` for detailed host rules.
+
 <!-- ai-starter-pack:development-policy:end -->
 
 # AGENTS.md — Multi-Agent Routing
@@ -154,9 +211,11 @@ protection and fix actionable findings before merging.
 
 ## CI cost (GitHub Actions minutes)
 
-See `docs/ci-cost-conventions.md`. Skip drafts on PR Assessment; Autofix is
-not draft-gated. Require `needs.classify.result == 'success'` so SAST cannot
-start when classify is skipped. Do not add `paths` / `paths-ignore` on PR
+See `docs/ci-cost-conventions.md`. Deterministic source classification and SAST
+run on drafts without model credentials. Optional review routing, specialists,
+broad agents and Judge remain explicitly non-draft. Require classification
+success before SAST or optional work; model reviews also require routing success.
+Autofix is not draft-gated. Do not add `paths` / `paths-ignore` on PR
 Assessment (`converted_to_draft` is filtered too and cannot cancel in-flight
 LLM/SAST). Do not add unfiltered browser/`supabase start` PR workflows;
 extract `gh run list` wait loops to `scripts/ci/` with a fake-`gh` test.

@@ -47,9 +47,9 @@ def consumer(tmp_path, monkeypatch):
     return root, source
 
 
-def run(consumer, *flags):
+def run(consumer, *flags, entrypoint="scripts/ai-resolve.py"):
     root, source = consumer
-    return subprocess.run([sys.executable, str(REPO / "scripts/ai-resolve.py"),
+    return subprocess.run([sys.executable, "-B", str(REPO / entrypoint),
                            "--repo-root", str(root), "--registry", str(source),
                            "--native-guidance", *flags],
                           capture_output=True, text=True, timeout=30)
@@ -59,6 +59,145 @@ def files(root):
     # The existing resolver mutex is operational state, not an installed file.
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*")
             if p.is_file() and p.name != "capability-apply.lock"}
+
+
+def continuation_consumer(consumer):
+    root, source = consumer
+    with (root / "ai-manifest.yaml").open("a") as handle:
+        handle.write("feature_flags: {native_guidance_continuation: true}\n")
+    for leaf in ("SKILL.md", "evals/cases.json", "review-evidence.md"):
+        path = source / "registry/platform/framework/skills/autonomy-follow-through" / leaf
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((REPO / ".claude/skills/autonomy-follow-through" / leaf).read_bytes())
+    return root, source
+
+
+def test_template_manifest_installs_native_continuity_without_optional_surfaces(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    root = tmp_path / "consumer"
+    root.mkdir()
+    shutil.copyfile(REPO / "ai-manifest.yaml", root / "ai-manifest.yaml")
+    consumer = root, REPO
+    result = run(consumer, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    lock = json.loads((root / native.LOCK).read_text())
+    assert lock["surfaces"] == ["claude-code", "codex"]
+    assert (root / ".agents/skills/autonomy-follow-through/SKILL.md").is_file()
+    assert (root / ".agents/skills/release-verification/SKILL.md").is_file()
+    assert not (root / ".cursor").exists()
+    assert not (root / ".devin").exists()
+    assert run(consumer, "--check").returncode == 0
+
+
+@pytest.mark.parametrize("entrypoint", [
+    "scripts/ai-resolve.py",
+    "plugin/manolii-framework/scripts/ai-resolve.py",
+    "registry/platform/framework/scripts/ai-resolve.py",
+])
+def test_continuation_installs_and_cannot_be_silently_removed(consumer, entrypoint):
+    root, source = continuation_consumer(consumer)
+    local = b"# Product authority\nPreserve deployment approval.\n"
+    (root / "AGENTS.md").write_bytes(local)
+    result = run(consumer, "--apply", entrypoint=entrypoint)
+    assert result.returncode == 0, result.stdout + result.stderr
+    path = ".claude/skills/autonomy-follow-through/SKILL.md"
+    assert (root / path).read_bytes() == (source / "registry/platform/framework/skills/autonomy-follow-through/SKILL.md").read_bytes()
+    companion = ".claude/skills/autonomy-follow-through/review-evidence.md"
+    assert (root / companion).read_bytes() == (source / "registry/platform/framework/skills/autonomy-follow-through/review-evidence.md").read_bytes()
+    assert (root / "AGENTS.md").read_bytes().endswith(local)
+    installed = files(root)
+    assert run(consumer, "--check", entrypoint=entrypoint).returncode == 0
+    assert run(consumer, "--apply", entrypoint=entrypoint).returncode == 0
+    assert files(root) == installed
+    manifest = root / "ai-manifest.yaml"
+    manifest.write_text(manifest.read_text().replace("native_guidance_continuation: true", "native_guidance_continuation: false"))
+    before = files(root)
+    assert run(consumer, "--apply", entrypoint=entrypoint).returncode == 1
+    assert files(root) == before
+
+
+def test_operational_skills_use_selected_host_paths(consumer):
+    root, source = continuation_consumer(consumer)
+    manifest = root / "ai-manifest.yaml"
+    manifest.write_text(manifest.read_text().replace(
+        "native_guidance_continuation: true", "native_guidance_operational_skills: true"))
+    for leaf in ("SKILL.md", "evals/cases.json"):
+        path = f"skills/{native.RELEASE_VERIFICATION}/{leaf}"
+        target = source / "registry/platform/framework" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((REPO / ".claude" / path).read_bytes())
+
+    assert run(consumer, "--apply").returncode == 0
+    paths = (".claude/skills", ".agents/skills", ".cursor/skills")
+    lock = json.loads((root / native.LOCK).read_text())
+    for directory in paths:
+        for skill in (native.CONTINUATION, native.RELEASE_VERIFICATION):
+            path = f"{directory}/{skill}/SKILL.md"
+            assert (root / path).read_bytes() == (
+                source / "registry/platform/framework/skills" / skill / "SKILL.md").read_bytes()
+            assert lock["files"][path]["sha256"] == native.digest((root / path).read_bytes())
+        assert (root / directory / native.CONTINUATION / "review-evidence.md").is_file()
+    assert "release-verification" not in (root / "AGENTS.md").read_text()
+    assert run(consumer, "--check").returncode == 0
+
+    drifted = root / ".cursor/skills/release-verification/SKILL.md"
+    drifted.write_text("curated content")
+    before = files(root)
+    assert run(consumer, "--apply").returncode == 1
+    assert files(root) == before
+
+
+def test_missing_continuation_source_refuses_the_whole_install(consumer):
+    root, source = continuation_consumer(consumer)
+    (source / "registry/platform/framework/skills/autonomy-follow-through/evals/cases.json").unlink()
+    before = files(root)
+    assert run(consumer, "--apply").returncode == 1
+    assert files(root) == before
+
+
+def test_missing_review_companion_refuses_the_whole_install(consumer):
+    root, source = continuation_consumer(consumer)
+    (source/'registry/platform/framework/skills/autonomy-follow-through/review-evidence.md').unlink()
+    before = files(root)
+    assert run(consumer, '--apply').returncode == 1
+    assert files(root) == before
+
+
+@pytest.mark.parametrize("value", ['"true"', "1", "null"])
+def test_continuation_selection_is_a_boolean_not_a_truthy_value(consumer, value):
+    root, _ = consumer
+    with (root / "ai-manifest.yaml").open("a") as handle:
+        handle.write("feature_flags: {native_guidance_continuation: " + value + "}\n")
+    before = files(root)
+    assert run(consumer, "--apply").returncode == 1
+    assert files(root) == before
+
+
+@pytest.mark.parametrize("operational", [False, True])
+def test_mirror_policy_refresh_keeps_framework_version_and_private_assets(consumer, operational):
+    _, source = consumer
+    registry = source / "registry"
+    metadata = registry / "platform/framework/.claude-plugin/plugin.json"
+    metadata_before = metadata.read_bytes()
+    private = registry / "example/owned/data.txt"
+    private.parent.mkdir(parents=True)
+    private.write_bytes(b"Keep owning universe content\n")
+    builder = load_script("continuation_policy_builder", "scripts/build-registry.py")
+    assert builder.refresh_policy(registry, include_continuation=True, include_operational=operational) == 0
+    assert metadata.read_bytes() == metadata_before
+    assert private.read_bytes() == b"Keep owning universe content\n"
+    target = registry / "platform/framework/skills/autonomy-follow-through/SKILL.md"
+    assert target.read_bytes() == (REPO / ".claude/skills/autonomy-follow-through/SKILL.md").read_bytes()
+    readiness = registry / "platform/framework/skills/operational-readiness/SKILL.md"
+    release = registry / "platform/framework/skills/release-verification/SKILL.md"
+    if operational:
+        assert readiness.read_bytes() == (REPO / ".claude/skills/operational-readiness/CLAUDE.md").read_bytes()
+        assert release.read_bytes() == (REPO / ".claude/skills/release-verification/SKILL.md").read_bytes()
+    else:
+        assert not readiness.exists()
+        assert not release.exists()
+    assert builder.refresh_policy(registry, check=True, include_continuation=True, include_operational=operational) == 0
+    assert (registry/'platform/framework/scripts/lib/native_guidance.py').read_bytes() == (REPO/'scripts/lib/native_guidance.py').read_bytes()
 
 
 @pytest.mark.parametrize("entrypoint", [
@@ -89,7 +228,7 @@ def test_native_entrypoints_ignore_unrelated_lib_package(consumer, entrypoint):
     if entrypoint.endswith("build-registry.py"):
         assert target.read_bytes() == (REPO / ".claude/skills/design-feature-adoption/SKILL.md").read_bytes()
     else:
-        assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.1"
+        assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.3"
 
 
 def test_preview_install_repeat_and_check_preserve_local_guidance(consumer):
@@ -103,9 +242,12 @@ def test_preview_install_repeat_and_check_preserve_local_guidance(consumer):
     result = run(consumer, "--apply")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (root / "AGENTS.md").read_bytes().endswith(local)
-    assert (root / "CLAUDE.md").read_bytes().splitlines()[1] == b"@.claude/skills/adaptable-development/SKILL.md"
+    assert (root / "CLAUDE.md").read_bytes().splitlines()[2] == b"@.claude/skills/adaptable-development/SKILL.md"
     assert (root / ".cursor/rules/adaptable-development.mdc").read_text().startswith("---\n")
     assert "alwaysApply: true" in (root / ".cursor/rules/adaptable-development.mdc").read_text()
+    assert "staged cutovers, including retiring old paths" in (root / "AGENTS.md").read_text()
+    assert "staged cutovers, including retiring old paths" in (
+        root / ".cursor/rules/adaptable-development.mdc").read_text()
     installed = files(root)
     assert run(consumer, "--apply").returncode == 0
     assert files(root) == installed
@@ -120,12 +262,12 @@ def test_update_preserves_new_local_text(consumer):
         stream.write(b"\nNew local rule survives.\n")
     # A reviewed update changes only the managed source, never local tails.
     skill = source / "registry/platform/framework/skills/adaptable-development/SKILL.md"
-    skill.write_text(skill.read_text().replace("version: 1.0.1", "version: 1.0.2")
+    skill.write_text(skill.read_text().replace("version: 1.0.3", "version: 1.0.4")
                      .replace("Build the current approved feature", "Implement the current approved feature"))
     assert run(consumer, "--check").returncode == 1
     assert run(consumer, "--apply").returncode == 0
     assert (root / "AGENTS.md").read_bytes().endswith(b"New local rule survives.\n")
-    assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.2"
+    assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.4"
 
 
 @pytest.mark.parametrize("path", ["AGENTS.md", ".claude/skills/design-feature-adoption/SKILL.md"])
@@ -211,7 +353,7 @@ def test_fake_import_does_not_satisfy_loading(consumer, example):
     assert run(consumer, "--apply").returncode == 0
     data = (root / "CLAUDE.md").read_bytes()
     assert native.live_import(data, b"@.claude/skills/adaptable-development/SKILL.md")
-    assert data.startswith(native.BEGIN + b"\n@.claude/skills/adaptable-development/SKILL.md\n")
+    assert data.startswith(native.BEGIN + b"\n\n@.claude/skills/adaptable-development/SKILL.md\n\n")
 
 
 @pytest.mark.parametrize("target", ["AGENTS.md", ".claude/skills/adaptable-development/SKILL.md"])
@@ -459,14 +601,21 @@ def test_bounded_mirror_generation_preserves_unrelated_content(consumer):
     unrelated.write_text("Mirror-owned existing content")
     changed = source / "registry/platform/framework/skills/design-feature-adoption/SKILL.md"
     changed.write_text("Old policy")
+    writer = source / "registry/platform/framework/scripts/lib/native_guidance.py"
+    writer.parent.mkdir(parents=True)
+    writer.write_text("Old writer")
     command = [sys.executable, str(REPO / "scripts/build-registry.py"), "--policy-only",
                "--registry-root", str(source / "registry")]
     preview = subprocess.run(command + ["--check"], capture_output=True)
     assert preview.returncode == 1
     assert changed.read_text() == "Old policy"
+    assert writer.read_text() == "Old writer"
     assert subprocess.run(command, capture_output=True).returncode == 0
     assert unrelated.read_text() == "Mirror-owned existing content"
+    assert writer.read_bytes() == (REPO / "scripts/lib/native_guidance.py").read_bytes()
     assert subprocess.run(command + ["--check"], capture_output=True).returncode == 0
+    writer.write_text("Old writer")
+    assert subprocess.run(command + ["--check"], capture_output=True).returncode == 1
 
 
 def test_native_pin_stays_at_verified_commit_after_checkout(consumer, monkeypatch):
@@ -621,6 +770,40 @@ def test_rollback_revalidates_after_preparing_recovery(tmp_path, monkeypatch):
     assert not list(root.glob(".*.tmp"))
 
 
+def test_rollback_continues_after_individual_recovery_failures(tmp_path, monkeypatch):
+    root = tmp_path
+    first, blocked, concurrent = (root / name for name in ("first.md", "blocked.md", "concurrent.md"))
+    for path in (first, blocked, concurrent):
+        path.write_bytes(b"Original")
+    resolver = load_script("native_rollback_batch_resolver", "scripts/ai-resolve.py")
+    outputs = {path.name: b"Updated" for path in (first, blocked, concurrent)}
+    outputs["lock.json"] = b"Owned"
+    snapshots = {rel: native.file_snapshot(root, rel, resolver) for rel in outputs}
+    atomic = resolver.atomic_replace
+
+    def fail_then_recover(dst, fill, **kwargs):
+        if dst.name == "lock.json":
+            concurrent.write_bytes(b"Concurrent edit")
+            raise OSError("Cannot publish ownership lock")
+        if dst == blocked and blocked.read_bytes() == b"Updated":
+            raise OSError("Cannot restore file")
+        return atomic(dst, fill, **kwargs)
+
+    monkeypatch.setattr(resolver, "atomic_replace", fail_then_recover)
+    with resolver._repo_apply_mutex(root):
+        with pytest.raises(ValueError, match="2 recoveries failed") as error:
+            native.apply_outputs(root, outputs, snapshots, resolver)
+
+    assert "concurrent.md" in str(error.value)
+    assert "blocked.md" in str(error.value)
+    assert "first.md" not in str(error.value)
+    assert str(error.value.__context__) == "Cannot publish ownership lock"
+    assert first.read_bytes() == b"Original"
+    assert blocked.read_bytes() == b"Updated"
+    assert concurrent.read_bytes() == b"Concurrent edit"
+    assert not (root / "lock.json").exists()
+
+
 @pytest.mark.parametrize("descriptor_relative", [False, True])
 def test_atomic_replace_guard_runs_after_preparation_without_publishing(tmp_path, descriptor_relative):
     resolver = load_script("native_guard_order_resolver", "scripts/ai-resolve.py")
@@ -652,3 +835,64 @@ def test_shared_policy_metadata_declares_no_external_prerequisites(name):
     assert data["requires_mcp"] == []
     assert data["required_entities"] == []
     assert data["tags"] and all(isinstance(tag, str) for tag in data["tags"])
+
+
+@pytest.mark.parametrize("layout", ["root", "nested", "both"])
+def test_combined_validation_native_boundaries_are_formatter_stable(consumer, layout):
+    """Both actual renderers keep Markdown block spacing and owner bytes stable."""
+    root, _ = consumer
+    local = b"# Owner guidance\n\nKeep owner prose and `python3 scripts/agent-check.py --plan` unchanged.\n"
+    claudes = ([".claude/CLAUDE.md"] if layout == "nested" else
+               ["CLAUDE.md", ".claude/CLAUDE.md"] if layout == "both" else ["CLAUDE.md"])
+    for rel in ["AGENTS.md", *claudes]:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(local)
+    policy = (REPO / "docs/agent-validation.md").read_bytes()
+    (root / "docs").mkdir()
+    (root / "docs/agent-validation.md").write_bytes(policy)
+    assert run(consumer, "--apply").returncode == 0
+    command = [sys.executable, str(REPO / "scripts/sync-agent-validation.py"),
+               "--repo-root", str(root)]
+    applied = subprocess.run(command, capture_output=True, timeout=30)
+    assert applied.returncode == 0, applied.stderr
+    primary = claudes[0]
+    for rel in ["AGENTS.md", primary]:
+        data = (root / rel).read_bytes()
+        assert data.endswith(local)
+        assert b"<!-- agent-validation:begin -->\n\n" + policy.strip() + b"\n\n<!-- agent-validation:end -->" in data
+        managed = native.block(data)
+        assert managed.endswith(b"\n\n" + native.END)
+        if rel == "AGENTS.md":
+            assert b". -->\n\n# Adaptable development" in managed
+            assert native.body((REPO / ".claude/skills/adaptable-development/SKILL.md").read_bytes()) in managed
+        else:
+            prefix = b"../" if primary.startswith(".claude/") else b""
+            target = b"@" + prefix + b".claude/skills/adaptable-development/SKILL.md"
+            assert managed == native.BEGIN + b"\n\n" + target + b"\n\n" + native.END
+            assert native.live_import(managed, target)
+    if layout == "both":
+        assert (root / claudes[1]).read_bytes() == local
+    cursor = (root / ".cursor/rules/agent-validation.mdc").read_bytes()
+    assert cursor.startswith(b"---\ndescription: Shared local validation and economical CI\nalwaysApply: true\n---\n")
+    before = files(root)
+    assert run(consumer, "--check").returncode == 0
+    assert run(consumer, "--apply").returncode == 0
+    assert subprocess.run([*command, "--check"], capture_output=True, timeout=30).returncode == 0
+    assert subprocess.run(command, capture_output=True, timeout=30).returncode == 0
+    assert files(root) == before
+
+
+@pytest.mark.parametrize("kind", ["policy", "import"])
+def test_legacy_raw_block_digest_allows_only_owned_spacing_upgrade(kind):
+    """Raw recorded ownership admits a layout upgrade, never a normalized edit."""
+    content = b"# Standing policy\n\nPreserve owner rules.\n" if kind == "policy" else b"@.claude/skills/adaptable-development/SKILL.md\n"
+    old = native.BEGIN + b"\n" + content + native.END
+    wanted = native.BEGIN + b"\n\n" + content + b"\n" + native.END
+    tail = b"\n\n# Local owner rules\nKeep this byte-for-byte.\n"
+    assert native.merge(old + tail, wanted, native.digest(old)) == wanted + tail
+    assert native.merge(wanted + tail, wanted, native.digest(wanted)) == wanted + tail
+    with pytest.raises(ValueError, match="edited"):
+        native.merge(old.replace(b"\n", b"\n\n", 1) + tail, wanted, native.digest(old))
+    with pytest.raises(ValueError, match="removed"):
+        native.merge(tail, wanted, native.digest(old))

@@ -70,6 +70,15 @@ def _urlopen_https(req: urllib.request.Request, *, timeout: int, host: str):
 
 
 
+def _review_mode():
+    resolver = getattr(globals().get("_policy_module"), "review_mode", None)
+    if callable(resolver):
+        return resolver()
+    if os.environ.get("SECURITY_REVIEW_MODE", "governed") == "direct":
+        return "direct"
+    raise RouteAdmissionError("compatible governed review policy runtime missing")
+
+
 def _proxy_transport_key() -> str:
     """Credential for a non-Anthropic endpoint.
 
@@ -104,10 +113,12 @@ def _endpoint() -> tuple[str, str, bool]:
     LITELLM_PROXY_URL or ANTHROPIC_BASE_URL points at a non-Anthropic host the
     request goes through that proxy with _proxy_transport_key().
     """
+    if _review_mode() == "governed":
+        return _policy_module.governed_review_endpoint()
     base = (os.environ.get("LITELLM_PROXY_URL") or os.environ.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
     proxied = bool(base) and (urllib.parse.urlparse(base).hostname or "").lower().rstrip(".") != _ANTHROPIC_HOST
-    # CLIENT_AI_POLICY engagements keep every pipeline call Anthropic-direct —
-    # including the classifier, which reads the full PR diff.
+    # This compatibility path is reached only after explicit lane selection.
+    # A restrictive engagement retains its admitted external policy.
     if os.environ.get("CLIENT_AI_POLICY"):
         require_direct_llm_admission()
         key = os.environ.get("ANTHROPIC_DIRECT_API_KEY") or (
@@ -221,8 +232,49 @@ def _load_agent(agent_path: pathlib.Path) -> tuple[dict, str]:
     return frontmatter, system_prompt
 
 
-def _call_api(system_prompt: str, user_message: str, model: str, max_tokens: int) -> str:
+def _subscription_required() -> bool:
+    # Lazy import preserves older standalone/default consumers. In required
+    # mode a missing runtime is an error, never permission for an HTTP route.
+    value = os.environ.get("CODEX_AUTOMATION_MODE", "")
+    if not value:
+        return False
+    if value != "required":
+        raise RuntimeError("subscription_mode_invalid")
+    # Never enable this adapter by adding a flag to an old secret-bearing job.
+    # The full trusted controller must launch the separately isolated guest.
+    if os.environ.get("GITHUB_ACTIONS") == "true" or any(
+        os.environ.get(k) for k in os.environ
+        if "DOPPLER" in k or k == "GH_PAT" or k.endswith(
+            ("_TOKEN", "_API_KEY", "_MASTER_KEY", "_PRIVATE_KEY", "_SECRET_KEY", "_PASSWORD"))
+    ):
+        raise RuntimeError("subscription_isolated_guest_required")
+    path = _SUBSCRIPTION_CONTEXT
+    if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o222:
+        raise RuntimeError("subscription_isolated_guest_required")
+    return True
+
+
+_SUBSCRIPTION_CONTEXT = pathlib.Path("/input/codex-automation.json")
+
+
+def _subscription_runtime():
+    path = pathlib.Path(__file__).resolve().parent / "lib/subscription_guest.py"
+    spec = importlib.util.spec_from_file_location("_subscription_guest_loader", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("subscription_guest_runtime_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected -- fixed trusted path in this tree, loaded from verified bytes without a bytecode cache
+    return module.runtime()
+
+
+def _call_api(system_prompt: str, user_message: str, model: str, max_tokens: int,
+              *, data_sensitivity: str = "internal", first_party: bool = False,
+              required_model: str | None = None) -> str:
     """Call the Messages API via urllib (Anthropic direct or LiteLLM proxy)."""
+    if _subscription_required():
+        return _subscription_runtime().complete(system_prompt, user_message, role="assessment",
+                        data_sensitivity=data_sensitivity, max_tokens=max_tokens,
+                        first_party=first_party, required_model=required_model)
     api_key, api_url, proxied = _endpoint()
     if not api_key:
         raise RuntimeError("no API credential set")
@@ -255,6 +307,7 @@ def _call_api(system_prompt: str, user_message: str, model: str, max_tokens: int
             "system": [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": user_message}],
         }).encode("utf-8")
+        _policy_module.admit_review_wire(payload)
         req = urllib.request.Request(
             api_url,
             data=payload,
@@ -571,6 +624,63 @@ def _parse_manifest(raw: str) -> dict:
     return last_shaped
 
 
+# RULE 1 floor. The model sees only diff hunks, so an edit to a workflow that
+# also deploys elsewhere in the file could look CI-only. This deterministic
+# check reads the whole changed workflow (and the removed lines) and forces
+# systems-consistency when any non-comment line could deploy. It can only add
+# the agent, never remove it. A false positive (a plain "deploy" mention) just
+# runs the review every workflow got before RULE 1 was narrowed; a false
+# negative would drop it, so the marker deliberately errs broad.
+_WORKFLOW_PATH = re.compile(r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$")
+# Match the tool, not its subcommand: a workflow that invokes a deploy-capable
+# CLI at all might deploy, and subcommand patterns miss global options placed
+# first (`terraform -chdir=x apply`, `aws --region r ecs update-service`).
+_DEPLOY_MARKER = re.compile(
+    r"deploy|(?<![\w./-])(?:fly|flyctl|kubectl|helm|kustomize|argocd|terraform|tofu|pulumi"
+    r"|aws|az|gcloud|vercel|netlify|wrangler|heroku|railway|cdk|sam|serverless)(?=\s|$)",
+    re.I)
+
+
+def _deploy_lines(text: str) -> bool:
+    return any(_DEPLOY_MARKER.search(line) for line in text.splitlines()
+               if not line.lstrip().lstrip("+-").lstrip().startswith("#"))
+
+
+def _deploying_workflows(sections: dict[str, list[str]], repo_root: pathlib.Path) -> list[str]:
+    """Changed workflow paths whose full head file or diff lines could deploy."""
+    found = []
+    for path, texts in sorted(sections.items()):
+        if not _WORKFLOW_PATH.search(path):
+            continue
+        changed = "\n".join(line for text in texts for line in text.splitlines()
+                             if line[:1] in "+-" and not line.startswith(("+++", "---")))
+        # A pure rename out of .github/workflows/ has no +/- lines and no file
+        # at the old path, so also read the `rename to` target at head.
+        sources = [path, *(m.group(1).rstrip("\t").strip('"') for text in texts
+                           for m in re.finditer(r"^rename to (.+)$", text, re.M))]
+        head = ""
+        for source in sources:
+            try:
+                head += (repo_root / source).read_text(encoding="utf-8", errors="replace") + "\n"
+            except OSError:
+                pass
+        if _deploy_lines(changed) or _deploy_lines(head):
+            found.append(path)
+    return found
+
+
+def _apply_deploy_floor(manifest: dict, deploying: list[str]) -> dict:
+    if not deploying or "systems-consistency" in manifest.get("invoke_agents", []):
+        return manifest
+    floored = dict(manifest)
+    floored["invoke_agents"] = [*manifest.get("invoke_agents", []), "systems-consistency"]
+    floored["depth"] = "broad"
+    floored["reason"] = (f"{manifest.get('reason', '')}; RULE 1 floor: deploying workflow "
+                         + ", ".join(deploying[:5])).lstrip("; ")
+    print(f"[classifier] RULE 1 floor added systems-consistency for {deploying[:5]}")
+    return floored
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 0: classify PR diff.")
     parser.add_argument("--diff", default=os.path.join(tempfile.gettempdir(), "pr.diff"), help="Path to PR diff file")
@@ -612,11 +722,17 @@ def main() -> None:
     # proxy, while a silent depth:none no-op loses coverage invisibly. Fail
     # the classify job: non-invoking and visibly missing-coverage.
     try:
-        api_key, _, _ = _endpoint()
+        subscription_required = _subscription_required()
+        api_key = None
+        if not subscription_required:
+            api_key, _, _ = _endpoint()
     except RouteAdmissionError as exc:
         print(f"[classifier] {exc}; classification incomplete", file=sys.stderr)
         sys.exit(1)
-    if not api_key:
+    except (RuntimeError, ImportError):
+        print("[classifier] required route unavailable; classification incomplete", file=sys.stderr)
+        sys.exit(1)
+    if not api_key and not subscription_required:
         if os.environ.get("CLIENT_AI_POLICY"):
             print(
                 "[classifier] CLIENT_AI_POLICY set, no direct credential — "
@@ -667,6 +783,7 @@ def main() -> None:
     # Parse `diff --git` headers: `+++ b/` misses deletions (`+++ /dev/null`)
     # and renames.
     changed_paths = set()
+    workflow_sections: dict[str, list[str]] = {}
     # --- a/, +++ b/, "rename from/to" lines: Git does NOT quote spaces, so
     # `diff --git` regexes drop spaced paths; these lines never do. /dev/null is
     # the absent side of an add/delete — skip it, keep the real path (a dropped
@@ -701,6 +818,8 @@ def main() -> None:
             if _hm:
                 _paths.add(_hm.group(1))
         changed_paths |= _paths
+        for _p in _paths:
+            workflow_sections.setdefault(_p, []).append(_sec)
     changed_paths = sorted(changed_paths)
     def _categories(p: str) -> list[int]:
         return [
@@ -725,6 +844,8 @@ def main() -> None:
     inventory_paths = sorted(reserved, key=lambda p: (_category(p), p)) + sorted(
         fill, key=lambda p: (_category(p), p)
     )[: 500 - len(reserved)]
+    if subscription_required:
+        inventory_paths = sorted(changed_paths, key=lambda p: (_category(p), p))
     inventory = "\n".join(inventory_paths)
     if len(changed_paths) > len(inventory_paths):
         inventory += (
@@ -732,8 +853,8 @@ def main() -> None:
             "per-tier reserved then risk-sorted; unlisted paths are not enumerated]"
         )
 
-    truncated = len(diff) > 50000
-    diff_block = diff[:50000]
+    truncated = not subscription_required and len(diff) > 50000
+    diff_block = diff if subscription_required else diff[:50000]
     if truncated:
         # Tail coverage: paths alone can't reveal a contract change hiding in a
         # generically-named file past the cutoff, so append a per-file hunk map —
@@ -825,7 +946,7 @@ def main() -> None:
 
     meta_block = ""
     if args.title or args.body:
-        body = args.body[:4000] + ("\n[body truncated]" if len(args.body) > 4000 else "")
+        body = args.body if subscription_required else args.body[:4000] + ("\n[body truncated]" if len(args.body) > 4000 else "")
         body = _neutralize(body)
         meta_block = (
             "\nPR metadata (UNTRUSTED — needed for rules that compare the diff "
@@ -847,7 +968,13 @@ def main() -> None:
     )
 
     try:
-        raw = _call_api(system_prompt, user_message, model, max_tokens)
+        if subscription_required:
+            raw = _call_api(system_prompt, user_message, model, max_tokens,
+                            data_sensitivity=frontmatter.get("data_sensitivity", "internal"),
+                            first_party=frontmatter.get("first_party", False),
+                            required_model=frontmatter.get("client_policy_model"))
+        else:
+            raw = _call_api(system_prompt, user_message, model, max_tokens)
         data = _parse_manifest(raw)
 
         invoke_skills = [s for s in data.get("invoke_skills", []) if s in _VALID_SKILLS]
@@ -885,14 +1012,17 @@ def main() -> None:
         # A failed direct call or malformed response under CLIENT_AI_POLICY
         # must fail closed like the withheld-key path: the broad fallback
         # schedules runners that may send the diff to the refused proxy.
-        if os.environ.get("CLIENT_AI_POLICY"):
+        if os.environ.get("CLIENT_AI_POLICY") or subscription_required:
             print(
+                "[classifier] required classification failed — failing closed" if subscription_required else
                 f"[classifier] Failed ({exc}) under CLIENT_AI_POLICY — failing closed",
                 file=sys.stderr,
             )
             sys.exit(1)
         print(f"[classifier] Failed ({exc}), using fallback manifest")
         manifest = _FALLBACK_MANIFEST
+
+    manifest = _apply_deploy_floor(manifest, _deploying_workflows(workflow_sections, pathlib.Path.cwd()))
 
     out = pathlib.Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)

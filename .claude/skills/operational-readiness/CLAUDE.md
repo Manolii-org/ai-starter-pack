@@ -1,7 +1,7 @@
 ---
 name: operational-readiness
-version: 1.0.0
-description: "Checks PRs adding scheduled workflows, cron jobs, or new infrastructure for missing alerting, dead man's switch, runbook reference, and explicit ownership."
+version: 1.1.0
+description: "Review operational readiness for scheduled workflows and data-safety jobs. For explicit CI cost or automation value audits, verify usage, billed spend and accepted outcomes."
 type: skill
 model: haiku
 advisor_model: claude-sonnet-4-6
@@ -51,7 +51,9 @@ This skill receives diff snippets from the orchestration layer (`pr-assessment` 
 - If `SLACK_WEBHOOK_URL`, `HC_*_PING_URL`, or `SENTRY_AUTH_TOKEN` (with a Sentry monitors endpoint) is referenced in an `env:` block at job level or a step `run:` block, treat the notification requirement as satisfied even if the pattern is split across lines.
 - For check 3, a script that already existed before the PR (i.e., is only modified, not added) does NOT need a new runbook entry — only net-new files trigger this check.
 
-## Output Schema
+## PR review output
+
+For the classifier-invoked PR specialist, return this JSON object as the entire response.
 
 ```json
 {
@@ -68,7 +70,7 @@ This skill receives diff snippets from the orchestration layer (`pr-assessment` 
 }
 ```
 
-The `source` field is required — the judge uses it for attribution and Gate 3 deduplication. Return `{"source": "operational-readiness", "findings": []}` if no issues found. Never return prose outside the JSON object.
+The `source` field is required — the judge uses it for attribution and Gate 3 deduplication. Return `{"source": "operational-readiness", "findings": []}` when a PR review has no findings.
 
 ## Severity Guide
 
@@ -122,3 +124,31 @@ Merge Phase 1 and Phase 2 results:
 **Task:** "Is this workflow safe?"
 **What's missing:** No diff provided, no file path, no context about which workflow changed.
 **Result:** Skill cannot determine which schedules exist or which alerting mechanisms are present.
+
+## Existing automation recovery
+
+For a stale wake, missing producer receipt, or partial startup, use
+[Recover an existing unattended run](../autonomy-follow-through/SKILL.md#recover-an-existing-unattended-run).
+Use the owner's existing receipt, deduplication and bounded readiness helpers.
+For a green run that may have skipped deployment, apply
+[release verification](../release-verification/SKILL.md) when installed.
+
+## CI cost and automation value
+
+Use this procedure for an explicit cost or value audit.
+
+1. Align the owner, repositories, billing window, timezone and currency. Read approved usage exports and invoices for the applicable runner and provider. Distinguish raw usage, billable units and net billed cost after included usage or credits. Record rate sources and any missing meter.
+2. Classify each workflow by its actual work and owner. Include repeated attempts, idle capacity and external providers where they are in scope. Deduplicate shared jobs and attribute costs only where the meter supports it.
+3. Join the runs to their existing outcome receipts. Report attempted, observed and accepted outcomes separately. An unknown acceptance stays unknown. Retain raw volume, spend and denominator alongside any cost per accepted outcome.
+4. Compare equivalent periods and workload mix before changing cadence or capacity. Preserve required verification and recovery lanes, and remeasure after the change.
+
+Return one audit summary with the owner and period, usage and billable units,
+net spend and currency, attempted, observed and accepted outcome counts, and
+coverage gaps. With verified spend and a positive accepted count, report cost
+per accepted outcome when acceptance coverage is complete. For partial coverage,
+label any ratio cost per confirmed outcome and report the unknown count or scope.
+Link the meter, invoice and receipt evidence.
+
+For a month with a missing usage export and zero reported spend, report incomplete cost coverage and leave cost per accepted outcome unknown until both inputs are verified.
+
+[GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)

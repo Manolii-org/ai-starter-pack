@@ -1,26 +1,41 @@
 # Cut a release tag via workflow_dispatch.
 # Exists because sandboxed web sessions cannot push tag refs (git wire and
 # REST tag writes are proxy-blocked); this lets any authorised operator or
-# agent cut a version tag through Actions instead. Uses no third-party
-# actions, so there is nothing to SHA-pin.
+# agent cut a version tag through Actions instead.
+#
+# Release identity (plan WS1 item 3): tags are created with a dedicated
+# GitHub App token, not GITHUB_TOKEN, so the App can be the only bypass actor
+# on the `v*` tag creation ruleset. The App's ID (environment variable RELEASE_APP_ID) and
+# key (secret RELEASE_APP_PRIVATE_KEY, held in the reviewer-gated `release`
+# environment restricted to main) are operator-provisioned; the job fails
+# with a clear message when either is absent. See docs/release-identity.md.
+#
+# Pack release tags (vX.Y.Z) also publish a GitHub Release with notes generated from merged PRs, and a source archive
+# with a build-provenance attestation (plan WS3 items 1-2).
 name: Release tag
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag name (vX.Y.Z)"
+        description: "Tag name: pack release vX.Y.Z, or component email-capture-vX.Y.Z / feature-controls-vX.Y.Z[-alpha|beta|rc.N]"
         required: true
       sha:
-        description: "Commit SHA to tag (defaults to main HEAD)"
+        description: "Commit SHA to tag (defaults to main HEAD, must be on main for Pack releases)"
+        required: false
+        default: ""
+      notes:
+        description: "Annotated tag message (defaults to 'Release <tag>')"
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   tag:
+    # Tag writes use the release App token; GITHUB_TOKEN stays read-only.
+    environment: release
     concurrency:
       group: release-tag-${{ inputs.tag }}
       cancel-in-progress: false
@@ -34,16 +49,45 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Refusing tag '$TAG' — must match vX.Y.Z" >&2
+          # Pack releases are bare vX.Y.Z. Components release under their own
+          # prefixed namespace so a component version can never be mistaken
+          # for (or sort among) pack releases; bare v0.x tags are legacy.
+          # Whole-string bash regex: grep matches per line, so a multi-line
+          # input would pass a grep check on its first line.
+          PACK_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          COMPONENT_RE='^(email-capture|feature-controls)-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'
+          if [[ "$TAG" =~ $PACK_RE ]]; then
+            echo "Pack release tag $TAG"
+          elif [[ "$TAG" =~ $COMPONENT_RE ]]; then
+            echo "Component release tag $TAG (existing aliases are retained)"
+          else
+            echo "Refusing invalid tag format — must match vX.Y.Z or <component>-vX.Y.Z" >&2
             exit 1
           fi
+      - name: Require the release App
+        env:
+          APP_ID: ${{ vars.RELEASE_APP_ID }}
+          HAS_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APP_ID" ] || [ "$HAS_KEY" != "true" ]; then
+            echo "::error::Release App not configured: set variable RELEASE_APP_ID and secret RELEASE_APP_PRIVATE_KEY in the 'release' environment. Tags are never created with GITHUB_TOKEN (the v* tag creation ruleset admits only the App). See docs/release-identity.md." >&2
+            exit 1
+          fi
+      - name: Mint release App token
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
       - name: Create tag ref
         id: create
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ inputs.sha }}
+          NOTES: ${{ inputs.notes }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -51,14 +95,33 @@ jobs:
             # Bearer token via stdin (-H @-), never argv — argv is world-readable in ps.
             SHA=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -H @- \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$REPO/commits/main" | python3 -c "import json,sys; print(json.load(sys.stdin)['sha'])")
+              "https://api.github.com/repos/$REPO/commits/main" | python3 -c "import json,re,sys; value=json.load(sys.stdin)['sha']; print(value) if isinstance(value,str) and re.fullmatch('[0-9a-f]{40}',value) else sys.exit('Invalid full SHA response')")
           fi
           # Validate the FINAL sha (supplied or resolved) as a full commit hash
           # and serialise the payload — never interpolate into JSON.
-          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "Refusing sha '$SHA' — must be a full 40-char lowercase hex commit hash" >&2
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing source identity — must be one full 40-char lowercase hex commit hash" >&2
             exit 1
           fi
+          # A main-only dispatch still accepts an explicit source SHA.
+          # Confirm it is on main before creating any stable release objects.
+          if [[ "$TAG" == v* ]]; then
+            if ! printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -H @- \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/compare/$SHA...main?per_page=1" |
+              python3 -c '
+          import json
+          import sys
+
+          comparison = json.load(sys.stdin)
+          if comparison.get("behind_by") != 0 or comparison.get("status") not in {"identical", "ahead"}:
+              sys.exit(1)
+          '; then
+              echo "Refusing Pack release — source commit must be reachable from main" >&2
+              exit 1
+            fi
+          fi
+
           # ANNOTATED, not lightweight. `README.md` and master's CLAUDE.md both
           # describe pack releases as annotated tags, and v1.7.0–v1.7.3 are —
           # but v1.7.4, the first cut by this workflow, is a bare commit ref
@@ -66,15 +129,15 @@ jobs:
           # silently broke the stated convention. Creating the tag OBJECT first
           # and pointing the ref at it restores it.
           echo "Creating annotated tag object for $SHA as $TAG"
-          TAG_PAYLOAD=$(TAG="$TAG" SHA="$SHA" python3 -c "import json,os; print(json.dumps({'tag': os.environ['TAG'], 'message': 'Release ' + os.environ['TAG'], 'object': os.environ['SHA'], 'type': 'commit'}))")
+          TAG_PAYLOAD=$(TAG="$TAG" SHA="$SHA" NOTES="$NOTES" python3 -c "import json,os; print(json.dumps({'tag': os.environ['TAG'], 'message': os.environ['NOTES'] or 'Release ' + os.environ['TAG'], 'object': os.environ['SHA'], 'type': 'commit'}))")
           TAG_SHA=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -X POST \
             -H @- \
             -H "Accept: application/vnd.github+json" \
             -H "Content-Type: application/json" \
             "https://api.github.com/repos/$REPO/git/tags" \
-            -d "$TAG_PAYLOAD" | python3 -c "import json,sys; print(json.load(sys.stdin)['sha'])")
+            -d "$TAG_PAYLOAD" | python3 -c "import json,re,sys; value=json.load(sys.stdin)['sha']; print(value) if isinstance(value,str) and re.fullmatch('[0-9a-f]{40}',value) else sys.exit('Invalid full SHA response')")
 
-          if ! printf '%s' "$TAG_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+          if [[ ! "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Tag object creation did not return a sha — refusing to create the ref" >&2
             exit 1
           fi
@@ -88,53 +151,110 @@ jobs:
             -H "Content-Type: application/json" \
             "https://api.github.com/repos/$REPO/git/refs" \
             -d "$PAYLOAD"
-          # Published so the alias step reuses the sha resolved HERE. Re-reading
-          # /commits/$TAG there would race tag-ref replication and 404.
+          # Publish the exact selected commit for downstream read-only evidence.
+          # No alias is changed and no subsequent step re-resolves this source.
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
-      # REUSABLE-WORKFLOWS.md documents `v1` as a MOVING major alias that
-      # Renovate tracks, and pr-assessment-reusable.yml defaults its hydration
-      # `pack_ref` to it — but nothing ever moved it, so `v1` sat on v1.7.2
-      # while releases ran ahead to v1.8.0. Consumers extending the alias
-      # silently got stale content. Move it here so the documented contract is
-      # the enforced one.
-      - name: Move major-version alias
+      # Legacy major aliases remain at their existing identities. Publishing
+      # an immutable release must not activate code in unqualified consumers.
+      # Consumer automation adopts the exact commit through owning gates.
+
+  publish:
+    # GitHub Release + attested source archive for pack tags. Component tags
+    # keep their own distribution workflows.
+    name: publish GitHub Release
+    needs: tag
+    if: ${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.tag.outputs.tagged_sha }}
+          persist-credentials: false
+      - name: Build source archive
+        id: archive
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          SHA: ${{ steps.create.outputs.sha }}
-          REPO: ${{ github.repository }}
+          SHA: ${{ needs.tag.outputs.tagged_sha }}
         run: |
           set -euo pipefail
-          MAJOR="${TAG%%.*}"          # v1.9.0 -> v1
-          # inputs.sha is empty when the caller defaulted to main HEAD, so take
-          # the sha the create step actually tagged.
-          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "Create step published no usable sha — leaving $MAJOR unmoved" >&2
-            exit 1
-          fi
-          # Lightweight on purpose: a moving alias cannot be an annotated tag
-          # object, and this matches how upstream actions publish @v<major>.
-          PAYLOAD=$(SHA="$SHA" python3 -c "import json,os; print(json.dumps({'sha': os.environ['SHA'], 'force': True}))")
-          # PATCH updates an existing alias; a first-ever major needs POST.
-          if printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -X PATCH \
-              -H @- \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/json" \
-              "https://api.github.com/repos/$REPO/git/refs/tags/$MAJOR" \
-              -d "$PAYLOAD" >/dev/null; then
-            echo "Moved $MAJOR -> $SHA"
-          else
-            CREATE=$(MAJOR="$MAJOR" SHA="$SHA" python3 -c "import json,os; print(json.dumps({'ref': 'refs/tags/' + os.environ['MAJOR'], 'sha': os.environ['SHA']}))")
-            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -X POST \
-              -H @- \
-              -H "Accept: application/vnd.github+json" \
-              -H "Content-Type: application/json" \
-              "https://api.github.com/repos/$REPO/git/refs" \
-              -d "$CREATE"
-            echo "Created $MAJOR -> $SHA"
-          fi
+          NAME="ai-starter-pack-${TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="ai-starter-pack-${TAG}/" -o "$NAME" "$SHA"
+          sha256sum "$NAME" | tee "$NAME.sha256"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.archive.outputs.name }}
+      - name: Mint release App token
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Create release with generated notes
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          NAME: ${{ steps.archive.outputs.name }}
+          SHA: ${{ needs.tag.outputs.tagged_sha }}
+        run: |
+          set -euo pipefail
+          # With assets, gh uploads to a draft before publishing. Immutable
+          # releases prevent adding assets after the release becomes public.
+          gh release create "$TAG" "$NAME" "$NAME.sha256" \
+            --repo "$REPO" --verify-tag --generate-notes --latest --title "$TAG"
+          {
+            echo "### Release $TAG published"
+            printf 'Archive source commit: `%s`\n' "$SHA"
+            echo "Verify with: gh attestation verify $NAME -R $REPO --signer-workflow $REPO/.github/workflows/release-tag.yml --source-ref refs/heads/main"
+          } >> "$GITHUB_STEP_SUMMARY"
 
+  security-diff:
+    # Reviewer aid for consumers' grouped Renovate PR: what changed in
+    # triggers, permissions, secrets, external uses, event expressions in run:
+    # and hosts since the previous pack release. Report only — never blocks.
+    name: release security diff
+    needs: tag
+    if: ${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '["ubuntu-slim"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.tag.outputs.tagged_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: '3.12'
+      - name: Diff against previous pack release
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r config/workflow-security-requirements.txt
+          git fetch --quiet --tags origin
+          # No grep filter: under pipefail an empty match (first release) would
+          # abort the step. awk already keeps only versions strictly below TAG.
+          PREV=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V \
+            | awk -v t="$TAG" 'BEGIN{split(substr(t,2),c,".")} {split(substr($0,2),p,"."); if (p[1]<c[1] || (p[1]==c[1] && (p[2]<c[2] || (p[2]==c[2] && p[3]<c[3])))) last=$0} END{print last}')
+          if [ -z "$PREV" ]; then
+            echo "No earlier pack release tag; nothing to diff" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/release-security-diff.py --base "$PREV" --head HEAD \
+            --summary "$GITHUB_STEP_SUMMARY" > /dev/null
 
   outcome:
     name: release tag — explicit outcome

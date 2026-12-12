@@ -2,12 +2,12 @@
   "schema": "agent-validation-source/v1",
   "source": "ai-starter-pack",
   "files": {
-    "scripts/agent-check.py": "2678f3c7185811da31a86b69c00ab64673dc5ea7a654aa9a7ee935d09ce88881",
-    "scripts/sync-agent-validation.py": "c58c5b98230fdd10be6fb7f5f18593530cf553bb5e2284f0498112d5a63c84d6",
-    "scripts/install-agent-validation.py": "e743d23c3f701a5de71c50583c2c3dc03ce8c139adb718064bd2dd9062ab0bc2",
-    "scripts/tests/test_agent_check.py": "38efcffeaeaae1db1d4108f285bfe1451fea1cbe0d584fb79cd4b1762953f707",
-    "docs/agent-validation.md": "85444a66cd9bff2c0d83b65d2fa4189a2110674320ff2435998f658aded0141b",
-    ".claude/skills/agent-validation/SKILL.md": "3e4a8fc344c16f9980e0bb392a34f05100c24c24924eb5298d3695fc178db486"
+    "scripts/agent-check.py": "ffae1c2f1bac5ebac2580bb5ec3fb8822e5d4fef75cd945464575fe074c303b3",
+    "scripts/sync-agent-validation.py": "d4ae4b08d833212dcd0d6e4ebba6bc99731f77573fa6599dfa113c25c1bb9407",
+    "scripts/install-agent-validation.py": "96ea6f744615769043cf398abb0e4a6645632d589a2a1835c2ce5262908acdef",
+    "scripts/tests/test_agent_check.py": "8032b458e43b6bd8239339d0cba9759faf5015e051f49d62c52238850d27f1d1",
+    "docs/agent-validation.md": "d79ee5b1f263432528a173b0587aa6c2ffc86b69c1b4d3443e63aa695015ad7c",
+    ".claude/skills/agent-validation/SKILL.md": "bad9635e7b332e67df7eed144925a495af5e832a45fdbca2b54f01e15af9d880"
   },
   "recipes": "repository-owned"
 }

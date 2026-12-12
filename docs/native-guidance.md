@@ -1,7 +1,7 @@
 # Shared adaptable-development policy delivery
 
 The standing policy is authored once in
-`.claude/skills/adaptable-development/SKILL.md` (version `1.0.1`, 276 body words).
+`.claude/skills/adaptable-development/SKILL.md` (version `1.0.3`, 350 body words).
 Detailed procedures use the existing skills system:
 `design-feature-adoption` and `compatibility-improvement`. Root triggers select
 them before implementation; unrelated trivial tasks remain proportionate.
@@ -106,14 +106,16 @@ scope contracts. Never hand-edit generated plugin/registry skills.
 
 For an established private mirror that must keep its other platform versions,
 preview the bounded generation with `scripts/build-registry.py --policy-only
---registry-root <mirror>/registry --check`, then omit `--check` to regenerate only
-the six public skill/eval assets. The same exclusive editing window applies:
+--registry-root <mirror>/registry --check`, then omit `--check` to regenerate
+the six public skill/eval assets and their native guidance writer. The same
+exclusive editing window applies:
 keep the registry root and all its ancestors stable, and pause external writers
 through preview/apply/check. A startup symlink check does not protect against
 arbitrary concurrent ancestor replacement. Inspect the diff and run the mirror's
 existing lint/PR gates. This does not refresh unrelated components, private
-plugins, workflow pins or model routing. Use the resolver from the reviewed
-pack revision when the consumer's vendored resolver predates native delivery.
+plugins, workflow pins or model routing. Use the resolver and adjacent writer
+from the same reviewed pack revision for preview, apply and check. This pairs
+the updated cutover and retirement triggers with their generated Cursor rule.
 
 Rollback by reverting the consumer's owning policy-install/update commit via
 its normal PR path, including the native lock and managed blocks/files. Keep
@@ -127,3 +129,46 @@ engineering/design/testing tags for stricter consumer manifest checks. Policy an
 procedure bodies are unchanged from `1.0.0`; existing reviewed installations may
 retain that recorded version until their normal update. Report installed version
 and source hash explicitly; do not claim byte parity across different revisions.
+
+
+Policy `1.0.2` adds essential owner continuation to the existing native loaders:
+actionable feedback and CI repair, independent exact-head review, protected merge,
+and requested post-merge verification retain one owner and original commitments.
+External waits retain an accepted wake and bounded recovery. Native queued input
+requires qualification on the actual host; scheduled delivery alone proves no
+execution. Permissions, budgets and human holds stay authoritative. Detailed
+Codex Goal/Queue guidance is in the existing autonomy-follow-through skill.
+
+Deliver this policy through the existing bounded native-guidance and private-mirror
+policy refresh; do not upgrade an entire framework/runtime merely to obtain it.
+For a separate policy-only manifest, pass its path to
+`ai-resolve.py --native-guidance --manifest <path>` consistently for preview,
+apply and check, and retain the source revision in the native lock.
+Keep existing full-framework manifests, runtime pins, provider settings and local
+release instructions. Report installed, loaded and behavior-verified independently.
+
+Enable `feature_flags.native_guidance_continuation: true` in the policy manifest
+to deliver the detailed continuation skill, review-evidence companion and cases through the same checked
+writer. The default three-skill mode remains supported. Preview private-mirror
+refresh with `build-registry.py --policy-only --include-continuation
+--registry-root <mirror>/registry --check`; omit `--check` to apply. This changes
+only the selected public policy assets, preserving the mirror's framework version and
+universe content. A previously managed continuation asset cannot be silently
+removed by disabling the option or running an older installer.
+
+The manifest flag selects consumer installation; mirror refresh selects assets
+independently with `--include-continuation`. Select both for the detailed-skill
+rollout.
+
+This flag installs policy, not a running owner client, event broker or checkpoint
+runtime. Qualify those separately on the actual owning host. Missing transport
+holds future monitoring; it does not stop independent authorized implementation.
+The review companion is required and uses the same pin, atomic-write and managed
+ownership checks as the skill. Missing companion content fails the whole install
+before any consumer file changes.
+
+Continuation refresh also carries the matching native-policy writer. Adopt the
+resolver entrypoint, writer, skill and companion together: older installers copy
+only the skill/cases and cannot satisfy this contract. Review private-mirror and
+consumer changes before application; retain local provider/authority controls and
+existing owners. Installing these assets is not behavioral/runtime qualification.

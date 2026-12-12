@@ -57,7 +57,7 @@ langfuse_telemetry:
 
 codex_adversarial:
   type: bool
-  help: Cross-provider adversarial PR review agent. Requires OPENAI_API_KEY.
+  help: Optional native Codex MCP adversarial agent; separate from subscription CLI review. Configure its MCP provider credentials separately.
   default: false
 
 mesh_telemetry:
@@ -85,6 +85,34 @@ cost_profile:
     - standard
     - lean
   default: standard
+
+# ── Isolation profile (D-c / D-f: opt-in in v1) ────────────────────────────
+# 'standard' renders exactly what earlier releases rendered. 'strict' is for
+# tenants that cannot use maintainer-hosted services (LiteLLM proxy, Knowledge
+# Layer, Langfuse, the maintainer's Doppler, mesh telemetry): hooks-only
+# .claude/settings.json (no bypassPermissions, no
+# skipDangerousModePermissionPrompt, no model/env/telemetry keys) and none of
+# the maintainer-coupled CI callers or LiteLLM deploy/publish files.
+isolation_profile:
+  type: str
+  help: "'standard' (default, unchanged) or 'strict' (no maintainer-hosted service coupling, hooks-only settings.json)"
+  choices:
+    - standard
+    - strict
+  default: standard
+  validator: >-
+    {% if isolation_profile == 'strict' and (oss_routing or kl_integration or langfuse_telemetry or mesh_telemetry) %}
+    isolation_profile=strict excludes maintainer-hosted services: set oss_routing, kl_integration, langfuse_telemetry and mesh_telemetry to false
+    {% endif %}
+
+codex_review:
+  type: bool
+  help: Ship code/security requests and the trusted worker lifecycle (owner-authorised private CI profiles or explicit legacy OIDC). Defaults on for 'standard' and off for 'strict'.
+  default: "{{ isolation_profile == 'standard' }}"
+  validator: >-
+    {% if codex_review and isolation_profile == 'strict' %}
+    isolation_profile=strict excludes the Codex review workflows (private CI requires its own trusted account host): set codex_review to false
+    {% endif %}
 
 # The source pack uses origin/main; new instances choose their own existing
 # integration ref. Later updates preserve the repository-owned recipe.
@@ -162,6 +190,36 @@ _exclude:
   - .svn
   - .svn/**
   # Pack-internal scaffolding (never ships)
+  # Synthetic qualification is source-repository CI, not a consumer workflow.
+  - .github/workflows/codex-review-isolation-proof.yml
+  - tests/codex_review_isolation_probe.py
+  - tests/test_codex_review_isolation_probe.py
+  - tests/test_codex_automation_adapter.py
+  - tests/test_codex_automation_guest.py
+  - tests/test_codex_automation_patch.py
+  - tests/test_codex_automation_receipts.py
+  - tests/test_codex_automation_worker.py
+  - tests/test_codex_automation_hosted.py
+  # Pack-only product docs and contract tests: they describe and test this
+  # repository (copier.yml, schemas/), which never renders into an instance.
+  - /SECURITY.md
+  - /CONTRIBUTING.md
+  - /docs/install-upgrade-rollback.md
+  - /docs/compatibility-policy.md
+  - /docs/support-boundaries.md
+  - /docs/telemetry.md
+  - /docs/platform-connection.md
+  - tests/test_ai_manifest_schema_minor.py
+  - tests/test_platform_connection_contract.py
+  # Pack-only: consumers call these reusables by pinned SHA, never a local copy.
+  - .github/workflows/codex-automation-request-reusable.yml
+  - .github/workflows/codex-automation-worker-reusable.yml
+  # The pack's own leaf context manifest (master context governance); a rendered
+  # instance must author its own, never inherit the template's identity.
+  - /.ai/repo-context.yaml
+  # Pack estate policy. consumer_repository is this repo; a rendered consumer
+  # must commit its own admission file rather than inherit this one.
+  - /.ai/capabilities.json
   # Renovate preset: consumers extend it remotely via
   # "github>Manolii-org/ai-starter-pack" — copying it into a rendered repo
   # would shadow the shared preset with a stale local snapshot.
@@ -176,6 +234,13 @@ _exclude:
   - tests/test_feature_controls_distribution.py
   - scripts/feature-controls-release.py
   - scripts/feature-controls-upgrade.py
+  # The readiness action loads the SDK from this immutable component checkout.
+  # Consumers reference it remotely; copying these files without the SDK breaks it.
+  - scripts/feature-release-check.py
+  - /.github/actions/feature-release-policy
+  - /.github/actions/feature-release-policy/**
+  - /.feature-controls
+  - /.feature-controls/**
   - /docs/feature-controls-distribution.md
   - /package.json
   - /package-lock.json
@@ -189,11 +254,21 @@ _exclude:
   # consumer-owned Renovate configuration during copy/update.
   - renovate.json
   - docs/renovate-preset.md
+  # Pack-only release docs and the opt-in pack-patch preset (WS3).
+  - pack-patch-automerge.json
+  - docs/release-identity.md
+  - docs/plugin-identity.md
   - pack.manifest.yml
   - .brand
   - .brand/**
   - scripts/render-pack.py
   - scripts/build-plugin.py
+  # Maintainer tool + its drift test: regenerates the pack's own
+  # REUSABLE-WORKFLOWS.md matrix; consumers call the reusables by tag.
+  - scripts/gen-reusable-matrix.py
+  - tests/test_reusable_matrix.py
+  # Pack-maintenance test: checks the pack's ported docs against the pack tree.
+  - tests/test_doc_path_references.py
   # Pack-only: the reusable workflow checks it out from the pack at pack_ref
   # (never a caller copy, since it holds the TypeSafe key).
   - scripts/jev_judge_shadow.py
@@ -201,6 +276,11 @@ _exclude:
   # Template-repo-only test (needs copier.yml + .brand; also carries brand
   # literals in assertions that would trip the unbranded brand-leak scan)
   - tests/test_copier_render.py
+  # Pack-only runtime contract reads maintainer manifests and generated mirrors.
+  - tests/test_node_runtime_contract.py
+  # A native installation receipt belongs to the consumer's explicit resolver
+  # adoption. Never copy the maintainer's receipt into another repository.
+  - .ai/native-guidance-lock.json
   # Template-repo-only test: asserts on default.json and the maintainer-only
   # renovate.json, both excluded from rendered consumers.
   - tests/test_renovate_config.py
@@ -209,6 +289,14 @@ _exclude:
   # also carries its own skipif guard, so an instance that already has a copy
   # skips rather than fails.
   - tests/test_hydrate_assessment.py
+  - tests/test_assessment_sast_failure.py
+  # Template-repo-only test: asserts on the pack root's .devin-plugin/plugin.json
+  # meta-plugin, which is not rendered; shipping it aborts the instance's pytest
+  # at collection.
+  - tests/test_devin_meta_plugin.py
+  # Pack proxy callback SDK-shape regressions use the owning CI test dependency.
+  # Consumer applications own their deployed proxy SDK and its integration tests.
+  - tests/test_advisor_fallback_envelope.py
   # Template-repo-only test: asserts on plugin/manolii-framework/, a build
   # artifact excluded below. Shipping it would require guessing at runtime
   # whether a checkout is the pack or a consumer; every filename signal
@@ -216,6 +304,7 @@ _exclude:
   - tests/test_pack_plugin_parity.py
   # Same shape: asserts on plugin/ build artifacts that never render.
   - tests/test_watch_pr_subscribe_split.py
+  - tests/test_watch_pr_continuity.py
   # Build artifacts / caches
   - .ruff_cache
   - .ruff_cache/**
@@ -262,12 +351,68 @@ _exclude:
   - scripts/registry-lint.py
   - scripts/bootstrap-mirror.py
   - tests/test_registry.py
+  - tests/_registry_cases_*.py
   - tests/test_native_guidance.py
+  - tests/test_delivery_component_distribution.py
+  - tests/test_session_terminal_callers.py
+  - scripts/tests/test_agent_validation_layout.py
+  # Source-scope control qualification and the non-executing projection
+  # foundation are Pack-owned; portable consumers keep their existing recipe.
+  - scripts/tests/test_source_scope_boundary.py
+  - scripts/tests/test_source_projection.py
+  - scripts/lib/source_projection.py
+  # The reviewed source executor is an additive Linux Pack qualification only.
+  # Portable installations do not contain its OS/runtime adapter or tests.
+  - scripts/lib/source_executor.py
+  - scripts/tests/test_source_executor.py
+  - scripts/source-adapter-probe.py
+  - scripts/tests/test_source_adapter_probe.py
+  - docs/source-only-execution.md
+  # Native owner transport remains local to the public Pack.
+  - scripts/ci/native_owner_recipe.py
+  - .github/workflows/native-owner-recipe.yml
+  - docs/native-owner-recipe.md
+  - tests/test_native_owner_recipe.py
+  # Release capability consumers use the portable action and their own product
+  # qualification. These suites require the Pack-only registry/build machinery.
+  - scripts/tests/test_release_manifest.py
+  - scripts/tests/test_release_admission_git.py
+  - scripts/tests/test_release_vector.py
+  - scripts/tests/test_release_source_policy.py
+  - scripts/tests/fixtures/release-manifest.c435.py
+  - scripts/tests/test_release_validation_gate.py
+  - scripts/tests/fixtures/release-manifest.v1.json
+  - scripts/tests/fixtures/release-manifest.v2.json
   - .github/workflows/registry-lint.yml
   # Pack-only contract caller (require_contract: true would fail legacy
   # instances whose instance-owned CLAUDE.md predates the anchored sections).
   # Consumers adopt via their own caller of claude-md-contract-reusable.yml.
   - .github/workflows/claude-md-contract.yml
+  # Pack-only workflow-security gate + its baseline of the PACK's own zizmor
+  # findings (a consumer's findings differ, so it would fail on first render),
+  # and the test that asserts on them. Consumers adopt via a caller of
+  # workflow-security-reusable.yml and generate their own baseline.
+  - .github/workflows/workflow-security.yml
+  # Pack-only source scan of distributed skills (scan once at the source);
+  # consumers fetch the gate at a pinned pack_ref when they need it. The
+  # matching test asserts on the excluded workflow and gate script, so a
+  # rendered consumer would fail at collection without excluding it too.
+  - .github/workflows/skill-scan.yml
+  - scripts/skill-scan-gate.py
+  - config/zizmor-baseline.json
+  - tests/test_workflow_security.py
+  # Pack-only (WS1): Scorecard publishes results for this public repo only,
+  # and the commit-email guide is for pack maintainers.
+  - .github/workflows/scorecard.yml
+  - docs/commit-email-hygiene.md
+  # Pack-only supply-chain controls for this public repo (WS2): dependency
+  # review of the pack's own PRs, the admission regression test over the
+  # pack's own workflows, and the maintainer docs for them.
+  - .github/workflows/dependency-review.yml
+  - tests/test_privileged_event_admission.py
+  - docs/managed-settings-allowlist.md
+  - docs/egress-allowlist.md
+  - tests/test_security_assurance_reusables.py
   # Template-internal master content — present only in the master's
   # distribution copy (templates/ai-starter-pack/), declared TEMPLATE_ONLY in
   # scripts/check-pack-mirror-drift.py. Excluded so a render of the template
@@ -299,13 +444,47 @@ _exclude:
   - "{% if not codex_adversarial %}.claude/agents/codex-adversarial.md{% endif %}"
   - "{% if not mesh_telemetry %}mesh-contract.yaml.template{% endif %}"
   - "{% if cost_profile == 'lean' %}.github/workflows/monitor-litellm.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-pr-review.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-security-diff-scan.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-review-worker.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-review-recovery.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-automation-request.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-automation-worker.yml{% endif %}"
+  - "{% if not codex_review %}scripts/ci/codex-automation-worker.json{% endif %}"
+  - "{% if not codex_review %}scripts/ci/codex-automation-runtime{% endif %}"
+  - "{% if not codex_review %}tests/test_codex_review_workflows.py{% endif %}"
+  - "{% if not codex_review %}tests/test_codex_automation_request.py{% endif %}"
+  # isolation_profile=strict: the maintainer's Doppler / LiteLLM / fleet-coupled files.
+  - "{% if isolation_profile == 'strict' %}.github/workflows/setup-env-secret.yml{% endif %}"
+  - "{% if isolation_profile == 'strict' %}.github/workflows/dependabot-manual-automerge.yml{% endif %}"
+  - "{% if isolation_profile == 'strict' %}.github/workflows/monitor-litellm.yml{% endif %}"
+  - "{% if isolation_profile == 'strict' %}.github/workflows/publish-litellm-product-release.yml{% endif %}"
+  - "{% if isolation_profile == 'strict' %}deploy/litellm-proxy{% endif %}"
+  - "{% if isolation_profile == 'strict' %}litellm-product{% endif %}"
+  - "{% if isolation_profile == 'strict' %}config/litellm-effective-config.example.yaml{% endif %}"
+  - "{% if isolation_profile == 'strict' %}config/litellm-product-profile.example.json{% endif %}"
+  - "{% if isolation_profile == 'strict' %}scripts/setup-litellm.sh{% endif %}"
+  - "{% if isolation_profile == 'strict' %}scripts/build-litellm-product-asset.py{% endif %}"
+  - "{% if isolation_profile == 'strict' %}scripts/render-litellm-product-profile.py{% endif %}"
+  - "{% if isolation_profile == 'strict' %}tests/test_litellm_product_asset.py{% endif %}"
+  - "{% if isolation_profile == 'strict' %}tests/test_render_litellm_product_profile.py{% endif %}"
+  - "{% if isolation_profile == 'strict' %}scripts/tests/test_dependabot_manual_automerge.py{% endif %}"
+  - "{% if isolation_profile == 'strict' %}tests/test_openrouter_retention_policy.py{% endif %}"
   - "*.zip"
 
 # Instance-owned files: written on first copy, never overwritten by
 # `copier update` (report §4 Lever A / ADR-0023 Decision 1).
 _skip_if_exists:
+  - scripts/ci/codex-review-worker.json
+  - scripts/ci/codex-automation-worker.json
   - CLAUDE.md
   - config/agent-checks.json
+  # QA framework owner config + host hook files a consumer may already own
+  # (docs/qa-framework.md § Adopting). Written on first copy only.
+  - config/qa.json
+  - .cursor/hooks.json
+  - .codex/hooks.json
+  - .githooks/pre-push
   - .claude/model-routing.json
   - .claude/mcp.json
   - .claude/hooks/session-start.sh

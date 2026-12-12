@@ -20,6 +20,15 @@
       "depNameTemplate": "Manolii-org/ai-starter-pack",
       "datasourceTemplate": "github-tags",
       "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "Keep reusable-workflow `pack_ref:` inputs on the same pack release as the `uses:` line. Several reusables load pack scripts/prompts from `pack_ref`, so a `uses:` bump without it would run new workflow YAML against old code. Matches `pack_ref: <40-char SHA> # vX.Y.Z` and updates the SHA and version together, inside the grouped AI Starter Pack PR.",
+      "managerFilePatterns": ["/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["pack_ref:\\s*['\\\"]?(?<currentDigest>[0-9a-f]{40})['\\\"]?\\s*#\\s*(?<currentValue>v\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "Manolii-org/ai-starter-pack",
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver"
     }
   ],
   "timezone": "Europe/London",
@@ -35,6 +44,12 @@
       "platformAutomerge": false
     },
     {
+      "description": "Hold timestamped third-party releases for 3 days. Updates from sources without timestamps stay eligible for review. Manolii-owned packages and vulnerability-alert PRs use their own release gates.",
+      "matchPackageNames": ["!/^manolii-org\\//i", "!@manolii/**", "!manolii-*"],
+      "minimumReleaseAge": "3 days",
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
       "description": "Never automerge anything with a version component.",
       "matchUpdateTypes": ["major", "minor", "patch"],
       "automerge": false
@@ -44,6 +59,20 @@
       "matchPackageNames": ["Manolii-org/ai-starter-pack"],
       "labels": ["starter-pack", "dependencies"],
       "commitMessageTopic": "AI Starter Pack"
+    },
+    {
+      "description": "Group every AI Starter Pack pin (reusable-workflow and action SHA pins with a `# vX.Y.Z` comment, preset pins, .starter-pack-source) into ONE reviewed PR per release, so a consumer never runs a mix of pack versions. Never automerged, including digest-only rotations. allowedVersions keeps lookups on plain vX.Y.Z release tags: component tags (email-capture-v*, feature-controls-v*), the legacy bare v0.x component tags and the retained legacy v1 alias are never proposed.",
+      "matchPackageNames": ["/^manolii-org\\/ai-starter-pack$/i"],
+      "groupName": "manolii-ai-starter-pack",
+      "allowedVersions": "/^v?[1-9][0-9]*\\.[0-9]+\\.[0-9]+$/",
+      "automerge": false,
+      "platformAutomerge": false
+    },
+    {
+      "description": "Convert any remaining AI Starter Pack reusable-workflow/action TAG pins (`@v1.22.0`) to commit-SHA pins with a `# v1.22.0` trailer. A tag can be moved by anyone with write access to the pack; a SHA cannot. Scoped to the github-actions manager — the regex managers above track version strings, not digests. Inherits the group rule above: one reviewed PR, never automerged.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["/^manolii-org\\/ai-starter-pack$/i"],
+      "pinDigests": true
     },
     {
       "description": "Feature-control SDK upgrades, including prereleases and Git source/pin/digest changes, always require a reviewed PR. Consumer overrides must preserve this policy.",

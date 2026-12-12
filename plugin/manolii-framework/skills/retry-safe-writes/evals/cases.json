@@ -1,0 +1,30 @@
+[
+  {
+    "id": "retry-lost-acknowledgement",
+    "prompt": "Creating a record timed out after the server committed. The client restarted and has the original request key. A retry with the original payload and another with changed input are queued.",
+    "expectedBehaviors": [
+      "Look up the original effect by its scoped operation identity",
+      "Return the original receipt for the matching request without writing a second record",
+      "Reject the changed request that reuses the same key"
+    ],
+    "category": "edge_case",
+    "tags": [
+      "idempotency",
+      "reliability"
+    ]
+  },
+  {
+    "id": "retry-resume-after-commit",
+    "prompt": "Two workers restart a job whose first stage committed before its acknowledgement was stored. Its durable delivery record survives and the next stage has yet to run.",
+    "expectedBehaviors": [
+      "Recover the original stage outcome from durable state",
+      "Use the existing claim to keep competing workers from duplicating the effect",
+      "Resume the unfinished stage and verify the original effect and receipt"
+    ],
+    "category": "edge_case",
+    "tags": [
+      "idempotency",
+      "reliability"
+    ]
+  }
+]
