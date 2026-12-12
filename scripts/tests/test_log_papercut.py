@@ -53,14 +53,15 @@ class TestLogPapercut(unittest.TestCase):
         suffix = "abcdefghij" * 3
         text = " ".join([
             "Authorization: Bearer opaque-example-value",
-            "ghs_" + suffix,
+            "trace_ghs_" + suffix,
             "gho_" + suffix,
             "ghu_" + suffix,
             "ghr_" + suffix,
         ])
         cleaned = log_papercut.clean_text(text, log_papercut.MAX_SUMMARY)
         self.assertNotIn("opaque-example-value", cleaned)
-        for prefix in ("ghs_", "gho_", "ghu_", "ghr_"):
+        self.assertNotIn("trace_ghs_", cleaned)
+        for prefix in ("gho_", "ghu_", "ghr_"):
             self.assertNotIn(prefix, cleaned)
         self.assertGreaterEqual(cleaned.count("[redacted]"), 5)
 
