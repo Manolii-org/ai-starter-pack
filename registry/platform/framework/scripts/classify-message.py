@@ -756,6 +756,23 @@ def main():
         # Trust the routing to stay efficient — these notes inform, they do not redirect.
         transcript_path = data.get("transcript_path")
         session_spend = _compute_session_spend(transcript_path)
+        # Share the host-derived cumulative cost snapshot with later hook processes.
+        # The snapshot is numeric metadata only; prompt text is never written.
+        try:
+            _scripts_dir = os.path.dirname(os.path.abspath(__file__))
+            if _scripts_dir not in sys.path:
+                sys.path.insert(0, _scripts_dir)
+            import skill_telemetry  # type: ignore
+
+            _skill_sid = str(data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
+            if _skill_sid:
+                _cost_root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or _REPO_ROOT)
+                skill_telemetry.record_cost_snapshot(_cost_root, _skill_sid, session_spend)
+        except (ImportError, OSError, TypeError, ValueError, RuntimeError) as _skill_cost_err:
+            print(
+                f"classify-message: skill cost snapshot failed open: {_skill_cost_err}",
+                file=sys.stderr,
+            )
         _circuit_note: str | None = None
         if session_spend >= _HARD_LIMIT_USD:
             _circuit_note = (

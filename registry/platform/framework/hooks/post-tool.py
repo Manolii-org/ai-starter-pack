@@ -336,6 +336,22 @@ try:
 except Exception as exc:
     _emit(f"[post-tool] response-hygiene scan skipped: {type(exc).__name__}")
 
+# ── Skill invocation telemetry ───────────────────────────────────────────────
+# Metadata only: invocation name, content blob SHA, caller class, provider,
+# outcome and cost snapshot when the host exposes one. Never prompt/argument text.
+if tool_name == "Skill":
+    try:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import skill_telemetry
+
+        skill_telemetry.emit_from_skill_tool(
+            data,
+            repo_root=Path(_proj) if _proj else REPO_ROOT,
+        )
+    except Exception as exc:
+        print(f"post-tool: skill telemetry skipped: {type(exc).__name__}", file=sys.stderr)
+
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
 if tool_name not in EDIT_TOOLS:
     _flush_output()

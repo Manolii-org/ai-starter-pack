@@ -115,6 +115,10 @@ env:
 jobs:
   migration-run:
     runs-on: ${{ inputs.runs_on }}
+    # Least privilege: this job only checks out and runs migrations against
+    # its own service container.
+    permissions:
+      contents: read
     env:
       # pass caller-controlled values through env, not shell source — a value
       # like `1; malicious-command` must never reach the run: program
