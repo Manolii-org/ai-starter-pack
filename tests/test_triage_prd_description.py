@@ -39,12 +39,16 @@ class TestTriagePrdDescription(unittest.TestCase):
     def test_generated_copies_match_after_build(self):
         # This is a source consistency contract, not a substitute for running
         # build-plugin/build-registry in the change that edits the skill.
+        # Generated artifacts are intentionally excluded from consumer renders,
+        # so this check is active only in the pack source checkout.
         source = SOURCE.read_text(encoding="utf-8")
         for rel in (
             "plugin/manolii-framework/skills/triage-and-prd/SKILL.md",
             "registry/platform/framework/skills/triage-and-prd/SKILL.md",
         ):
-            self.assertEqual((ROOT / rel).read_text(encoding="utf-8"), source, rel)
+            generated = ROOT / rel
+            if generated.is_file():
+                self.assertEqual(generated.read_text(encoding="utf-8"), source, rel)
 
 
 if __name__ == "__main__":
