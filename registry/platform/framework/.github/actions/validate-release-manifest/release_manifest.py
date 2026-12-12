@@ -195,6 +195,39 @@ def validate_native_binding(manifest: dict, *, expected_release_id: str,
     return manifest
 
 
+def _source_policy_schema(version: int) -> dict:
+    path = SCHEMA.with_name("release-source-policy.v1.schema.json")
+    schema = json.loads(path.read_text())
+    if version == 2:
+        name = {"type": "string", "minLength": 1, "maxLength": 200, "pattern": r"^[^\u0000-\u001f\u007f]+$"}
+        schema["properties"]["schema_version"]["const"] = 2
+        schema["required"].append("qualification_roster")
+        schema["properties"]["qualification_roster"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["schema_version", "scope_revision", "environment", "required_checks"],
+            "properties": {
+                "schema_version": {"type": "integer", "const": 1},
+                "scope_revision": {"type": "integer", "minimum": 1},
+                "environment": name,
+                "required_checks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["repo", "provider", "workflow"],
+                        "properties": {
+                            "repo": schema["properties"]["repo"], "provider": name, "workflow": name,
+                        },
+                    },
+                },
+            },
+        }
+    return schema
+
+
 def _code_source_allowance(subject: dict, policy: dict | None) -> set[tuple[str, str, str]]:
     """Compile exact code sources from separately reviewed owner policy, never candidate JSON.
 
@@ -203,10 +236,10 @@ def _code_source_allowance(subject: dict, policy: dict | None) -> set[tuple[str,
     """
     if policy is None:
         return set()
-    if not isinstance(policy, dict) or type(policy.get("schema_version")) is not int:
+    version = policy.get("schema_version") if isinstance(policy, dict) else None
+    if type(version) is not int or version not in (1, 2):
         raise ManifestError("trusted source policy does not match schema")
-    schema = json.loads(SCHEMA.with_name("release-source-policy.v1.schema.json").read_text())
-    validator = jsonschema.Draft202012Validator(schema)
+    validator = jsonschema.Draft202012Validator(_source_policy_schema(version))
     if next(validator.iter_errors(policy), None) is not None:
         raise ManifestError("trusted source policy does not match schema")
     if digest(policy) != subject["policy_sha256"]:
@@ -216,6 +249,31 @@ def _code_source_allowance(subject: dict, policy: dict | None) -> set[tuple[str,
         raise ManifestError("trusted source policy differs from owning release profile")
     return {(source["repo"], source["sha"], source["tree"])
             for source in policy["allowed_code_sources"]}
+
+
+def _validate_qualification_roster(subject: dict, roster: dict) -> None:
+    if type(roster["schema_version"]) is not int or type(roster["scope_revision"]) is not int:
+        raise ManifestError("qualification roster version and revision must be integers")
+    if roster["environment"] != subject["environment"]:
+        raise ManifestError("qualification roster names another environment")
+
+    def check_key(row):
+        return row["repo"].casefold(), row["provider"], row["workflow"]
+
+    required = [check_key(row) for row in roster["required_checks"]]
+    if len(set(required)) != len(required):
+        raise ManifestError("qualification roster repeats a required check")
+    owner = subject["repo"].split("/")[0].casefold()
+    if any(repo.split("/")[0] != owner for repo, _, _ in required):
+        raise ManifestError("qualification roster crosses owning organization")
+
+    evidence = subject["qualifications"]
+    actual = [check_key(row) for row in evidence]
+    if len(set(actual)) != len(actual) or set(actual) != set(required):
+        raise ManifestError("qualification evidence does not match the exact required roster")
+    runs = {(row["repo"].casefold(), row["provider"], row["run_id"]) for row in evidence}
+    if len(runs) != len(evidence):
+        raise ManifestError("qualification evidence reuses a native run")
 
 
 def _validate_vector(subject: dict, *, trusted_source_policy: dict | None = None) -> None:
@@ -277,6 +335,8 @@ def _validate_vector(subject: dict, *, trusted_source_policy: dict | None = None
             raise ManifestError("qualification is unavailable for release window")
         if evidence["first_attempt"] == "failure" and evidence["retry_count"] == 0:
             raise ManifestError("recovered qualification lacks retry outcome")
+    if trusted_source_policy is not None and trusted_source_policy["schema_version"] == 2:
+        _validate_qualification_roster(subject, trusted_source_policy["qualification_roster"])
     if subject["kind"] == "activation-only" and any(db["pending"] for db in databases):
         raise ManifestError("activation-only cannot contain pending SQL")
 

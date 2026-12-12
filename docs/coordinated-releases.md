@@ -106,6 +106,31 @@ rejects v2; prepare fresh v2 combined qualification for continuation/recovery.
 No owner policy allowance, runtime cutover or production operation is installed
 by publication of these generic readers.
 
+## Required qualification roster (opt-in owner policy v2)
+
+An owning adapter can compile source policy version 2 and pass it at the same
+trusted reader boundaries. Retain the v1 policy fields and add a
+`qualification_roster` with `schema_version: 1`, a positive integer
+`scope_revision`, the exact `environment`, and a nonempty `required_checks`
+list. Each check identifies the owning repository, native provider and workflow
+as `repo`, `provider` and `workflow`. Record scope decisions and changes in the
+owning ledger before updating the revision or replacing a required check.
+
+The reader requires a successful qualification for every listed check and
+rejects extra, missing, duplicated or cross-organization evidence. A native
+run cannot satisfy two roster entries. Each entry retains the existing native
+run, attempt, receipt digest, time window and exact combined-subject fields.
+Changing the roster changes the policy digest, combined qualification digest
+and release ID. Retest the approved replacement scope before submitting a new
+release ID for a decision.
+
+For enrolled routes, the controller must require the pinned roster policy
+through preparation, admission and protected revalidation. The existing
+default reader remains a structural reader for retained records. Native
+provider evidence, installed approval, effective off, activation and recovery
+remain separate observations. Qualify the updated reader in the owner's lane
+before producing roster-enrolled records or enabling enforcement.
+
 ## Approval capability observation
 
 `github_approval.py` reads the documented workflow-run review-history endpoint
