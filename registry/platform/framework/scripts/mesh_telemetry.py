@@ -4,7 +4,7 @@ mesh_telemetry.py — live, append-only telemetry stream writer for the agent me
 
 Emits fine-grained agent events (agent_start, agent_step, tool_call, agent_end) that back
 the live telemetry dashboard (scripts/mesh-telemetry-dashboard.py) and the
-agent_telemetry_event table (migration 00084).
+agent_telemetry_event telemetry stream where provisioned.
 
 Dual-write, non-blocking, kill-switch-aware:
   - Local:  appends one JSON line to .ai/telemetry/<session_id>.jsonl (the durable record;
