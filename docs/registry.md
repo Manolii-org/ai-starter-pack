@@ -241,7 +241,7 @@ evidence of native policy installation.
 
 | Legacy surface | Registry home | Invocation change |
 |----------------|---------------|-------------------|
-| `plugin/manolii-framework` | `registry/platform/framework` | `/manolii-framework:*` → `/framework:*` |
+| `plugin/manolii-framework` (deprecated alias, removal 2027-06-30; [plugin identity](https://github.com/Manolii-org/ai-starter-pack/blob/main/docs/plugin-identity.md)) | `registry/platform/framework` | `/manolii-framework:*` → `/framework:*` |
 | `plugin/manolii-om` | `registry/platform/om` | `/manolii-om:*` → `/om:*` |
 | `.claude/` template render | `registry/platform/*` (generated from it today; generates it in P2) | none (materialise-in-place) |
 | master ring-1/ring-2/routing copies | `registry/platform/*` + universe scopes | copies freeze in P2 |

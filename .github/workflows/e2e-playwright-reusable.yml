@@ -195,6 +195,10 @@ on:
 jobs:
   e2e:
     runs-on: ${{ inputs.runs_on }}
+    # Least privilege: checkout and artifact upload need no write scope.
+    # A called workflow can only narrow the caller's grant, never widen it.
+    permissions:
+      contents: read
     outputs:
       journeys_verified: ${{ steps.verify_journeys.outputs.verified }}
       activation: ${{ steps.run.outputs.activation }}
