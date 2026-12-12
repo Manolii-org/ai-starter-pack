@@ -16,7 +16,7 @@ RUNTIME_ROOT = PLUGIN if (PLUGIN / "scripts" / "skill_telemetry.py").is_file() e
 HOOKS_ROOT = RUNTIME_ROOT / "hooks" if RUNTIME_ROOT == PLUGIN else RUNTIME_ROOT / ".claude" / "hooks"
 sys.path.insert(0, str(RUNTIME_ROOT / "scripts"))
 
-import skill_telemetry
+import skill_telemetry  # noqa: E402  # sys.path selects plugin/canonical source before import
 
 
 class PackSkillTelemetryTests(unittest.TestCase):
