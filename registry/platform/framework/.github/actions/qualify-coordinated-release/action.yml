@@ -14,6 +14,10 @@ inputs:
     description: Exact plan identity bound by production approval; required for prepare/activate
     required: false
     default: ''
+  expected_tested_subject_sha256:
+    description: Trusted digest of the v2 manifest qualification subject; qualify only
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -24,7 +28,9 @@ runs:
         RELEASE_SUBJECT: ${{ inputs.expected_subject }}
         RELEASE_PHASE: ${{ inputs.phase }}
         APPROVED_RELEASE_ID: ${{ inputs.approved_release_id }}
+        EXPECTED_TESTED_SUBJECT_SHA256: ${{ inputs.expected_tested_subject_sha256 }}
       run: |
         python3 "$GITHUB_ACTION_PATH/validate.py" --bundle "$RELEASE_BUNDLE" \
           --expected-subject "$RELEASE_SUBJECT" --phase "$RELEASE_PHASE" \
-          --approved-release-id "$APPROVED_RELEASE_ID"
+          --approved-release-id "$APPROVED_RELEASE_ID" \
+          --expected-tested-subject-sha256 "$EXPECTED_TESTED_SUBJECT_SHA256"

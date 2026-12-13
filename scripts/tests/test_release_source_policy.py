@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from types import ModuleType
 
+from test_coordinated_release import bundle as client_bundle, release as client_release
 from test_release_admission_git import GitFixture
 from test_release_vector import release, state, subject
 
@@ -74,6 +75,28 @@ def roster_inputs():
 
 
 class QualificationRosterTests(unittest.TestCase):
+    def test_client_qualification_can_supply_evidence_for_the_exact_v2_subject(self):
+        value, policy = roster_inputs()
+        value["policy_sha256"] = release.digest(policy)
+        tested = release.digest(release.qualification_subject(value))
+        row = value["qualifications"][0]
+        data = client_bundle()
+        data["tested_subject_sha256"] = tested
+        data["evidence"].update(run_id=row["run_id"], run_attempt=row["run_attempt"],
+                                completed_at=row["completed_at"])
+        data["evidence"]["release_id"] = client_release.release_identity(data)
+        receipt = client_release.validate(
+            data, data["subject"], "qualify", expected_tested_subject_sha256=tested, now=NOW,
+        )
+        row["evidence_sha256"] = hashlib.sha256((json.dumps(receipt, sort_keys=True) + "\n").encode()).hexdigest()
+        record = prepared(value, policy)
+        self.assertEqual(release.validate(record, trusted_source_policy=policy), record)
+        selected = record["subject"]["qualifications"][0]
+        for key in ("tested_subject_sha256", "run_id", "run_attempt"):
+            self.assertEqual(selected[key], receipt[key])
+        self.assertNotEqual(record["release_id"], receipt["release_id"])
+        self.assertFalse(receipt["approval_granted"])
+
     def test_exact_roster_at_preparation_and_native_binding(self):
         value, policy = roster_inputs()
         record = prepared(value, policy)

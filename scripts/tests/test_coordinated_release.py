@@ -199,6 +199,44 @@ class CoordinatedReleaseTests(unittest.TestCase):
         feature(data)
         self.assertNotEqual(identity, release.release_identity(data))
 
+    def test_manifest_binding_requires_matching_trusted_digest(self):
+        data = bundle()
+        expected = "7" * 64
+        data["tested_subject_sha256"] = expected
+        data["evidence"]["release_id"] = release.release_identity(data)
+        result = release.validate(data, data["subject"], "qualify", now=NOW,
+                                  expected_tested_subject_sha256=expected)
+        self.assertEqual(result["tested_subject_sha256"], expected)
+        self.assertEqual((result["run_id"], result["run_attempt"]), (123, 1))
+        self.assertFalse(result["approval_granted"])
+
+        for trusted in (None, "8" * 64, True):
+            with self.subTest(trusted=trusted), self.assertRaisesRegex(release.Held, "trusted manifest subject"):
+                release.validate(data, data["subject"], "qualify", now=NOW,
+                                 expected_tested_subject_sha256=trusted)
+        del data["tested_subject_sha256"]
+        data["evidence"]["release_id"] = release.release_identity(data)
+        with self.assertRaisesRegex(release.Held, "trusted manifest subject"):
+            release.validate(data, data["subject"], "qualify", now=NOW,
+                             expected_tested_subject_sha256=expected)
+
+    def test_manifest_binding_changes_the_plan_identity_and_grants_no_execution(self):
+        data = bundle()
+        identity = release.release_identity(data)
+        expected = "7" * 64
+        data["tested_subject_sha256"] = expected
+        self.assertNotEqual(release.release_identity(data), identity)
+        data["evidence"]["release_id"] = identity
+        with self.assertRaisesRegex(release.Held, "another release plan"):
+            release.validate(data, data["subject"], "qualify", now=NOW,
+                             expected_tested_subject_sha256=expected)
+        data["evidence"]["release_id"] = release.release_identity(data)
+        for phase in ("prepare", "activate"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(release.Held, "qualification only"):
+                release.validate(data, data["subject"], phase, now=NOW,
+                                 approved_release_id=data["evidence"]["release_id"],
+                                 expected_tested_subject_sha256=expected)
+
     def test_one_approved_identity_survives_preparation_readiness_and_activation(self):
         data = bundle()
         feature(data, requires=["web"])
@@ -223,6 +261,26 @@ class CoordinatedReleaseTests(unittest.TestCase):
                                            "--phase", "prepare", "--approved-release-id", data["evidence"]["release_id"],
                                            "--output", str(root / "result.json"), "--dry-run"]), 0)
             self.assertFalse((root / "result.json").exists())
+
+    def test_cli_emits_manifest_bound_evidence(self):
+        data = bundle()
+        expected = "7" * 64
+        data["tested_subject_sha256"] = expected
+        data["evidence"]["completed_at"] = datetime.now(timezone.utc).isoformat()
+        data["evidence"]["release_id"] = release.release_identity(data)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bundle.json").write_text(json.dumps(data))
+            (root / "subject.json").write_text(json.dumps(data["subject"]))
+            output = root / "result.json"
+            self.assertEqual(release.main([
+                "--bundle", str(root / "bundle.json"), "--expected-subject", str(root / "subject.json"),
+                "--phase", "qualify", "--expected-tested-subject-sha256", expected, "--output", str(output),
+            ]), 0)
+            receipt = json.loads(output.read_text())
+        self.assertEqual(receipt["tested_subject_sha256"], expected)
+        self.assertEqual(receipt["release_id"], data["evidence"]["release_id"])
+        self.assertFalse(receipt["approval_granted"])
 
 
 if __name__ == "__main__":

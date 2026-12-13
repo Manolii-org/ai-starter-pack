@@ -89,12 +89,20 @@ def release_identity(bundle: dict) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def validate(bundle: dict, expected_subject: dict, phase: str, *, approved_release_id=None, now=None) -> dict:
+def validate(bundle: dict, expected_subject: dict, phase: str, *, approved_release_id=None,
+             expected_tested_subject_sha256=None, now=None) -> dict:
     fields(bundle, {"schema_version", "subject", "supported_clients", "pending_migrations",
-                    "features", "required_checks", "evidence"})
+                    "features", "required_checks", "evidence"}, {"tested_subject_sha256"})
     require(type(bundle["schema_version"]) is int and bundle["schema_version"] == 1,
             "unsupported coordinated release contract")
     require(phase in {"qualify", "prepare", "activate"}, "unknown release phase")
+    bound = "tested_subject_sha256" in bundle or expected_tested_subject_sha256 is not None
+    if bound:
+        require(phase == "qualify", "manifest-bound evidence supports qualification only")
+        require(isinstance(expected_tested_subject_sha256, str)
+                and HEX.fullmatch(expected_tested_subject_sha256)
+                and bundle.get("tested_subject_sha256") == expected_tested_subject_sha256,
+                "qualification differs from the trusted manifest subject")
     subject(bundle["subject"])
     subject(expected_subject)
     require(bundle["subject"] == expected_subject, "release subject changed; qualify and approve the new plan")
@@ -187,9 +195,13 @@ def validate(bundle: dict, expected_subject: dict, phase: str, *, approved_relea
                 require(phase != "prepare", "activation SQL must be separated from the preparation batch")
             elif phase == "prepare":
                 require(not feature["requires"], "app-dependent behavior belongs after component readiness")
-    return {"schema_version": 1, "release_id": release_identity(bundle), "phase": phase,
-            "qualified": True, "approval_granted": False,
-            "activation_features": sorted(f["id"] for f in features.values() if f["activate"])}
+    result = {"schema_version": 1, "release_id": identity, "phase": phase,
+              "qualified": True, "approval_granted": False,
+              "activation_features": sorted(f["id"] for f in features.values() if f["activate"])}
+    if bound:
+        result.update(tested_subject_sha256=expected_tested_subject_sha256,
+                      run_id=evidence["run_id"], run_attempt=evidence["run_attempt"])
+    return result
 
 
 def main(argv=None) -> int:
@@ -198,6 +210,8 @@ def main(argv=None) -> int:
     parser.add_argument("--expected-subject", type=Path, required=True)
     parser.add_argument("--phase", choices=("qualify", "prepare", "activate"), required=True)
     parser.add_argument("--approved-release-id", help="Identity bound by the existing protected production decision")
+    parser.add_argument("--expected-tested-subject-sha256",
+                        help="Trusted digest of the v2 manifest qualification subject")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="Validate without writing output")
     args = parser.parse_args(argv)
@@ -205,7 +219,8 @@ def main(argv=None) -> int:
         for path in (args.bundle, args.expected_subject):
             require(path.stat().st_size <= 4 * 1024 * 1024, "release evidence exceeds size bound")
         result = validate(strict_json(args.bundle.read_text()), strict_json(args.expected_subject.read_text()), args.phase,
-                          approved_release_id=args.approved_release_id)
+                          approved_release_id=args.approved_release_id,
+                          expected_tested_subject_sha256=args.expected_tested_subject_sha256 or None)
         text = json.dumps(result, sort_keys=True) + "\n"
         if args.output and not args.dry_run:
             args.output.write_text(text)

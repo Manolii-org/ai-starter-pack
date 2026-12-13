@@ -1,9 +1,9 @@
 # Coordinated release qualification
 
-One protected production decision covers the exact release plan: compatible
-database preparation, named app artifacts, feature activation, verification and
-the named safe recovery. This action validates evidence; it never supplies that
-decision, credentials, provider commands or a second approval service.
+The owning release controller preserves its configured protected decisions and
+their exact scope. This action validates the compatible database preparation,
+named app artifacts, feature activation, verification and safe recovery in the
+plan. The controller owns approval, credentials and provider execution.
 
 The owning trusted adapter authenticates the gate artifact's repository,
 workflow, event, source, run and attempt before calling this offline action.
@@ -35,6 +35,23 @@ Execution phases also require `approved_release_id` from the trusted protected
 decision. Editing the plan cannot reuse either the tested or approved identity.
 Evidence expires after 24 hours; a changed plan/policy requires requalification
 and a new approval. Retries of the same plan retain `release_id`.
+
+### Binding to a v2 manifest qualification
+
+For a route with a reviewed qualification roster, the adapter can qualify the
+plan against the same subject projection used by `validate-release-manifest`.
+Compute `digest(qualification_subject(subject))` with the existing manifest
+reader. Pass that independent trusted value as `expected_tested_subject_sha256`
+and include it as `tested_subject_sha256` in the plan before hashing the plan and
+collecting evidence. The action requires both values to match and returns that
+digest with the evidence run ID and attempt.
+
+Use `qualify` for this binding. The `release_id` in the qualification output
+identifies the plan. The protected controller separately validates the final
+manifest's canonical release ID and its full roster. The adapter authenticates
+the exact qualification run, attempt and evidence artifact before recording its
+digest in the manifest. Use the tested-subject projection at qualification time
+so the final manifest can bind the resulting evidence without a digest cycle.
 
 Each `pending_migrations` entry has `id`, content `sha256`, `effect`, and
 `feature` (null for inert preparation). Effects are:
