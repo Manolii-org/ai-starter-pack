@@ -66,7 +66,7 @@ class TestLogPapercut(unittest.TestCase):
         self.assertGreaterEqual(cleaned.count("[redacted]"), 5)
 
     def test_mesh_http_protocol_error_is_fail_open_after_local_write(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory():
             with patch.object(
                 log_papercut.urllib.request,
                 "urlopen",
