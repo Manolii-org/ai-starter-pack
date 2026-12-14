@@ -200,6 +200,17 @@ _exclude:
   - tests/test_codex_automation_receipts.py
   - tests/test_codex_automation_worker.py
   - tests/test_codex_automation_hosted.py
+  # Pack-only product docs and contract tests: they describe and test this
+  # repository (copier.yml, schemas/), which never renders into an instance.
+  - /SECURITY.md
+  - /CONTRIBUTING.md
+  - /docs/install-upgrade-rollback.md
+  - /docs/compatibility-policy.md
+  - /docs/support-boundaries.md
+  - /docs/telemetry.md
+  - /docs/platform-connection.md
+  - tests/test_ai_manifest_schema_minor.py
+  - tests/test_platform_connection_contract.py
   # Pack-only: consumers call these reusables by pinned SHA, never a local copy.
   - .github/workflows/codex-automation-request-reusable.yml
   - .github/workflows/codex-automation-worker-reusable.yml
@@ -243,6 +254,10 @@ _exclude:
   # consumer-owned Renovate configuration during copy/update.
   - renovate.json
   - docs/renovate-preset.md
+  # Pack-only release docs and the opt-in pack-patch preset (WS3).
+  - pack-patch-automerge.json
+  - docs/release-identity.md
+  - docs/plugin-identity.md
   - pack.manifest.yml
   - .brand
   - .brand/**
@@ -362,6 +377,7 @@ _exclude:
   # qualification. These suites require the Pack-only registry/build machinery.
   - scripts/tests/test_release_manifest.py
   - scripts/tests/test_release_admission_git.py
+  - scripts/tests/test_release_agent_assisted_ci.py
   - scripts/tests/test_release_vector.py
   - scripts/tests/test_release_source_policy.py
   - scripts/tests/fixtures/release-manifest.c435.py
@@ -386,6 +402,17 @@ _exclude:
   - scripts/skill-scan-gate.py
   - config/zizmor-baseline.json
   - tests/test_workflow_security.py
+  # Pack-only (WS1): Scorecard publishes results for this public repo only,
+  # and the commit-email guide is for pack maintainers.
+  - .github/workflows/scorecard.yml
+  - docs/commit-email-hygiene.md
+  # Pack-only supply-chain controls for this public repo (WS2): dependency
+  # review of the pack's own PRs, the admission regression test over the
+  # pack's own workflows, and the maintainer docs for them.
+  - .github/workflows/dependency-review.yml
+  - tests/test_privileged_event_admission.py
+  - docs/managed-settings-allowlist.md
+  - docs/egress-allowlist.md
   - tests/test_security_assurance_reusables.py
   # Template-internal master content — present only in the master's
   # distribution copy (templates/ai-starter-pack/), declared TEMPLATE_ONLY in

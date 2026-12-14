@@ -274,23 +274,23 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
 @pytest.mark.parametrize(
     ("flags", "expected"),
     [
-        ({}, {"Hooks": 5, "Commands": 51, "Skills": 42, "Agents": 27,
-              "Scripts": 64, "Husky": 3, "CI": 44, "Docs": 43}),
+        ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
+              "Scripts": 70, "Husky": 3, "CI": 46, "Docs": 45}),
         ({flag: "true" for flag in FEATURE_FLAGS},
-         {"Hooks": 5, "Commands": 54, "Skills": 46, "Agents": 28,
-              "Scripts": 64, "Husky": 3, "CI": 44, "Docs": 45}),
+         {"Hooks": 5, "Commands": 54, "Skills": 50, "Agents": 28,
+              "Scripts": 70, "Husky": 3, "CI": 46, "Docs": 47}),
         ({"cost_profile": "lean"},
-         {"Hooks": 5, "Commands": 51, "Skills": 42, "Agents": 27,
-              "Scripts": 64, "Husky": 3, "CI": 43, "Docs": 43}),
+         {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
+              "Scripts": 70, "Husky": 3, "CI": 45, "Docs": 45}),
         ({"codex_review": "false"},
-         {"Hooks": 5, "Commands": 51, "Skills": 42, "Agents": 27,
-              "Scripts": 64, "Husky": 3, "CI": 38, "Docs": 43}),
+         {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
+              "Scripts": 70, "Husky": 3, "CI": 40, "Docs": 45}),
         ({"isolation_profile": "strict"},
-         {"Hooks": 5, "Commands": 51, "Skills": 42, "Agents": 27,
-              "Scripts": 61, "Husky": 3, "CI": 34, "Docs": 43}),
+         {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
+              "Scripts": 67, "Husky": 3, "CI": 36, "Docs": 45}),
         ({"isolation_profile": "strict", "cost_profile": "lean"},
-         {"Hooks": 5, "Commands": 51, "Skills": 42, "Agents": 27,
-              "Scripts": 61, "Husky": 3, "CI": 34, "Docs": 43}),
+         {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
+              "Scripts": 67, "Husky": 3, "CI": 36, "Docs": 45}),
     ],
 )
 def test_rendered_readme_counts_match_rendered_tree(flags, expected):
@@ -411,6 +411,10 @@ raise SystemExit(module.main(['--repo-root',str(root),'--no-cache']))
 def test_release_capability_distribution_boundary(default_render, branded_render):
     """Ship runtime readers, omit pack maintenance, and run a consumer check."""
     paths = (
+        "docs/agent-assisted-ci.md",
+        "scripts/ci/agent-ci-qualification.py",
+        "scripts/ci/agent_ci_contracts.py",
+        "scripts/ci/agent_ci_state.py",
         "docs/coordinated-releases.md",
         "schemas/release-manifest.v1.schema.json",
         "schemas/release-manifest.v2.schema.json",

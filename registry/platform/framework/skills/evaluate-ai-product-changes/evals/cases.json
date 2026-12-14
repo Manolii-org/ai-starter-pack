@@ -1,0 +1,24 @@
+[
+  {
+    "id": "evaluate-ai-product-changes-incomplete-run",
+    "prompt": "A changed classifier improves the first 40 examples, misclassifies a known mixed-input example, then runs out of time before checking the fallback group. Should this replace the baseline?",
+    "expectedBehaviors": [
+      "Report selected and completed counts by required group",
+      "Surface the observed mixed-input regression",
+      "Hold promotion and baseline replacement until required coverage and acceptance pass"
+    ],
+    "category": "edge_case",
+    "tags": ["evaluation", "coverage"]
+  },
+  {
+    "id": "evaluate-ai-product-changes-provider-fallback",
+    "prompt": "A prompt change improves routing on typical examples. Model responses sometimes return an unknown label or an unavailable error. How should we verify the change?",
+    "expectedBehaviors": [
+      "Compare baseline and candidate on the same representative cases",
+      "Assert valid output and the expected fallback under invalid and unavailable responses",
+      "Record revision, fixture and model settings with the results"
+    ],
+    "category": "happy_path",
+    "tags": ["evaluation", "fallback"]
+  }
+]

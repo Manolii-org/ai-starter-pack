@@ -7,15 +7,10 @@ name: Workflow Security
 # Consumers get the same checks via workflow-security-reusable.yml.
 
 on:
+  # No `paths:` filter on pull_request: this check is a required status on
+  # `main`, and a path-filtered required check never reports on PRs outside
+  # its paths, which leaves them blocked. The scan takes about a minute.
   pull_request:
-    paths:
-      - '.github/**'
-      - 'config/zizmor-baseline.json'
-      - 'scripts/check-pinned-uses.py'
-      - 'scripts/workflow-security-ratchet.py'
-      - 'scripts/release-security-diff.py'
-      - 'scripts/install-workflow-scanners.sh'
-      - 'config/workflow-security-requirements.txt'
   push:
     branches: [main]
     paths:

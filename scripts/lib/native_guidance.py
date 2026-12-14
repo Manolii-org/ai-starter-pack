@@ -372,7 +372,7 @@ def _resolve(args, root, resolver, manifest, registry, index):
         if not loaded or block(previous[0]):
             add(rel, BEGIN + b"\n\n" + target + b"\n\n" + END, "block")
     if "cursor" in surfaces:
-        add(".cursor/rules/adaptable-development.mdc", b"---\ndescription: Apply the shared development policy and select the relevant task procedure.\nalwaysApply: true\n---\n\nEssential policy is in the discovered root AGENTS.md. Before design handoffs, new features or substantial redesigns read `.claude/skills/design-feature-adoption/SKILL.md`. Before existing-app refactoring read `.claude/skills/compatibility-improvement/SKILL.md`. Keep trivial unrelated edits proportionate. Referenced procedure contents require an explicit read.\n")
+        add(".cursor/rules/adaptable-development.mdc", b"---\ndescription: Apply the shared development policy and select the relevant task procedure.\nalwaysApply: true\n---\n\nEssential policy is in the discovered root AGENTS.md. Before design handoffs, new features or substantial redesigns read `.claude/skills/design-feature-adoption/SKILL.md`. Before existing-app refactoring or staged cutovers, including retiring old paths, read `.claude/skills/compatibility-improvement/SKILL.md`. Keep trivial unrelated edits proportionate. Referenced procedure contents require an explicit read.\n")
     for name, data in sources.items():
         add(f"{skill_root}/{name}/SKILL.md", data)
         add(f"{skill_root}/{name}/evals/cases.json", evals[name])

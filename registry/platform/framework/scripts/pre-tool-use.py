@@ -144,7 +144,11 @@ def _path_guard() -> None:
             sys.exit(0)
 
 
-_path_guard()
+# A plugin session can lack a single project, for example a workspace that
+# contains several repositories. The global guards still run in that case.
+# Project guard bypass audits require an established repository root.
+if sys.argv[1:] != ["--without-project"]:
+    _path_guard()
 
 # ── PR repo targeting guard ───────────────────────────────────────────────────
 if tool_name == "mcp__github__create_pull_request":

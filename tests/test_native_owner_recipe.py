@@ -270,13 +270,18 @@ if __name__ == "__main__":
             root, native = self.fixture(directory)
             marker = Path(controls) / "fsmonitor-ran"
             hook = Path(controls) / "fsmonitor"
-            hook.write_text("#!" + sys.executable + "\nfrom pathlib import Path\n"
-                            "Path(" + repr(str(marker)) + ").write_text('executed')\n")
+            variable = "AGENT_CHECK_TEST_FSMONITOR"
+            token = "native-owner-recipe"
+            hook.write_text("#!" + sys.executable + "\nimport os\nfrom pathlib import Path\n"
+                            "if os.environ.get(" + repr(variable) + ") == " + repr(token) + ":\n"
+                            "    Path(" + repr(str(marker)) + ").write_text('executed')\n")
             hook.chmod(0o700)
             subprocess.run(["git", "config", "core.fsmonitor", str(hook)], cwd=root, check=True)
             subprocess.run(["git", "config", "core.untrackedCache", "true"], cwd=root, check=True)
             before = (root / ".git/index").read_bytes()
-            summary, code = N.execute(root, native, environment())
+            marker.unlink(missing_ok=True)
+            with patch.dict(os.environ, {variable: token}):
+                summary, code = N.execute(root, native, environment())
             self.assertEqual(code, 0)
             self.assertTrue(summary["recipe_passed"])
             self.assertFalse(marker.exists())

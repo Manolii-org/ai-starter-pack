@@ -89,14 +89,13 @@ def refresh_policy(target: Path, check: bool = False, include_continuation: bool
                     raise ValueError(f"unsafe or unreadable policy source: {name}/{leaf}")
                 outputs[rel] = source[0]
                 snapshots[rel] = native.file_snapshot(target, rel, resolver)
-        if include_continuation or include_operational:
-            # The policy/companion contract needs its matching checked writer.
-            rel = 'platform/framework/scripts/lib/native_guidance.py'
-            source = resolver._read_source(REPO, 'scripts/lib/native_guidance.py')
-            if source is None:
-                raise ValueError('native policy writer source unavailable')
-            outputs[rel] = source[0]
-            snapshots[rel] = native.file_snapshot(target, rel, resolver)
+        # The standing policy and generated Cursor rule ship together.
+        rel = 'platform/framework/scripts/lib/native_guidance.py'
+        source = resolver._read_source(REPO, 'scripts/lib/native_guidance.py')
+        if source is None:
+            raise ValueError('native policy writer source unavailable')
+        outputs[rel] = source[0]
+        snapshots[rel] = native.file_snapshot(target, rel, resolver)
         stale = [rel for rel in outputs if snapshots[rel] is None or snapshots[rel][0] != outputs[rel]]
         if not check:
             native.apply_outputs(target, outputs, snapshots, resolver)

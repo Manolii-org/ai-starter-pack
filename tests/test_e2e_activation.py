@@ -70,6 +70,7 @@ def test_contract_shape() -> None:
     # Interrupted tests began executing (Codex review, PR #246).
     ("  1 interrupted\n  3 did not run\n", "active"),
     ("No tests found.\n", "inert"),
+    ("Running 0 tests using 0 workers\n", "inert"),
     ("{\"suites\": []}\n", "unknown"),
 ])
 def test_activation_classification(tmp_path, output, expected) -> None:
@@ -79,8 +80,9 @@ def test_activation_classification(tmp_path, output, expected) -> None:
     assert ("INERT" in proc.stdout) == (expected == "inert")
 
 
-def test_fail_on_inert_fails_an_inert_green_run(tmp_path) -> None:
-    proc, outputs = _execute(tmp_path, "  4 skipped\n", fail_on_inert="true")
+@pytest.mark.parametrize("summary", ["  4 skipped\n", "Running 0 tests using 0 workers\n"])
+def test_fail_on_inert_fails_an_inert_green_run(tmp_path, summary) -> None:
+    proc, outputs = _execute(tmp_path, summary, fail_on_inert="true")
     assert outputs["activation"] == "inert"
     assert proc.returncode == 1
     assert "fail_on_inert" in proc.stderr

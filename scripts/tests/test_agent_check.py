@@ -119,6 +119,52 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check()
         self.assertTrue(self.receipt()["cached"])
 
+    def test_noncacheable_check_reobserves_live_state(self):
+        probe = self.root / ".ai/agent-checks/live-state"
+        probe.parent.mkdir(parents=True)
+        probe.write_text("available")
+        self.config["checks"][0].update(cache=False, commands=[[sys.executable, "-c",
+            "from pathlib import Path; assert Path('.ai/agent-checks/live-state').read_text() == 'available'"]])
+        self.save_config()
+        self.run_check()
+        self.assertFalse(self.receipt()["cache_reusable"])
+        probe.write_text("unavailable")
+        result = self.run_check(expected=1)
+        self.assertIn("AGENT-CHECK test:", result.stdout)
+        self.assertFalse(self.receipt()["cached"])
+
+    def test_unselected_noncacheable_check_does_not_block_other_cache_hits(self):
+        self.config["checks"].append({"id": "live", "paths": ["remote/*"], "cache": False,
+                                      "commands": [[sys.executable, "-c", "raise AssertionError()"]]})
+        self.save_config()
+        self.run_check()
+        self.run_check()
+        self.assertTrue(self.receipt()["cached"])
+
+    def test_side_input_link_respects_target_ownership(self):
+        for committed_only in (False, True):
+            with self.subTest(committed_only=committed_only), tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                owner = scratch / "owner"
+                declaration = owner / ".ai/source-scope-policy.json"
+                declaration.parent.mkdir(parents=True)
+                declaration.touch()
+                target = owner / "attributes"
+                target.touch()
+                linked = scratch / "attributes"
+                linked.symlink_to(target)
+                self.git("config", "core.attributesFile", str(linked))
+                runner = load("agent-check")
+                if committed_only:
+                    for arguments in (("init", "-q"), ("add", "."),
+                                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                       "commit", "-qm", "fixture declaration")):
+                        subprocess.run(["git", *arguments], cwd=owner, env=runner.git_environment(),
+                                       check=True, capture_output=True)
+                    declaration.unlink()
+                with self.assertRaisesRegex(runner.SourceScopeError, "Git side input lies in a declared owner"):
+                    runner.require_git_side_inputs(self.root)
+
     def test_clean_filter_cannot_hide_a_failing_working_file(self):
         driver = self.root / ".git/clean-source"
         driver.write_text("#!" + sys.executable + "\nimport sys\nbody=sys.stdin.read()\n"
@@ -192,6 +238,42 @@ class AgentCheckTests(unittest.TestCase):
         result = self.run_check(expected=1)
         self.assertNotIn("AGENT-CHECK-CACHED", result.stdout)
         self.assertFalse(self.receipt()["cached"])
+
+    def test_evidence_snapshot_does_not_call_filesystem_watcher(self):
+        marker = self.root / ".git/fsmonitor-invoked"
+        hook = self.root / ".git/fsmonitor-hook"
+        variable = "AGENT_CHECK_TEST_FSMONITOR"
+        token = "evidence-snapshot"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"${variable}\" = {shlex.quote(token)} ]; then touch {shlex.quote(str(marker))}; fi\n"
+            "printf 'fixture-clock\\0'\n"
+        )
+        hook.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(hook))
+        self.git("config", "core.fsmonitorHookVersion", "2")
+        marker.unlink(missing_ok=True)
+        with mock.patch.dict(os.environ, {variable: token}):
+            load("agent-check").snapshot(self.root)
+        self.assertFalse(marker.exists())
+
+    def test_validation_execution_does_not_call_filesystem_watcher(self):
+        marker = self.root / ".git/fsmonitor-invoked"
+        hook = self.root / ".git/fsmonitor-hook"
+        variable = "AGENT_CHECK_TEST_FSMONITOR"
+        token = "validation-execution"
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"${variable}\" = {shlex.quote(token)} ]; then touch {shlex.quote(str(marker))}; fi\n"
+            "printf 'fixture-clock\\0'\n"
+        )
+        hook.chmod(0o755)
+        self.git("config", "core.fsmonitor", str(hook))
+        self.git("config", "core.fsmonitorHookVersion", "2")
+        marker.unlink(missing_ok=True)
+        env = {**load("agent-check").git_environment(), variable: token}
+        self.run_check(env=env)
+        self.assertFalse(marker.exists())
 
     def test_relaxed_stat_hints_cannot_hide_same_size_failing_bytes(self):
         self.git("config", "core.trustctime", "false")
@@ -282,7 +364,7 @@ class AgentCheckTests(unittest.TestCase):
         for change in ("populate", "replace"):
             with self.subTest(change=change):
                 def concurrent_read(root, *args):
-                    if args[:2] == ("ls-files", "--stage"):
+                    if args[:2] == ("ls-files", "--stage") and args[-2:] == ("--", "module"):
                         if change == "populate":
                             (module / "unvalidated").write_text("changed during Git read")
                         else:
@@ -383,9 +465,10 @@ class AgentCheckTests(unittest.TestCase):
                 raise AssertionError("unsupported directory open")
             return original(path, flags, *args, **kwargs)
         with mock.patch.object(runner.os, "supports_fd", set()), \
-             mock.patch.object(runner.os, "open", side_effect=no_directory_open):
-            with self.assertRaisesRegex(ValueError, "raw-input validation adapter"):
-                runner.raw_tracked_inputs(self.root)
+             mock.patch.object(runner.os, "open", side_effect=no_directory_open) as opened, \
+             mock.patch.object(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {opened}), \
+             self.assertRaisesRegex(ValueError, "raw-input validation adapter"):
+            runner.raw_tracked_inputs(self.root)
 
     def test_gitlink_descriptor_is_closed_on_success_and_git_timeout(self):
         head = self.git("rev-parse", "HEAD").decode().strip()
@@ -488,8 +571,10 @@ class AgentCheckTests(unittest.TestCase):
         plan = {"checks": [], "environments": []}
         large = self.root / ".env.large"
         large.write_bytes(b"synthetic-over-limit")
-        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 2), mock.patch.object(Path, "open", side_effect=AssertionError("oversized payload read")):
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 2), \
+                mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
             self.assertIsNone(runner.dotenv_identity(self.root, plan, b"k" * 32)[".env.large"])
+            opened.assert_not_called()
         self.change_source()
         with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 2), mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(runner.main(["--repo-root", str(self.root)]), 0)
@@ -505,18 +590,22 @@ class AgentCheckTests(unittest.TestCase):
         directory.mkdir()
         for name in ("one", "two", "three"):
             (directory / name).write_text("synthetic")
-        with mock.patch.object(runner, "READY_IDENTITY_MAX_ENTRIES", 2), mock.patch.object(Path, "open", side_effect=AssertionError("unbounded tree payload read")):
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_ENTRIES", 2), \
+                mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
             self.assertIn(None, runner.dotenv_identity(self.root, plan, b"k" * 32).values())
             self.assertIsNone(runner.dotenv_bytes(directory))
+            opened.assert_not_called()
         for path in directory.iterdir():
             path.unlink()
         directory.rmdir()
         (self.root / ".env.a").write_text("12")
         (self.root / ".env.b").write_text("34")
-        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 3):
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 3), \
+                mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
             result = runner.dotenv_identity(self.root, plan, b"k" * 32)
         self.assertIsInstance(result[".env.a"], str)
         self.assertIsNone(result[".env.b"])
+        opened.assert_called_once_with(self.root / ".env.a")
 
     def test_clean_crlf_checkout_does_not_select_unchanged_checks(self):
         path = self.clean_conversion_fixture("text eol=crlf")
@@ -595,6 +684,25 @@ class AgentCheckTests(unittest.TestCase):
         result = self.run_check("--plan", expected=2)
         self.assertIn("linked tracked parent", result.stderr)
 
+    def test_tracked_files_are_read_through_a_qualified_descriptor(self):
+        runner = load("agent-check")
+        with mock.patch.object(runner, "open_qualified_file", wraps=runner.open_qualified_file) as opened:
+            tracked = runner.raw_tracked_inputs(self.root)
+        self.assertIn("src/value.py", tracked)
+        opened.assert_any_call(self.root / "src/value.py")
+
+    def test_receipt_replacement_keeps_private_mode_and_cleans_up(self):
+        runner = load("agent-check")
+        receipt = self.root / ".ai/agent-checks/receipt.json"
+        runner.write_json(receipt, {"status": "passed"})
+        if os.name == "posix":
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        with mock.patch.object(Path, "replace", side_effect=OSError("replacement refused")):
+            with self.assertRaisesRegex(OSError, "replacement refused"):
+                runner.write_json(receipt, {"status": "failed"})
+        self.assertEqual(json.loads(receipt.read_text()), {"status": "passed"})
+        self.assertEqual(list(receipt.parent.iterdir()), [receipt])
+
     def test_late_plan_change_cannot_earn_a_candidate_receipt(self):
         runner = load("agent-check")
         original = runner.plan_for
@@ -654,6 +762,41 @@ class AgentCheckTests(unittest.TestCase):
         (self.root / "src/value.py").unlink()
         result = self.run_check("--plan")
         self.assertNotIn("Git index flags hide", result.stderr)
+        self.assertNotIn("src/value.py", json.loads(result.stdout)["paths"])
+
+    def test_unchanged_absent_sparse_gitlink_does_not_select_checks(self):
+        self.git("update-index", "--add", "--cacheinfo", "160000," + self.git("rev-parse", "HEAD").decode().strip() + ",module")
+        (self.root / "module").mkdir()
+        self.git("commit", "-qm", "empty gitlink")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.root / "module").rmdir()
+        self.git("update-index", "--skip-worktree", "module")
+        self.assertTrue(self.git("ls-files", "-t", "module").decode().startswith("S "))
+        runner = load("agent-check")
+        index_identity = self.git("ls-files", "--stage", "module").decode().split()[1]
+        self.assertEqual(runner.raw_tracked_inputs(self.root)["module"], ("160000-sparse", index_identity))
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertNotIn("module", plan["paths"])
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+
+    def test_absent_sparse_gitlink_matches_stage_zero_index_without_reuse(self):
+        initial = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "160000," + initial + ",module")
+        (self.root / "module").mkdir()
+        self.git("commit", "-qm", "empty gitlink")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        replacement = self.git("rev-parse", "HEAD").decode().strip()
+        (self.root / "module").rmdir()
+        # Apply --skip-worktree after --cacheinfo so the flag survives:
+        # update-index --cacheinfo replaces the index entry wholesale and
+        # would otherwise clear the skip-worktree bit set on the prior entry.
+        self.git("update-index", "--cacheinfo", "160000," + replacement + ",module")
+        self.git("update-index", "--skip-worktree", "module")
+        self.assertTrue(self.git("ls-files", "-t", "module").decode().startswith("S "))
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+        self.run_check()
+        self.assertFalse(self.receipt()["cache_reusable"])
 
     def test_index_flag_paths_with_newlines_and_dangling_symlinks_are_checked(self):
         path = self.root / "src/hidden\nvalue.py"
@@ -1003,6 +1146,65 @@ class AgentCheckTests(unittest.TestCase):
         plan = json.loads(self.run_check("--plan").stdout)
         self.assertEqual(plan["paths"], ["lock.json", "src/new.py", "src/value.py"])
         self.assertEqual(len(plan["checks"]), 1)
+
+    def test_staged_edit_hidden_by_worktree_still_selects_and_blocks(self):
+        self.change_source()
+        self.git("add", "src/value.py")
+        (self.root / "src/value.py").write_bytes(self.git("show", "HEAD:src/value.py"))
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], ["src/value.py"])
+        self.assertEqual([check["id"] for check in plan["checks"]], ["test"])
+        blocked = self.run_check(expected=2)
+        self.assertIn("staged paths differ from the working files", blocked.stderr)
+        self.assertFalse((self.root / ".ai/agent-checks/receipt.json").exists())
+
+    def test_staged_file_to_directory_transition_matches_worktree(self):
+        original = self.root / "src/value.py"
+        previous = original.read_bytes()
+        original.unlink()
+        original.mkdir()
+        (original / "part.py").write_bytes(previous)
+        self.git("add", "-A", "src")
+        plan = json.loads(self.run_check("--plan", "--select-only").stdout)
+        self.assertEqual(plan["staged_worktree_mismatches"], [])
+        self.assertEqual(plan["paths"], ["src/value.py", "src/value.py/part.py"])
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; assert Path('src/value.py/part.py').is_file()"]]
+        self.save_config()
+        self.run_check()
+
+    def test_python3_launcher_change_cannot_reuse_same_version(self):
+        if os.name == "nt":
+            self.skipTest("fixture uses an executable script launcher")
+        bins = self.root / ".ai/agent-checks/bin"
+        bins.mkdir(parents=True)
+        python = bins / "python3"
+        launcher = (f"#!{sys.executable}\nimport os, sys\n"
+                    f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n")
+        python.write_text(launcher + "# initial launcher\n")
+        python.chmod(0o755)
+        self.change_source()
+        self.config["checks"][0]["tools"] = ["python3"]
+        self.save_config()
+        env = load("agent-check").git_environment()
+        env["PATH"] = str(bins) + os.pathsep + env["PATH"]
+        self.run_check(env=env)
+        original = self.receipt()["tool_versions"]["python3"]
+        self.run_check(env=env)
+        self.assertTrue(self.receipt()["cached"])
+        python.write_text(launcher + "# replacement launcher\n")
+        self.run_check(env=env)
+        self.assertFalse(self.receipt()["cached"])
+        self.assertNotEqual(self.receipt()["tool_versions"]["python3"], original)
+
+    def test_workspace_json_module_cannot_shadow_python3_probe(self):
+        self.config["checks"][0]["tools"] = ["python3"]
+        self.save_config()
+        (self.root / "json.py").write_text("not the standard library\n")
+        self.change_source()
+        plan = json.loads(self.run_check("--plan").stdout)
+        self.assertTrue(plan["tool_versions"]["python3"].startswith("Python "),
+                        plan["tool_versions"]["python3"])
 
     def test_rename_out_of_scope_still_checks_removed_source(self):
         self.git("mv", "src/value.py", "archived.txt")
@@ -1669,14 +1871,80 @@ class AgentCheckTests(unittest.TestCase):
                 else:
                     real_write = runner.write_json
 
-                    def fail_cache_write(path, value):
+                    def fail_cache_write(path, value, **kwargs):
                         if path.parent.name == "cache":
                             raise OSError("fixture cache write failure")
-                        real_write(path, value)
+                        return real_write(path, value, **kwargs)
 
                     with mock.patch.object(runner, "write_json", side_effect=fail_cache_write):
                         self.assertEqual(runner.main(["--repo-root", str(self.root), "--no-cache"]), 2)
                 self.assertFalse(receipt.exists(), "blocked execution retained an older PASS receipt")
+
+    def test_overlapping_run_cannot_revoke_or_publish_during_fresh_or_cached_validation(self):
+        self.change_source()
+        self.run_check()
+        runner = load("agent-check")
+        real_write = runner.write_json
+        for option, cached in (("--no-cache", False), (None, True)):
+            with self.subTest(cached=cached):
+                publications = []
+
+                def competing_run(path, value, **kwargs):
+                    if path.name == "receipt.json":
+                        self.assertTrue(real_write(path, value, **kwargs))
+                        published = path.read_bytes()
+                        blocked = self.run_check(expected=2)
+                        self.assertIn("another validation or installation owns this checkout", blocked.stderr)
+                        self.assertEqual(path.read_bytes(), published)
+                        publications.append(value["cached"])
+                        return True
+                    return real_write(path, value, **kwargs)
+
+                args = ["--repo-root", str(self.root), *([option] if option else [])]
+                with mock.patch.object(runner, "write_json", side_effect=competing_run):
+                    self.assertEqual(runner.main(args), 0)
+                self.assertEqual(publications, [cached])
+                self.assertIs(self.receipt()["cached"], cached)
+
+    def test_prepared_recovery_holds_before_fresh_and_cached_receipt_publication(self):
+        self.change_source()
+        runner = load("agent-check")
+        receipt = self.root / runner.STATE / "receipt.json"
+        journal = self.root / runner.LAYOUT_RECOVERY
+        prepared = {"schema": "agent-validation-recovery/v1", "status": "prepared",
+                    "before": {}, "completed": []}
+        real_write = runner.write_json
+
+        def prepare_at_publish(path, value, **kwargs):
+            if path == receipt:
+                journal.write_text(json.dumps(prepared))
+            return real_write(path, value, **kwargs)
+
+        for option in ("--no-cache", None):
+            with self.subTest(option=option):
+                self.run_check()
+                args = ["--repo-root", str(self.root), *([option] if option else [])]
+                with mock.patch.object(runner, "write_json", side_effect=prepare_at_publish):
+                    self.assertEqual(runner.main(args), 2)
+                self.assertFalse(receipt.exists())
+                held = self.run_check(expected=2)
+                self.assertIn("layout installation recovery is incomplete", held.stderr)
+                self.assertEqual(json.loads(journal.read_text()), prepared)
+                journal.write_text(json.dumps({**prepared, "status": "complete"}))
+                self.run_check()
+                journal.unlink()
+
+    def test_oversized_recovery_journal_revokes_receipt_and_retains_evidence(self):
+        self.run_check()
+        runner = load("agent-check")
+        journal = self.root / runner.LAYOUT_RECOVERY
+        size = runner.MAX_LAYOUT_RECOVERY_BYTES + 1
+        with journal.open("wb") as stream:
+            stream.truncate(size)
+        held = self.run_check(expected=2)
+        self.assertIn("layout recovery journal exceeds 32 MiB", held.stderr)
+        self.assertFalse((self.root / runner.STATE / "receipt.json").exists())
+        self.assertEqual(journal.stat().st_size, size)
 
     def test_ci_toolchain_mismatch_is_incomplete_validation(self):
         self.config["tool_requirements"] = {"python": "Python 0."}
@@ -1740,10 +2008,11 @@ class AgentCheckTests(unittest.TestCase):
                 mutate()
             return value
 
-        def write(path, value):
-            real_write(path, value)
+        def write(path, value, **kwargs):
+            published = real_write(path, value, **kwargs)
             if not reused and path.parent.name == "environments" and not changed:
                 mutate()
+            return published
 
         with mock.patch.object(runner, "ready_identity", side_effect=ready), \
                 mock.patch.object(runner, "write_json", side_effect=write):
@@ -1995,6 +2264,35 @@ class AgentCheckTests(unittest.TestCase):
                 self.assertNotIn("AGENT-CHECK-CACHED", output.getvalue())
                 self.assert_failure_summary(SimpleNamespace(stdout=output.getvalue()))
 
+    def test_dependency_change_while_staging_candidate_cannot_publish_pass(self):
+        runner = load("agent-check")
+        self._dependency_environment()
+        self.change_source()
+        args = ["--repo-root", str(self.root), "--provision"]
+        real_temporary = runner.tempfile.NamedTemporaryFile
+        state = self.root / runner.STATE
+        for flags in ([], ["--no-cache"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(runner.main(args), 0)
+                changed = False
+
+                def stage(*pos, **kwargs):
+                    nonlocal changed
+                    stream = real_temporary(*pos, **kwargs)
+                    if kwargs.get("dir") == state and not changed:
+                        changed = True
+                        (self.root / "node_modules/tool/bin.js").write_text("ko")
+                    return stream
+
+                with mock.patch.object(runner.tempfile, "NamedTemporaryFile", side_effect=stage):
+                    self.assertEqual(runner.main([*args, *flags]), 1)
+                self.assertTrue(changed)
+                receipt = self.receipt()
+                self.assertEqual(receipt["outcome"], "failed")
+                self.assertFalse(receipt["cached"])
+                self.assertIn("dependency-stability", {row["id"] for row in receipt["results"]})
+                self.assertFalse(list((state / "cache").glob("*.json")))
+
     def test_unknown_postscan_after_fresh_check_cannot_save_pass(self):
         runner = load("agent-check")
         self._dependency_environment()
@@ -2099,6 +2397,19 @@ class AgentCheckTests(unittest.TestCase):
                 self.assertFalse(self.receipt()["cached"])
                 self.assertFalse(self.receipt()["cache_reusable"])
         self.assertEqual((self.root / "node_modules/installs").read_text(), "11")
+
+    def test_missing_ready_path_fails_even_when_identity_is_unknown(self):
+        runner = load("agent-check")
+        self._dependency_environment()
+        self.config["environments"][0]["ready_paths"].append("node_modules/tool/bin.js")
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "from pathlib import Path; Path('node_modules/tool/bin.js').unlink()"]]
+        self.save_config()
+        with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 0):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provision"]), 1)
+        results = {row["id"]: row["status"] for row in self.receipt()["results"]}
+        self.assertEqual(results["dependency-stability"], "failed")
+        self.assertFalse(list((self.root / ".ai/agent-checks/environments").glob("*.json")))
 
     def test_known_dependency_change_is_not_hidden_by_another_unknown_postscan(self):
         runner = load("agent-check")
@@ -2213,6 +2524,26 @@ class AgentCheckTests(unittest.TestCase):
                 self.assertEqual(runner.main(args), 1)
         self.assertFalse(self.receipt()["cached"])
         self.assertTrue(any(item["id"] == "context-stability" for item in self.receipt()["results"]))
+
+    def test_source_change_during_final_probe_cannot_publish_pass(self):
+        runner = load("agent-check")
+        marker = self.root / ".ai/agent-checks/recipe-ran"
+        self.change_source()
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).touch()"]]
+        self.save_config()
+        real_versions = runner.versions
+
+        def probe(*args, **kwargs):
+            versions = real_versions(*args, **kwargs)
+            if marker.is_file():
+                (self.root / "src/value.py").write_text("value = 8\n")
+            return versions
+
+        with mock.patch.object(runner, "versions", side_effect=probe):
+            self.assertEqual(runner.main(["--repo-root", str(self.root), "--provider", "codex"]), 1)
+        self.assertTrue(any(item["id"] == "input-stability" for item in self.receipt()["results"]))
+        self.assertFalse(any((self.root / ".ai/agent-checks/cache").glob("*.json")))
 
     def test_dotenv_mutation_during_fresh_checks_cannot_save_pass(self):
         runner = load("agent-check")
@@ -2579,13 +2910,19 @@ class AgentCheckTests(unittest.TestCase):
 
     def test_replaced_dependency_directory_is_not_reused(self):
         runner = load("agent-check")
-        (self.root / "node_modules/pkg").mkdir(parents=True)
+        package = self.root / "node_modules/pkg"
+        package.mkdir(parents=True)
         item = {"ready_paths": ["node_modules"]}
         first = runner.ready_identity(self.root, item)
-        (self.root / "node_modules/pkg").rmdir()
-        (self.root / "node_modules/spacer").mkdir()  # keep the old inode from being reused
-        (self.root / "node_modules/pkg").mkdir()
-        (self.root / "node_modules/spacer").rmdir()
+        # Keep the unlinked inode live until the replacement exists; otherwise
+        # filesystems that recycle inode numbers can make this regression test
+        # fail even when the identity correctly changes for a real replacement.
+        original = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            package.rmdir()
+            package.mkdir()
+        finally:
+            os.close(original)
         self.assertNotEqual(first, runner.ready_identity(self.root, item))
 
     def test_symlink_removed_during_the_walk_does_not_block(self):
@@ -2740,7 +3077,7 @@ class AgentCheckTests(unittest.TestCase):
             self.assertNotEqual(opened, descriptor)
             return real_read(opened, limit)
 
-        with mock.patch.object(runner, "open_resolved_dotenv_file", return_value=descriptor), \
+        with mock.patch.object(runner, "open_qualified_file", return_value=descriptor), \
              mock.patch.object(runner.os, "read", side_effect=verify_read):
             self.assertIsNone(runner.dotenv_bytes(expected))
 
@@ -2866,7 +3203,7 @@ class AgentCheckTests(unittest.TestCase):
         self.assertNotEqual(first, runner.dotenv_identity(self.root, plan, b"k" * 32))
         secret = self.root / ".env.local"
         secret.write_text("X=1")
-        real_open = runner.open_resolved_dotenv_file
+        real_open = runner.open_qualified_file
         opened = []
 
         def deny_secret(path, *args, **kwargs):
@@ -2875,7 +3212,7 @@ class AgentCheckTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(runner, "open_resolved_dotenv_file", side_effect=deny_secret):
+        with mock.patch.object(runner, "open_qualified_file", side_effect=deny_secret):
             identity = runner.dotenv_identity(self.root, plan, b"k" * 32)
         self.assertTrue(opened, "the unreadable fallback was not exercised")
         self.assertIn(".env.local", identity)
@@ -2919,7 +3256,7 @@ class AgentCheckTests(unittest.TestCase):
         plan = {"checks": [], "environments": []}
         secret = self.root / ".env.local"
         secret.write_text("X=1")
-        real_open = runner.open_resolved_dotenv_file
+        real_open = runner.open_qualified_file
         opened = []
 
         def deny_secret(path, *args, **kwargs):
@@ -2928,7 +3265,7 @@ class AgentCheckTests(unittest.TestCase):
                 raise PermissionError("denied")
             return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(runner, "open_resolved_dotenv_file", side_effect=deny_secret):
+        with mock.patch.object(runner, "open_qualified_file", side_effect=deny_secret):
             first = runner.dotenv_identity(self.root, plan, b"k" * 32)
             replacement = self.root / ".env.local.new"
             replacement.write_text("X=2")
@@ -2981,6 +3318,253 @@ class AgentCheckTests(unittest.TestCase):
         output.symlink_to(installed, target_is_directory=True)
         self.assertNotEqual(changed_source, runner.ready_identity(self.root, item))
 
+    def test_build_output_dependency_appearing_during_walk_disables_identity(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        output = package / "dist"
+        output.mkdir(parents=True)
+        (output / "index.js").write_text("generated output")
+        item = {"ready_paths": ["packages"],
+                "ready_build_outputs": ["packages/shared/dist"]}
+        real_scan = runner.output_contains_dependency_root
+        calls = []
+
+        def scan_then_create(root, target, *, entries_budget=None):
+            calls.append(target)
+            if len(calls) == 1:
+                (target / "node_modules").mkdir()
+                return False
+            return real_scan(root, target, entries_budget=entries_budget)
+
+        with mock.patch.object(runner, "output_contains_dependency_root", side_effect=scan_then_create):
+            self.assertIsNone(runner.ready_identity(self.root, item))
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_symlinked_workspace_alias_excludes_the_same_declared_build_output(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("local source")
+        (self.root / "packages/alias").symlink_to("shared", target_is_directory=True)
+        item = {"ready_paths": ["packages"],
+                "ready_build_outputs": ["packages/alias/dist"]}
+        initial = runner.ready_identity(self.root, item)
+        self.assertIsNotNone(initial)
+        output = package / "dist"
+        output.mkdir()
+        (output / "index.js").write_text("generated output")
+        self.assertEqual(initial, runner.ready_identity(self.root, item))
+
+    def test_unresolvable_build_output_alias_disables_readiness_identity(self):
+        runner = load("agent-check")
+        package = self.root / "packages/shared"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("local source")
+        (self.root / "packages/loop").symlink_to("loop", target_is_directory=True)
+        item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/loop/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_dependency_aliased_build_output_disables_readiness_identity(self):
+        runner = load("agent-check")
+        (self.root / "packages").mkdir()
+        installed = self.root / "node_modules/vendor"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "packages/alias").symlink_to("../node_modules/vendor", target_is_directory=True)
+        item = {"ready_paths": ["node_modules"], "ready_build_outputs": ["packages/alias/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_symlinked_dependency_root_still_blocks_aliased_build_output_exclusion(self):
+        runner = load("agent-check")
+        installed = self.root / "deps/vendor"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "node_modules").symlink_to("deps", target_is_directory=True)
+        (self.root / "packages").mkdir()
+        (self.root / "packages/alias").symlink_to("../node_modules/vendor", target_is_directory=True)
+        item = {"ready_paths": ["node_modules"], "ready_build_outputs": ["packages/alias/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_linked_workspace_build_output_can_be_excluded_from_dependency_identity(self):
+        runner = load("agent-check")
+        (self.root / "node_modules").mkdir()
+        workspace = self.root / "packages/shared"
+        workspace.mkdir(parents=True)
+        (workspace / "index.js").write_text("workspace source")
+        (self.root / "node_modules/shared").symlink_to("../packages/shared", target_is_directory=True)
+        item = {
+            "ready_paths": ["node_modules", "node_modules/shared"],
+            "ready_build_outputs": ["packages/shared/dist"],
+        }
+        self.assertIsNotNone(runner.ready_identity(self.root, item))
+
+    def test_nested_dependency_container_blocks_aliased_build_output_exclusion(self):
+        runner = load("agent-check")
+        workspace = self.root / "packages/shared"
+        workspace.mkdir(parents=True)
+        (workspace / "index.js").write_text("workspace source")
+        dependency_store = self.root / "deps/vendor/dist"
+        dependency_store.mkdir(parents=True)
+        (dependency_store / "index.js").write_text("installed dependency")
+        (workspace / "node_modules").symlink_to("../../deps", target_is_directory=True)
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules/shared").symlink_to("../packages/shared", target_is_directory=True)
+        (self.root / "packages/alias").symlink_to("../deps/vendor", target_is_directory=True)
+        item = {
+            "ready_paths": ["node_modules"],
+            "ready_build_outputs": ["packages/alias/dist"],
+        }
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_nested_ready_path_dependency_root_blocks_aliased_build_output(self):
+        runner = load("agent-check")
+        (self.root / "node_modules").mkdir()
+        workspace = self.root / "packages/shared"
+        workspace.mkdir(parents=True)
+        installed = self.root / "deps/vendor/dist"
+        installed.mkdir(parents=True)
+        (installed / "index.js").write_text("installed dependency")
+        (self.root / "node_modules/shared").symlink_to("../packages/shared", target_is_directory=True)
+        (workspace / "node_modules").symlink_to("../../deps", target_is_directory=True)
+        (self.root / "packages/alias").symlink_to("../deps/vendor", target_is_directory=True)
+        item = {
+            "ready_paths": ["node_modules/shared/node_modules/vendor"],
+            "ready_build_outputs": ["packages/alias/dist"],
+        }
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+    def test_build_output_containing_dependency_root_disables_readiness_identity(self):
+        runner = load("agent-check")
+        output = self.root / "packages/shared/dist"
+        (output / "node_modules/vendor").mkdir(parents=True)
+        (output / "node_modules/vendor/index.js").write_text("persistent dependency bytes")
+        item = {"ready_paths": ["packages"], "ready_build_outputs": ["packages/shared/dist"]}
+        self.assertIsNone(runner.ready_identity(self.root, item))
+
+
+    def test_unrelated_build_output_does_not_disable_readiness_identity(self):
+        runner = load("agent-check")
+        used = self.root / "packages/used"
+        used.mkdir(parents=True)
+        (used / "index.js").write_text("used dependency input")
+        unrelated = self.root / "packages/unused/dist"
+        (unrelated / "node_modules/vendor").mkdir(parents=True)
+        (unrelated / "node_modules/vendor/index.js").write_text("unrelated persistent bytes")
+        item = {"ready_paths": ["packages/used"], "ready_build_outputs": ["packages/unused/dist"]}
+        self.assertIsNotNone(runner.ready_identity(self.root, item))
+
+    def test_source_scope_hold_propagates_from_build_output_qualification(self):
+        runner = load("agent-check")
+        item = {"ready_paths": ["node_modules/pkg"], "ready_build_outputs": ["packages/alias/dist"]}
+        with mock.patch.object(runner, "ready_path", side_effect=runner.SourceScopeError("held")):
+            with self.assertRaises(runner.SourceScopeError):
+                runner.ready_identity(self.root, item)
+
+    def test_generated_output_scan_entry_budget_is_shared(self):
+        runner = load("agent-check")
+        first = self.root / "packages/one/dist"
+        second = self.root / "packages/two/dist"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+        (first / "index.js").write_text("one")
+        (second / "index.js").write_text("two")
+        budget = [1]
+        self.assertFalse(runner.output_contains_dependency_root(self.root, first, entries_budget=budget))
+        self.assertTrue(runner.output_contains_dependency_root(self.root, second, entries_budget=budget))
+
+    def test_generated_output_scan_rejects_hardlinked_files(self):
+        runner = load("agent-check")
+        source = self.root / "node_modules/pkg/index.js"
+        source.parent.mkdir(parents=True)
+        source.write_text("installed dependency")
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        os.link(source, output / "bundle.js")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
+    def test_generated_output_scan_rejects_hardlinked_output_file(self):
+        runner = load("agent-check")
+        source = self.root / "node_modules/pkg/index.js"
+        source.parent.mkdir(parents=True)
+        source.write_text("installed dependency")
+        output = self.root / "packages/shared/bundle.js"
+        output.parent.mkdir(parents=True)
+        os.link(source, output)
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
+    def test_outermost_output_selection_handles_many_flat_outputs_and_nested_outputs(self):
+        runner = load("agent-check")
+        flat = {self.root / f"packages/p{index:04}/dist" for index in range(2000)}
+        assert runner.outermost_outputs(flat) == flat
+        nested = flat | {self.root / "packages/p0000/dist/nested"}
+        assert self.root / "packages/p0000/dist/nested" not in runner.outermost_outputs(nested)
+        assert self.root / "packages/p0000/dist" in runner.outermost_outputs(nested)
+
+    def test_generated_output_scan_errors_disable_readiness_identity(self):
+        (self.root / "packages/shared/dist").mkdir(parents=True)
+        output = (self.root / "packages/shared/dist").resolve()
+        runner = load("agent-check")
+        scandir_mock = mock.Mock(side_effect=PermissionError("denied"))
+        with (
+            mock.patch.object(runner.os, "scandir", scandir_mock),
+            mock.patch.object(runner.os, "supports_fd", runner.os.supports_fd | {scandir_mock}),
+        ):
+            self.assertTrue(runner.output_contains_dependency_root(self.root, output))
+        scandir_mock.assert_called()
+        self.assertFalse(runner.output_contains_dependency_root(self.root, output))
+        missing = (self.root / "packages/shared/missing").resolve()
+        self.assertFalse(runner.output_contains_dependency_root(self.root, missing))
+
+    def test_generated_output_scan_descriptor_usage_is_width_independent(self):
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        for index in range(120):
+            (output / f"child-{index}").mkdir()
+        runner = load("agent-check")
+        real_open, real_close = os.open, os.close
+        active: set[int] = set()
+        maximum = 0
+
+        def counting_open(*args, **kwargs):
+            nonlocal maximum
+            descriptor = real_open(*args, **kwargs)
+            active.add(descriptor)
+            maximum = max(maximum, len(active))
+            return descriptor
+
+        def counting_close(descriptor):
+            active.discard(descriptor)
+            return real_close(descriptor)
+
+        open_mock = mock.Mock(side_effect=counting_open)
+        with (
+            mock.patch.object(runner.os, "open", open_mock),
+            mock.patch.object(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {open_mock}),
+            mock.patch.object(runner.os, "close", side_effect=counting_close),
+        ):
+            self.assertFalse(runner.output_contains_dependency_root(self.root, output))
+        self.assertLess(maximum, 30)
+
+    def test_generated_output_nested_symlink_fails_closed(self):
+        output = self.root / "packages/shared/dist"
+        output.mkdir(parents=True)
+        dependency_store = self.root / "packages/shared/vendor-store"
+        (dependency_store / "node_modules").mkdir(parents=True)
+        (output / "linked").symlink_to(dependency_store, target_is_directory=True)
+        runner = load("agent-check")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, output.resolve()))
+
+    def test_generated_output_link_escape_fails_closed(self):
+        external = Path(self.temp.name).parent / f"{Path(self.temp.name).name}-outside"
+        external.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(external, ignore_errors=True))
+        linked = self.root / "packages/shared/dist-link"
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(external, target_is_directory=True)
+        runner = load("agent-check")
+        self.assertTrue(runner.output_contains_dependency_root(self.root, linked))
+        self.assertTrue(runner.output_contains_dependency_root(self.root, external.resolve()))
+
     def test_ready_identity_tolerates_entries_removed_during_the_walk(self):
         runner = load("agent-check")
         (self.root / "node_modules/pkg").mkdir(parents=True)
@@ -3007,9 +3591,34 @@ class AgentCheckTests(unittest.TestCase):
         self.assertFalse(self.receipt()["cached"])
 
 class SurfaceTests(unittest.TestCase):
+    def test_installation_limit_holds_before_replacing_managed_outputs_or_receipt(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = installer.OutputPlan(root, layout=True)
+            self.addCleanup(plan.close)
+            plan.journal = root / installer.RECOVERY
+            plan.recovery_limit = 256
+            plan.revoke_validation_receipt = mock.Mock()
+            target = root / "owner-notes.md"
+            original = b"existing notes\n" * 20
+            target.write_bytes(original)
+            plan.regular_path(plan.journal)
+            plan.add(target, b"new notes", "fixture")
+
+            with self.assertRaisesRegex(ValueError, "would exceed the layout recovery journal limit"):
+                plan.apply([target])
+            self.assertEqual(target.read_bytes(), original)
+            self.assertFalse(plan.journal.exists())
+            plan.revoke_validation_receipt.assert_not_called()
+
     def test_installer_rejects_malformed_checks_and_paths_without_writes_or_traceback(self):
         cases = [None, {}, "checks", [None], ["check"], [{"paths": None}],
-                 [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}]]
+                 [{"paths": "src/*"}], [{"paths": {}}], [{"paths": [None]}],
+                 [{"commands": [["example"]], "cache": "false"}],
+                 [{"id": ["test"], "commands": [["example"]]}],
+                 [{"id": "test"}], *[[{"id": "test", "commands": value}]
+                                     for value in ([], "check", [[""]], [[]], ["check"])]]
         for checks in cases:
             with self.subTest(checks=checks), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -3025,6 +3634,109 @@ class SurfaceTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(recipe.read_bytes(), before)
                 self.assertFalse((root / "scripts").exists())
+
+    def test_shared_recipe_contract_rejects_a_non_string_base(self):
+        runner = load("agent-check")
+        for base in (True, False, 1, [], {}, None):
+            with self.subTest(base=base):
+                config = {"schema_version": 1, "base": base, "checks": []}
+                with self.assertRaisesRegex(ValueError, "schema_version=1 and base"):
+                    runner.validate_config_contract(config, SCRIPTS.parent)
+
+    def test_installer_uses_runner_recipe_contract_for_environment_fields(self):
+        cases = [
+            ({"id": "setup", "cache": False, "commands": [["python3", "--version"]]},
+             "cache must be a boolean on a check"),
+            ({"id": "setup", "dotenv_directories": ["../outside"], "commands": [["python3", "--version"]]},
+             "dotenv_directories"),
+            ({"id": "setup", "ready_build_outputs": ["node_modules/out"], "commands": [["python3", "--version"]]},
+             "ready_build_outputs"),
+        ]
+        for environment, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config").mkdir()
+                recipe = root / "config/agent-checks.json"
+                recipe.write_text(json.dumps({"schema_version": 1, "base": "origin/main",
+                                              "checks": [], "environments": [environment]}))
+                result = subprocess.run([sys.executable, str(SCRIPTS / "install-agent-validation.py"),
+                    "--repo-root", str(root), "--check"], capture_output=True, text=True, timeout=30,
+                    env=load("agent-check").git_environment())
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((root / "scripts").exists())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            valid = {"schema_version": 1, "base": "origin/main",
+                     "checks": [{"id": "unit", "cache": False, "commands": [["python3", "--version"]]}],
+                     "environments": [{"id": "setup", "commands": [["python3", "--version"]],
+                                       "dotenv_directories": ["apps/web"],
+                                       "ready_build_outputs": ["dist/web"]}]}
+            load("agent-check").validate_config_contract(valid, root)
+
+    def test_installer_rechecks_task_branch_after_final_write(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "config").mkdir()
+            (root / "config/agent-checks.json").write_text(json.dumps(
+                {"schema_version": 1, "base": "main", "checks": []}))
+            env = load("agent-check").git_environment()
+            commands = [("init", "-q"), ("checkout", "-qb", "main"),
+                        ("config", "user.email", "fixture@example.invalid"),
+                        ("config", "user.name", "Fixture"), ("add", "."),
+                        ("commit", "-qm", "fixture"), ("checkout", "-qb", "codex/task")]
+            for command in commands:
+                subprocess.run(["git", *command], cwd=root, env=env, check=True, capture_output=True)
+            original_apply = installer.OutputPlan.apply
+
+            def switch_after_apply(plan, stale):
+                original_apply(plan, stale)
+                subprocess.run(["git", "checkout", "-q", "main"], cwd=root, env=env,
+                               check=True, capture_output=True)
+
+            with mock.patch.object(installer.OutputPlan, "apply", switch_after_apply):
+                self.assertEqual(installer.main(["--repo-root", str(root)]), 2)
+
+    def test_portable_replacement_preserves_primary_error_when_temp_name_disappears(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = installer.OutputPlan(root)
+            self.addCleanup(plan.close)
+            destination = root / "example.py"
+            plan.add(destination, b"example", "fixture")
+
+            def fail_replace(source, target):
+                self.assertEqual(target, destination)
+                Path(source).unlink()
+                raise PermissionError("fixture replacement refused")
+
+            with mock.patch.object(installer.os, "replace", side_effect=fail_replace):
+                with self.assertRaisesRegex(PermissionError, "fixture replacement refused"):
+                    plan.portable_replace(destination, b"example", 0o644)
+            self.assertFalse(destination.exists())
+
+    def test_portable_replacement_keeps_mode_after_an_ambiguous_completed_rename(self):
+        installer = load("install-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = installer.OutputPlan(root)
+            self.addCleanup(plan.close)
+            destination = root / "example.py"
+            plan.add(destination, b"example", "fixture")
+            original_replace = installer.os.replace
+
+            def completed_then_error(source, target):
+                original_replace(source, target)
+                raise OSError("ambiguous completed rename")
+
+            with mock.patch.object(installer.os, "replace", side_effect=completed_then_error):
+                with self.assertRaisesRegex(OSError, "ambiguous completed rename"):
+                    plan.portable_replace(destination, b"example", 0o755)
+            self.assertEqual(destination.read_bytes(), b"example")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o755)
 
     def test_pack_generated_runners_and_contracts_select_existing_validation(self):
         installed = SCRIPTS.parent
@@ -3224,6 +3936,44 @@ class SurfaceTests(unittest.TestCase):
             self.assertTrue(ignore.read_bytes().startswith(original))
             self.assertTrue(module.owner_ignores_state(root))
             self.assertEqual(module.main(args + ["--check"]), 0)
+
+    def test_sync_writes_ignore_file_bytes_without_newline_translation(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True,
+                           env=load("agent-check").git_environment())
+            (root / "docs").mkdir()
+            (root / "docs/agent-validation.md").write_text("Current policy\n")
+            ignore = root / ".gitignore"
+            ignore.write_bytes(b"scratch/\r\n")
+            real_write_text = Path.write_text
+
+            def windows_write_text(path, data, encoding=None, errors=None):
+                return real_write_text(path, data.replace("\n", "\r\n"),
+                                       encoding=encoding, errors=errors)
+
+            with mock.patch.object(Path, "write_text", windows_write_text):
+                self.assertEqual(module.main(["--repo-root", str(root)]), 0)
+            written = ignore.read_bytes()
+            self.assertTrue(written.startswith(b"scratch/\r\n"))
+            self.assertNotIn(b"\r\r\n", written)
+            self.assertEqual(module.main(["--repo-root", str(root), "--check"]), 0)
+
+    def test_sync_instruction_surfaces_keep_newline_equivalent_owner_files(self):
+        module = load("sync-agent-validation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "docs").mkdir()
+            (root / "docs/agent-validation.md").write_text("Current policy\n")
+            args = ["--repo-root", str(root)]
+            self.assertEqual(module.main(args), 0)
+            agents = root / "AGENTS.md"
+            crlf = agents.read_bytes().replace(b"\n", b"\r\n")
+            agents.write_bytes(crlf)
+            self.assertEqual(module.main(args + ["--check"]), 0)
+            self.assertEqual(module.main(args), 0)
+            self.assertEqual(agents.read_bytes(), crlf)
 
     def test_other_claude_links_still_refuse_entire_write_batch(self):
         module = load("sync-agent-validation")

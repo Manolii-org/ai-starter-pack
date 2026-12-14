@@ -171,7 +171,7 @@ def test_pack_ref_input_exists_and_defaults_to_major_alias() -> None:
     assert inputs["pack_ref"]["default"] == "v1"
     release = yaml.safe_load((REPO_ROOT / ".github/workflows/release-tag.yml").read_text())
     assert [step["name"] for step in release["jobs"]["tag"]["steps"]] == [
-        "Validate tag format", "Create tag ref"
+        "Validate tag format", "Require the release App", "Mint release App token", "Create tag ref"
     ]
 
 

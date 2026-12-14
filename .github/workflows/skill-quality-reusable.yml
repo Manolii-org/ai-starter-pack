@@ -1,0 +1,123 @@
+name: Skill Quality (Reusable)
+
+# Runs the pinned pack-owned skill/command quality linter against the caller
+# repository. New procedural and size rules are warnings by design; only the
+# linter's legacy error classes (exit 2) fail this lane.
+
+on:
+  workflow_call:
+    inputs:
+      pack_ref:
+        type: string
+        required: true
+        description: immutable full 40-character ai-starter-pack commit SHA matching the reusable-workflow pin.
+      scan_mode:
+        type: string
+        default: changed
+        description: changed (lint files changed in this ref) or all (lint every discovered skill/command).
+      runs_on:
+        type: string
+        default: ubuntu-slim
+      python_version:
+        type: string
+        default: '3.12'
+
+permissions:
+  contents: read
+
+jobs:
+  skill-quality:
+    name: Skill and command quality
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Require immutable linter revision
+        shell: bash -euo pipefail {0}
+        env:
+          PACK_REF: ${{ inputs.pack_ref }}
+        run: |
+          [[ "$PACK_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::pack_ref must be the full 40-character commit SHA matching the reusable-workflow pin"
+            exit 2
+          }
+
+      - name: Hydrate pinned skill linter
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: Manolii-org/ai-starter-pack
+          ref: ${{ inputs.pack_ref }}
+          path: .skill-quality-pack
+          sparse-checkout: |
+            scripts/skill-lint.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Run skill quality lint
+        shell: bash -euo pipefail {0}
+        env:
+          SCAN_MODE: ${{ inputs.scan_mode }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          case "$SCAN_MODE" in
+            changed)
+              if [ "$EVENT_NAME" = pull_request ]; then
+                range="origin/$BASE_REF...HEAD"
+              elif [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+                range="$BEFORE_SHA..HEAD"
+              else
+                range="HEAD^..HEAD"
+              fi
+              mapfile -t files < <(
+                git diff --name-only "$range" \
+                  | grep -E '(^|/)(\.claude/)?skills/[^/]+/SKILL\.md$|(^|/)(\.claude/)?commands/[^/]+\.md$' \
+                  || true
+              )
+              if [ "${#files[@]}" -eq 0 ]; then
+                echo "No changed skill or command files"
+                exit 0
+              fi
+              lint_args=("${files[@]}")
+              ;;
+            all)
+              lint_args=()
+              ;;
+            *)
+              echo "::error::scan_mode must be changed or all"
+              exit 2
+              ;;
+          esac
+
+          set +e
+          python3 .skill-quality-pack/scripts/skill-lint.py \
+            --root "$GITHUB_WORKSPACE" \
+            --json \
+            "${lint_args[@]}" | tee skill-quality-report.json
+          lint_status=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$lint_status" -eq 2 ]; then
+            echo "::error::skill-lint found blocking errors"
+            exit 2
+          fi
+          if [ "$lint_status" -eq 1 ]; then
+            echo "::warning::skill-lint reported non-blocking warnings"
+          fi
+
+      - name: Upload report
+        if: always() && hashFiles('skill-quality-report.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill-quality-report
+          path: skill-quality-report.json
+          retention-days: 14

@@ -1,0 +1,33 @@
+name: Verify Playwright journeys
+description: Check that selected journeys passed in the current Playwright JSON reports.
+inputs:
+  mode:
+    description: "'advisory' reports missing evidence or 'required' fails the step."
+    required: true
+  journeys:
+    description: JSON array of selectors with a project and optional file and title.
+    required: true
+  reports:
+    description: Newline-separated paths to reports created by this invocation.
+    required: true
+outputs:
+  verified:
+    description: "'true' when every selector has passing evidence."
+    value: ${{ steps.verify.outputs.verified }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        JOURNEY_MODE: ${{ inputs.mode }}
+        JOURNEY_SELECTORS: ${{ inputs.journeys }}
+        JOURNEY_REPORTS: ${{ inputs.reports }}
+      run: |
+        args=()
+        while IFS= read -r report; do
+          [[ -n "$report" ]] && args+=(--report "$report")
+        done <<< "$JOURNEY_REPORTS"
+        python3 "$ACTION_PATH/verify.py" --mode "$JOURNEY_MODE" \
+          --journeys "$JOURNEY_SELECTORS" "${args[@]}"

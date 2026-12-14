@@ -165,6 +165,41 @@ jobs:
         # without it, nine subprocess cases error before exercising the template.
         run: python3 -m pytest tests/ -q
 
+      - name: Skill and command quality lint
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            range="origin/$BASE_REF...HEAD"
+          elif [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            range="$BEFORE_SHA..HEAD"
+          else
+            range="HEAD^..HEAD"
+          fi
+          mapfile -t files < <(
+            git diff --name-only "$range"               | grep -E '(^|/)(\.claude/)?skills/[^/]+/SKILL\.md$|(^|/)(\.claude/)?commands/[^/]+\.md$'               || true
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No changed skill or command files"
+            exit 0
+          fi
+          printf 'Linting changed skill/command file: %s\n' "${files[@]}"
+          set +e
+          ./scripts/skill-lint.py --root "$GITHUB_WORKSPACE" "${files[@]}"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::skill-lint found blocking errors in changed files"
+            exit 2
+          fi
+          if [ "$rc" -eq 1 ]; then
+            echo "::warning::skill-lint reported non-blocking warnings"
+          fi
+
       - name: Required-check identity regressions
         run: python3 -m pytest scripts/tests/test_check_branch_protection.py -q
 

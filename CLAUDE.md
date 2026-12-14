@@ -30,8 +30,10 @@ pass. Run draft-skipped lanes on `ready_for_review`; honor owner feature/release
 Local receipts are reusable only for matching inputs, commands and tools;
 they grant no merge or protected-path authority. Run any additional owning
 preflight/review gate. Classify recurring infrastructure failures separately
-from source defects; use one owning incident and bounded recovery rather
-than repeated code pushes. The originating task owns the PR through review and
+from source defects. Fix CI or tooling you can change (workflows, scripts,
+retries, timeouts, caches) in a scoped infrastructure change through the normal
+review and merge gates, instead of re-pushing product code; escalate only what
+needs access you lack. The originating task owns the PR through review and
 merge. A qualified wake re-reads the current head and collects failed checks and
 unresolved findings once. Batch the repair locally, then validate and publish
 that head once. If a handoff is necessary, require an accepted continuation
@@ -71,6 +73,18 @@ declared dependencies, dotenv and tool identities before publication. These are
 bounded repeated observations, not an atomic filesystem snapshot: concurrent
 writes that occur after an observation or fully reverse between observations
 cannot be ruled out. Observable changes fail closed.
+
+Execution and explicit-layout installation take an advisory lock on the local
+checkout directory. An overlapping invocation holds before it can replace or
+remove another run's receipt. Separate worktrees continue independently.
+Planning remains read-only. Cached and fresh passes both require any local
+recovery journal to be complete when the receipt is published.
+
+The explicit-layout installer and validator share a 32 MiB recovery journal
+limit. The installer checks the largest possible journal before replacing any
+managed files. Keep an older oversized journal private and have the checkout
+owner verify its status and installed file state before archiving a completed
+record. Keep prepared records in place until the owner reconciles the install.
 
 Install only on an isolated task branch. The installer preserves the owner's
 integration `base` and optional `protected_branches`, including the current

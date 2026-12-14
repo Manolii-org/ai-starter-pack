@@ -128,9 +128,8 @@ on:
         required: false
         default: v1
         description: >-
-          Ref of Manolii-org/ai-starter-pack to load the failure classifier
-          from. Callers on an immutable pin should pass the same tag — the
-          pack cannot discover its own ref.
+          Ref of Manolii-org/ai-starter-pack to load the auxiliary scripts
+          from. Callers on an immutable pin should pass the same SHA.
       classify_results:
         type: string
         required: false
@@ -147,7 +146,20 @@ on:
           Fail the job when the suite ran but executed no test (every test
           skipped, or none matched). Default false in v1: an inert run warns
           and passes; the default is planned to flip in v2.
+      journey_evidence_mode:
+        type: string
+        required: false
+        default: 'off'
+        description: "'off', 'advisory', or 'required'. Enable a JSON reporter when using evidence."
+      expected_journeys:
+        type: string
+        required: false
+        default: '[]'
+        description: JSON array of selectors with a project and optional file and title.
     outputs:
+      journeys_verified:
+        description: "'true' when all selected journeys passed, empty when the check did not run."
+        value: ${{ jobs.e2e.outputs.journeys_verified }}
       activation:
         description: >-
           active | inert | unknown. `inert` = Playwright executed no test
@@ -183,7 +195,12 @@ on:
 jobs:
   e2e:
     runs-on: ${{ inputs.runs_on }}
+    # Least privilege: checkout and artifact upload need no write scope.
+    # A called workflow can only narrow the caller's grant, never widen it.
+    permissions:
+      contents: read
     outputs:
+      journeys_verified: ${{ steps.verify_journeys.outputs.verified }}
       activation: ${{ steps.run.outputs.activation }}
       test_failure_class: ${{ steps.classify.outputs.test_failure_class }}
       autofix_eligible: ${{ steps.classify.outputs.autofix_eligible }}
@@ -268,6 +285,20 @@ jobs:
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
+      - name: Allocate a private Playwright JSON report
+        if: inputs.journey_evidence_mode != 'off'
+        id: journey_report
+        shell: bash
+        env:
+          JOURNEY_MODE: ${{ inputs.journey_evidence_mode }}
+        run: |
+          case "$JOURNEY_MODE" in
+            advisory|required) ;;
+            *) echo "::error::Invalid journey_evidence_mode"; exit 1 ;;
+          esac
+          report_dir=$(mktemp -d "$RUNNER_TEMP/playwright-journeys.XXXXXX")
+          echo "path=$report_dir/results.json" >> "$GITHUB_OUTPUT"
+
       - name: Run Playwright suite
         id: run
         shell: bash
@@ -278,6 +309,7 @@ jobs:
           TEST_USER_PASSWORD: ${{ secrets.E2E_TEST_USER_PASSWORD }}
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_BYPASS_SECRET }}
           FAIL_ON_INERT: ${{ inputs.fail_on_inert }}
+          JOURNEY_REPORT: ${{ steps.journey_report.outputs.path }}
         run: |
           python3 -c '
           import json, os, re, subprocess, sys
@@ -293,6 +325,8 @@ jobs:
               m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
               if m:
                   env[m.group(1)] = m.group(2)
+          if os.environ.get("JOURNEY_REPORT"):
+              env["PLAYWRIGHT_JSON_OUTPUT_FILE"] = os.environ["JOURNEY_REPORT"]
           log_path = os.path.join(os.environ["RUNNER_TEMP"], "playwright-output.log")
           with open(log_path, "w", encoding="utf-8") as log:
               proc = subprocess.Popen(["npx", "playwright", "test", *args], env=env,
@@ -310,7 +344,7 @@ jobs:
           for m in re.finditer(r"^\s*(\d+) (passed|failed|flaky|skipped|did not run|interrupted)\b", text, re.M):
               counts[m.group(2)] = counts.get(m.group(2), 0) + int(m.group(1))
           executed = sum(counts.get(k, 0) for k in ("passed", "failed", "flaky", "interrupted"))
-          if re.search(r"^\s*No tests found", text, re.M) or (counts and executed == 0):
+          if re.search(r"^\s*(?:No tests found|Running 0 tests?\b)", text, re.M) or (counts and executed == 0):
               activation = "inert"
           elif counts:
               activation = "active"
@@ -339,6 +373,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/classify-playwright-failures
+            .github/actions/verify-playwright-journeys
             scripts/lib/failure_class.py
           sparse-checkout-cone-mode: false
 
@@ -349,9 +384,11 @@ jobs:
         shell: bash
         env:
           CLASSIFY_RESULTS_IN: ${{ inputs.classify_results }}
+          JOURNEY_REPORT: ${{ steps.journey_report.outputs.path }}
         run: |
           {
             echo 'results<<EOF'
+            if [[ -n "$JOURNEY_REPORT" ]]; then printf '%s\n' "$JOURNEY_REPORT"; fi
             while IFS= read -r raw; do
               [ -n "$raw" ] || continue
               case "$raw" in /*) echo "$raw" ;; *) echo "$WORKDIR/$raw" ;; esac
@@ -369,6 +406,28 @@ jobs:
           test-logs: ${{ runner.temp }}/playwright-output.log
           job-status: ${{ job.status }}
           json-path: ${{ inputs.workdir }}/test-results/test-failure-class.json
+
+      - name: Verify selected Playwright journeys
+        id: verify_journeys
+        if: ${{ !cancelled() && inputs.journey_evidence_mode != 'off' }}
+        continue-on-error: ${{ inputs.journey_evidence_mode == 'advisory' }}
+        shell: bash
+        env:
+          JOURNEY_MODE: ${{ inputs.journey_evidence_mode }}
+          JOURNEY_SELECTORS: ${{ inputs.expected_journeys }}
+          JOURNEY_REPORT: ${{ steps.journey_report.outputs.path }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/.manolii-pack-classifier/.github/actions/verify-playwright-journeys/verify.py" \
+            --mode "$JOURNEY_MODE" --journeys "$JOURNEY_SELECTORS" --report "$JOURNEY_REPORT"
+
+      - name: Remove private Playwright JSON report
+        if: ${{ always() && steps.journey_report.outputs.path != '' }}
+        shell: bash
+        env:
+          JOURNEY_REPORT: ${{ steps.journey_report.outputs.path }}
+        run: |
+          rm -f -- "$JOURNEY_REPORT"
+          rmdir -- "$(dirname -- "$JOURNEY_REPORT")"
 
       - name: Upload e2e artifacts
         if: ${{ always() }}

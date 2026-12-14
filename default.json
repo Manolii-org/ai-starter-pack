@@ -44,6 +44,12 @@
       "platformAutomerge": false
     },
     {
+      "description": "Hold timestamped third-party releases for 3 days. Updates from sources without timestamps stay eligible for review. Manolii-owned packages and vulnerability-alert PRs use their own release gates.",
+      "matchPackageNames": ["!/^manolii-org\\//i", "!@manolii/**", "!manolii-*"],
+      "minimumReleaseAge": "3 days",
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
       "description": "Never automerge anything with a version component.",
       "matchUpdateTypes": ["major", "minor", "patch"],
       "automerge": false

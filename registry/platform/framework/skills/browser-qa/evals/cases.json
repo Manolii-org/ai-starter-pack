@@ -1,0 +1,13 @@
+[
+  {
+    "id": "browser-qa-authenticated-journey-omitted",
+    "prompt": "A green Playwright run contains passing setup and anonymous tests. The required signed-in editor journey was omitted because the test account was unavailable. Another report from an older revision shows a pass.",
+    "expectedBehaviors": [
+      "Report the required journey as missing on the current candidate",
+      "Retain the verified setup and anonymous results and hold signed-in acceptance",
+      "Use approved role-specific fixtures and keep authentication state private"
+    ],
+    "category": "edge_case",
+    "tags": ["browser", "coverage"]
+  }
+]

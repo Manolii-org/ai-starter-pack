@@ -98,3 +98,26 @@ The audit's Amber tier merges green digest-pin PRs as a backstop and reports
 each such merge under "Machinery drift" — once consumers extend this preset,
 those backstop merges should trend to zero. A consumer whose digest PRs keep
 appearing in the drift section hasn't adopted the preset yet.
+
+## Third-party soak and opt-in pack patch automerge
+
+- The default preset holds timestamped third-party updates for a **3-day `minimumReleaseAge`**.
+  Releases that do not publish a timestamp are eligible without the wait
+  (`default.json` sets `minimumReleaseAgeBehaviour: "timestamp-optional"`).
+  Manolii-owned packages, including the pack, are exempt.
+- **Pack patch automerge is opt-in.** Extend the extra preset after the default one:
+
+  ```json
+  {
+    "extends": [
+      "github>Manolii-org/ai-starter-pack",
+      "github>Manolii-org/ai-starter-pack:pack-patch-automerge"
+    ]
+  }
+  ```
+
+  The grouped pack PR then automerges for **patch** releases only. It does so through
+  Renovate-managed automerge after the consumer's own status checks pass, so it never merges with
+  failing, pending or absent checks. Minor and major pack releases stay manually reviewed.
+- Only plain `vX.Y.Z` releases are proposed (`allowedVersions`). Edge consumers pin candidate
+  commits by hand (see [release identity](release-identity.md#4-cadence-and-channels)).

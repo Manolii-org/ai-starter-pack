@@ -286,6 +286,159 @@ def _sensitive_evidence_path(name: str) -> bool:
 
 
 _CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd))(\s*(?::=|[:=])\s*)(['\"]?)[^\s'\"]{8,}\3")
+_ENV_NAME = r"[A-Z_][A-Z0-9_]*"
+_PY_ENV_REFERENCE = re.compile(
+    rf"(?:(?:os\.getenv|os\.environ\.get)\([ \t]*['\"]{_ENV_NAME}['\"][ \t]*\)"
+    rf"|os\.environ\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
+)
+_JS_ENV_REFERENCE = re.compile(
+    rf"(?:process\.env\.{_ENV_NAME}|process\.env\[[ \t]*['\"]{_ENV_NAME}['\"][ \t]*\])"
+)
+_JS_DECLARATION = re.compile(r"(?:(?:export[ \t]+)?(?:const|let|var)[ \t]+)")
+_LOWERCASE_ENV_NAME = r"[a-z][A-Za-z0-9_]*"
+_LOWERCASE_ENV_REFERENCE = (
+    rf"(?:(?:os\.getenv|os\.environ\.get)\(\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\)"
+    rf"|os\.environ\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\]"
+    rf"|process\.env\.{_LOWERCASE_ENV_NAME}"
+    rf"|process\.env\[\s*['\"]{_LOWERCASE_ENV_NAME}['\"]\s*\])"
+)
+# Identifier is bounded once with `+` so the regex engine cannot partition a
+# long run of identifier characters across the keyword at many boundaries
+# (which produced quadratic backtracking on inputs like
+# `"token".repeat(4000)`). The credential keyword membership is verified
+# separately against the captured `ident` group by
+# `_lowercase_assignment_identifier` after the match.
+_LOWERCASE_CREDENTIAL_KEYWORD = re.compile(r"(?i:api[_-]?key|secret|token|password|passwd)")
+_LOWERCASE_ENV_ASSIGNMENT = re.compile(
+    rf"\b(?P<ident>[A-Za-z0-9_]+)\s*(?::=|[:=])\s*(?:\(\s*)?{_LOWERCASE_ENV_REFERENCE}"
+)
+
+
+def _lowercase_assignment_identifier(name: str) -> bool:
+    return _LOWERCASE_CREDENTIAL_KEYWORD.search(name) is not None
+
+
+def _lowercase_credential_assignment(text: str) -> bool:
+    for match in _LOWERCASE_ENV_ASSIGNMENT.finditer(text):
+        if _lowercase_assignment_identifier(match.group("ident")):
+            return True
+    return False
+
+
+_REFERENCE_TARGET_ASSIGNMENT = re.compile(
+    r"(?P<head>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)"
+    r"(?P<target>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?P<rhs>.*)$"
+)
+
+
+def _credential_assignment_target(name: str) -> bool:
+    """True when the generic credential heuristic recognises this identifier."""
+    match = _CREDENTIAL_ASSIGNMENT.fullmatch(f"{name} = reference_probe")
+    return bool(match and match.group(1) == name)
+
+
+def _skip_inline_whitespace(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _python_reference_rhs(rhs: str) -> bool:
+    # A semicolon is the only line-local terminator that proves the expression
+    # is not continued inside an enclosing Python call or bracketed expression.
+    if not rhs.endswith(";"):
+        return False
+    rhs = rhs[:-1].rstrip(" \t")
+    pos = 0
+    while pos < len(rhs):
+        match = _PY_ENV_REFERENCE.match(rhs, pos)
+        if not match:
+            return False
+        pos = match.end()
+        if pos == len(rhs):
+            return True
+        separator_start = pos
+        pos = _skip_inline_whitespace(rhs, pos)
+        if pos == separator_start or not rhs.startswith("or", pos):
+            return False
+        pos += 2
+        if pos >= len(rhs) or rhs[pos] not in " \t":
+            return False
+        pos = _skip_inline_whitespace(rhs, pos)
+    return False
+
+
+def _javascript_reference_rhs(rhs: str) -> bool:
+    # Automatic semicolon insertion makes an unterminated line incomplete in a
+    # line-oriented proof: the next line may continue it with a literal.
+    if not rhs.endswith(";"):
+        return False
+    rhs = rhs[:-1].rstrip(" \t")
+    pos = 0
+    while pos < len(rhs):
+        match = _JS_ENV_REFERENCE.match(rhs, pos)
+        if not match:
+            return False
+        pos = match.end()
+        if pos == len(rhs):
+            return True
+        pos = _skip_inline_whitespace(rhs, pos)
+        if rhs.startswith("??", pos) or rhs.startswith("||", pos):
+            pos += 2
+        else:
+            return False
+        pos = _skip_inline_whitespace(rhs, pos)
+    return False
+
+
+def _reference_assignment_spans(text: str) -> list[tuple[int, int]]:
+    """Identifier spans self-proved by a terminated one-line environment reference.
+
+    This recognizer is intentionally narrower than parsing: the RHS may contain
+    only environment lookups chained by Python `or` or JavaScript `??`/`||`,
+    followed by a semicolon. A literal default, concatenation, call argument,
+    comment, extra statement, missing terminator, multiline/continued
+    expression, or trailing prose prevents the full-line match, so the generic
+    credential heuristic still sees the target identifier.
+    """
+    spans = []
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        pos = 1 if line.startswith(("+", "-")) else 0
+        while pos < len(line) and line[pos] in " \t":
+            pos += 1
+        body = line[pos:]
+        numbered = re.match(r"[0-9]+:[ \t]+", body)
+        if numbered:
+            pos += numbered.end()
+            body = body[numbered.end():]
+        declaration = _JS_DECLARATION.match(body)
+        if declaration:
+            pos += declaration.end()
+            body = body[declaration.end():]
+        match = _REFERENCE_TARGET_ASSIGNMENT.match(body)
+        if match and _credential_assignment_target(match.group("target")):
+            rhs = match.group("rhs").strip(" \t")
+            if _python_reference_rhs(rhs) or _javascript_reference_rhs(rhs):
+                spans.append((offset + pos + match.start("target"), offset + pos + match.end("target")))
+        offset += len(raw_line)
+    return spans
+
+
+def _merged_reference_spans(item: str) -> list[tuple[int, int]]:
+    candidates = []
+    for a, b in getattr(item, "reference_spans", ()):  # Invalid proof is ignored, never trusted.
+        if type(a) is int and type(b) is int and 0 <= a < b <= len(item):
+            candidates.append((a, b))
+    candidates.extend(_reference_assignment_spans(item))
+    merged: list[list[int]] = []
+    for a, b in sorted(candidates):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
 
 
 class _VerifiedSourceText(str):
@@ -340,7 +493,7 @@ def _source_text(text: str, path: str) -> str:
         return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else ""
 
     def env_name(node):
-        return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", node.value))
+        return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(re.fullmatch(_ENV_NAME, node.value))
 
     def reference(node):
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
@@ -425,24 +578,35 @@ def _join_review_text(*parts) -> str:
 
 
 def _review_json(value, *, escape_angles=False) -> str:
-    """Project existing identifier positions through JSON escaping, not new proof.
+    """Project locally proved identifier positions through JSON escaping.
 
-    Only already-proved source identifiers carry spans. Every other value stays
+    Already-proved source identifiers and the strict one-line reference
+    recognizer used by packet admission carry spans. Every other value stays
     unproved, and the catalog still scans the complete unchanged strings.
     """
     if isinstance(value, str):
-        encoded = json.dumps(str(value), ensure_ascii=True)
+        text = str(value)
+        encoded = json.dumps(text, ensure_ascii=True)
         spans = []
-        for a, b in getattr(value, "reference_spans", ()):
-            # Identifiers admitted by the existing AST recognizer are ASCII.
-            # Prefix encoding accounts for quotes, backslashes and Unicode.
-            offset = 1 + len(json.dumps(str(value)[:a], ensure_ascii=True)[1:-1])
-            if encoded[offset:offset + b - a] != value[a:b]:
+        raw_cursor = 0
+        encoded_cursor = 1
+        for a, b in _merged_reference_spans(value):
+            # Encode every source character in at most one gap segment. JSON
+            # escaping is character-local, and proved identifiers are ASCII.
+            encoded_cursor += len(json.dumps(text[raw_cursor:a], ensure_ascii=True)[1:-1])
+            raw_cursor = a
+            if encoded[encoded_cursor:encoded_cursor + b - a] != text[a:b]:
                 raise ValueError("unsupported JSON source projection")
-            spans.append((offset, offset + b - a))
+            spans.append((encoded_cursor, encoded_cursor + b - a))
+            encoded_cursor += b - a
+            raw_cursor = b
         if escape_angles:
-            spans = [(a + 5 * (encoded[:a].count("<") + encoded[:a].count(">")),
-                      b + 5 * (encoded[:b].count("<") + encoded[:b].count(">"))) for a, b in spans]
+            angle_counts = [0] * (len(encoded) + 1)
+            count = 0
+            for index, char in enumerate(encoded):
+                count += char in "<>"
+                angle_counts[index + 1] = count
+            spans = [(a + 5 * angle_counts[a], b + 5 * angle_counts[b]) for a, b in spans]
             encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e")
         return _join_review_text(_VerifiedSourceText(encoded, spans))
     if isinstance(value, dict):
@@ -469,8 +633,13 @@ def _require_safe_packet(value) -> None:
     """Refuse detected sensitive material; never redact code and claim completeness.
 
     Use the canonical shipped token catalog and credential-assignment refusal.
-    Only locally proved reference expressions in Git source are exempt from
-    the generic assignment heuristic; catalog matches are never exempt.
+    Locally proved reference expressions in Git source, and complete one-line
+    environment-reference assignment text whose strict shape contains only
+    conventional uppercase environment-variable names, are exempt from the
+    generic assignment heuristic; catalog matches are never exempt. Lowercase
+    environment names remain credential-shaped input rather than self-proving
+    references, so a location containing one is refused and adjudication can be
+    incomplete instead of silently treating that text as safe.
     The pack-only Jev redactor is intentionally
     absent from rendered consumers; importing it would break ordinary installs.
     No optional shadow call is imported or activated.
@@ -496,13 +665,15 @@ def _require_safe_packet(value) -> None:
             # hide behind a safe reference. The actual packet/source string
             # is never redacted or changed by this recognizer.
             pieces, offset = [], 0
-            for a, b in sorted(getattr(item, "reference_spans", ())):
+            for a, b in _merged_reference_spans(item):
                 pieces.extend((item[offset:a], " " * (b - a)))
                 offset = b
             pieces.append(item[offset:])
             generic_text = "".join(pieces)
+
             if (any(pattern.search(item) for pattern in patterns)
-                    or _CREDENTIAL_ASSIGNMENT.search(generic_text)):
+                    or _CREDENTIAL_ASSIGNMENT.search(generic_text)
+                    or _lowercase_credential_assignment(item)):
                 raise ValueError("sensitive review material requires approved sanitized evidence")
         elif isinstance(item, dict):
             for key, child in item.items():

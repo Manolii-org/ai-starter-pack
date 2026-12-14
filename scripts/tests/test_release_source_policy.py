@@ -43,7 +43,8 @@ def prepared(value, policy):
     """Bind matching policy and combined-input digests before preparation."""
     value = copy.deepcopy(value)
     value["policy_sha256"] = release.digest(policy)
-    value["qualifications"][0]["tested_subject_sha256"] = release.digest(release.qualification_subject(value))
+    for evidence in value["qualifications"]:
+        evidence["tested_subject_sha256"] = release.digest(release.qualification_subject(value))
     return release.prepare(value, schema_version=2, trusted_source_policy=policy)
 
 
@@ -52,8 +53,121 @@ def context(record, policy):
     return {"repo": "example/product", "environment": "production", "controller_sha": "b" * 40,
             "release_id": record["release_id"], "preparation_run_id": 10, "preparation_run_attempt": 1,
             "execution_run_id": 10, "execution_run_attempt": 1, "execution_job": "execute",
-            "policy_sha256": release.digest(policy), "profile_version": "exact-code-v1",
+            "policy_sha256": release.digest(policy), "profile_version": policy["profile_version"],
             "capability_sha": "c" * 40, "entity": "example"}
+
+
+def roster_inputs():
+    value, policy = inputs()
+    checks = [
+        {"repo": "example/control", "provider": "github", "workflow": "qualification.yml"},
+        {"repo": "example/control", "provider": "github", "workflow": "portal-smoke.yml"},
+    ]
+    policy.update(schema_version=2, profile_version="release-qualification-v1", qualification_roster={
+        "schema_version": 1, "scope_revision": 3, "environment": "production", "required_checks": checks,
+    })
+    value["profile_version"] = policy["profile_version"]
+    value["qualifications"].append({
+        **value["qualifications"][0], **checks[1], "run_id": 11, "evidence_sha256": "8" * 64,
+    })
+    return value, policy
+
+
+class QualificationRosterTests(unittest.TestCase):
+    def test_exact_roster_at_preparation_and_native_binding(self):
+        value, policy = roster_inputs()
+        record = prepared(value, policy)
+        self.assertEqual(release.validate(record, trusted_source_policy=policy), record)
+        args = {"expected_release_id": record["release_id"], "expected_controller_sha": "b" * 40,
+                "execution_context": context(record, policy), "now": NOW, "trusted_source_policy": policy}
+        self.assertEqual(release.validate_native_binding(record, **args), record)
+        self.assertNotIn("execution_authorized", record)
+
+    def test_missing_extra_duplicate_and_substituted_evidence_hold(self):
+        changes = (
+            lambda rows: rows.pop(),
+            lambda rows: rows.append({**rows[1], "run_id": 12, "workflow": "extra.yml"}),
+            lambda rows: rows.append(rows[1]),
+            lambda rows: rows[1].update(workflow="unrelated.yml"),
+            lambda rows: rows[1].update(repo="example/other"),
+            lambda rows: rows[1].update(provider="other"),
+        )
+        for change in changes:
+            value, policy = roster_inputs()
+            change(value["qualifications"])
+            with self.subTest(change=change), self.assertRaisesRegex(
+                release.ManifestError, "exact required roster",
+            ):
+                prepared(value, policy)
+        value, policy = roster_inputs()
+        value["qualifications"][1].update(run_id=10, run_attempt=2)
+        with self.assertRaisesRegex(release.ManifestError, "reuses a native run"):
+            prepared(value, policy)
+
+    def test_unavailable_or_failed_native_evidence_does_not_qualify(self):
+        for result in ("failure", "skipped", "unavailable"):
+            value, policy = roster_inputs()
+            value["qualifications"][1]["status"] = result
+            with self.subTest(result=result), self.assertRaises(release.ManifestError):
+                prepared(value, policy)
+
+    def test_admission_requires_complete_roster_with_the_selected_runtime(self):
+        value, policy = roster_inputs()
+        record = prepared(value, policy)
+        empty = {"schema_version": 2, "active": None, "continuations": {}, "admitted": []}
+        admitted = state.reserve(empty, record, now=NOW, trusted_source_policy=policy)
+        self.assertEqual(admitted["active"]["release_id"], record["release_id"])
+        self.assertIsNone(empty["active"])
+
+        changes = (
+            (lambda item: item["qualifications"].pop(), "exact required roster"),
+            (lambda item: item["components"][0].update(config_sha256="0" * 64), "selected combined runtime"),
+            (lambda item: item["databases"][0].update(fixture_version="other"), "selected combined runtime"),
+        )
+        for change, message in changes:
+            malformed = copy.deepcopy(record)
+            change(malformed["subject"])
+            malformed["release_id"] = release.digest(malformed["subject"])
+            with self.subTest(message=message), self.assertRaisesRegex(release.ManifestError, message):
+                state.reserve(empty, malformed, now=NOW, trusted_source_policy=policy)
+        self.assertIsNone(empty["active"])
+
+    def test_scope_edit_requires_a_new_subject_and_fresh_combined_evidence(self):
+        value, policy = roster_inputs()
+        original = prepared(value, policy)
+        policy["qualification_roster"]["scope_revision"] += 1
+        with self.assertRaisesRegex(release.ManifestError, "policy identity"):
+            release.validate(original, trusted_source_policy=policy)
+        value = copy.deepcopy(original["subject"])
+        value["policy_sha256"] = release.digest(policy)
+        with self.assertRaisesRegex(release.ManifestError, "selected combined runtime"):
+            release.prepare(value, schema_version=2, trusted_source_policy=policy)
+        replacement = prepared(value, policy)
+        with self.assertRaisesRegex(release.ManifestError, "trusted expected identity"):
+            release.validate(replacement, expected_release_id=original["release_id"], trusted_source_policy=policy)
+
+    def test_roster_requires_local_distinct_checks_and_owning_environment(self):
+        value, policy = roster_inputs()
+        policy["qualification_roster"]["required_checks"][1]["repo"] = "foreign/control"
+        with self.assertRaisesRegex(release.ManifestError, "crosses owning organization"):
+            prepared(value, policy)
+        value, policy = roster_inputs()
+        roster = policy["qualification_roster"]
+        roster["required_checks"].append({**roster["required_checks"][0], "repo": "EXAMPLE/control"})
+        with self.assertRaisesRegex(release.ManifestError, "repeats a required check"):
+            prepared(value, policy)
+        value, policy = roster_inputs()
+        policy["qualification_roster"]["environment"] = "staging"
+        with self.assertRaisesRegex(release.ManifestError, "names another environment"):
+            prepared(value, policy)
+
+    def test_unknown_or_noninteger_roster_versions_and_revisions_hold(self):
+        for key, changed in (("schema_version", 2), ("schema_version", 1.0), ("scope_revision", 3.0),
+                             ("scope_revision", True), ("scope_revision", 0), ("required_checks", [])):
+            value, policy = roster_inputs()
+            policy["qualification_roster"][key] = changed
+            with self.subTest(key=key, changed=changed), self.assertRaises(release.ManifestError):
+                prepared(value, policy)
 
 
 class ExactSourcePolicyTests(unittest.TestCase):

@@ -347,7 +347,8 @@ def test_a_credit_balance_runs_on_included_usage_only_with_owner_consent(policy)
 
 
 @pytest.mark.parametrize("raw", [
-    {"spendControlReached": True}, {"spendControlReached": None},
+    {"spendControlReached": True},
+    {"rateLimitReachedType": "workspace_owner_credits_depleted"},
     {"rateLimitReachedType": "primary"},
 ])
 def test_a_credit_balance_never_carries_a_run_past_included_usage(policy, raw):
@@ -633,3 +634,53 @@ def test_native_auth_writer_observation_does_not_mask_read_failure_with_exists(t
         _native_auth_writer_stopped(status)
     assert raised.value is error
     assert observed == {"opened": 1, "closed": 1}
+
+
+def test_unavailable_spend_control_state_does_not_block_included_usage(policy):
+    # Codex 0.170 documents spendControlReached null as "unavailable", not reached.
+    # ordinaryUsageAllowed=true and the window ceiling still gate the run.
+    bound = {**profiles.select("example/project", "code"), "credit_balance_allowed": True}
+    account = {"account": {"type": "chatgpt"}}
+    snapshot = profiles.capacity(account, credit_balance(spendControlReached=None), bound)
+    assert snapshot["windows"]["primary"]["used_percent"] == 10
+    omitted = credit_balance()
+    del omitted["rateLimits"]["spendControlReached"]
+    assert profiles.capacity(account, omitted, bound)["windows"]["primary"]["used_percent"] == 10
+    without_consent = {**bound, "credit_balance_allowed": False}
+    with pytest.raises(profiles.ProfileError, match="funding_unverified"):
+        profiles.capacity(account, credit_balance(spendControlReached=None), without_consent)
+    denied = credit_balance(spendControlReached=None)
+    denied["ordinaryUsageAllowed"] = None
+    with pytest.raises(profiles.ProfileError, match="capacity_unknown"):
+        profiles.capacity(account, denied, bound)
+
+
+@pytest.mark.parametrize("value", [0, 1, "false", "true"])
+def test_a_non_boolean_spend_control_state_is_never_admitted(policy, value):
+    bound = {**profiles.select("example/project", "code"), "credit_balance_allowed": True}
+    with pytest.raises(profiles.ProfileError, match="funding_unverified"):
+        profiles.capacity({"account": {"type": "chatgpt"}}, credit_balance(spendControlReached=value), bound)
+
+
+@pytest.mark.parametrize("raw,window,expected", [
+    ({"spendControlReached": True}, None, {"condition": "spend_control_reached"}),
+    ({"rateLimitReachedType": "rate_limit_reached"}, None,
+     {"condition": "rate_limit_reached", "type": "rate_limit_reached"}),
+    ({"rateLimitReachedType": "secret-ish free text"}, None,
+     {"condition": "rate_limit_reached", "type": "unrecognised"}),
+    ({}, {"usedPercent": 84.25}, {"condition": "window_high", "window": "primary", "used_percent": 84.2}),
+    ({}, {"usedPercent": float("nan")}, {"condition": "window_usage_unreadable", "window": "primary"}),
+    ({}, {"resetsAt": None}, {"condition": "window_reset_invalid", "window": "primary", "used_percent": 10.0}),
+])
+def test_a_capacity_refusal_names_its_condition_without_changing_the_category(policy, raw, window, expected):
+    bound = {**profiles.select("example/project", "code"), "credit_balance_allowed": True}
+    data = credit_balance(**raw)
+    if window:
+        data["rateLimits"]["primary"].update(window)
+    with pytest.raises(profiles.ProfileError) as caught:
+        profiles.capacity({"account": {"type": "chatgpt"}}, data, bound)
+    assert str(caught.value) == "profile_capacity_exhausted"
+    detail = dict(caught.value.detail)
+    if expected["condition"] in {"window_high", "window_usage_unreadable"}:
+        assert isinstance(detail.pop("resets_at"), int)
+    assert detail == expected

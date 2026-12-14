@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import fnmatch
 import hashlib
 import io
@@ -177,13 +178,15 @@ def watch_installed_mode(plan, logical: str, path: Path):
     plan.validators.append(unchanged)
 
 
-def state(path: Path):
+def state(path: Path, *, max_bytes: int | None = None, single_link: bool = False):
     """Identity and content, without following a final symlink."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     identity = (info.st_dev, info.st_ino, info.st_mode)
+    if single_link and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise ValueError("layout recovery journal must be a single-link file")
     if stat.S_ISLNK(info.st_mode):
         return ("link", identity, os.readlink(path))
     if stat.S_ISDIR(info.st_mode):
@@ -191,7 +194,14 @@ def state(path: Path):
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"non-regular installation path: {path}")
     with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
-        data = stream.read()
+        after = os.fstat(stream.fileno())
+        if single_link and after.st_nlink != 1:
+            raise ValueError("layout recovery journal must be a single-link file")
+        if max_bytes is not None and after.st_size > max_bytes:
+            raise ValueError("layout recovery journal exceeds the validation limit and requires reconciliation")
+        data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError("layout recovery journal exceeds the validation limit and requires reconciliation")
         after = os.fstat(stream.fileno())
     if (after.st_dev, after.st_ino, after.st_mode, after.st_mtime_ns, after.st_ctime_ns) != (
             *identity, info.st_mtime_ns, info.st_ctime_ns):
@@ -266,15 +276,26 @@ class OutputPlan:
         self.validators: list[Callable[[], None]] = []
         self.completed: list[str] = []
         self.journal: Path | None = None
+        self.recovery_limit: int | None = None
+        self.resources = ExitStack()
+        self.revoke_validation_receipt: Callable[[], None] | None = None
         mask = os.umask(0)
         os.umask(mask)
         self.new_mode = 0o666 & ~mask
         self._link_handles: dict[Path, io.FileIO] = {}
 
     def close(self):
-        while self._link_handles:
-            _, handle = self._link_handles.popitem()
-            handle.close()
+        try:
+            while self._link_handles:
+                _, handle = self._link_handles.popitem()
+                handle.close()
+        finally:
+            self.resources.close()
+
+    def observed(self, path: Path):
+        if path == self.journal:
+            return state(path, max_bytes=self.recovery_limit, single_link=True)
+        return state(path)
 
     def pin_link(self, path: Path, current):
         """Pin supported links; default inputs otherwise use repeated snapshots."""
@@ -319,7 +340,7 @@ class OutputPlan:
                 handle.close()
 
     def watch(self, path: Path):
-        current = state(path)
+        current = self.observed(path)
         if current is not None and current[0] == "link":
             self.pin_link(path, current)
         if path in self.watched and self.watched[path] != current:
@@ -359,7 +380,7 @@ class OutputPlan:
             validate()
         for path, expected in self.watched.items():
             require_exact_case(path, self.root)
-            current = state(path)
+            current = self.observed(path)
             if current is not None and current[0] == "link":
                 self.pin_link(path, current)
             if current != expected:
@@ -367,7 +388,7 @@ class OutputPlan:
 
     def mkdirs(self, parent: Path):
         for path in [*reversed(parent.parents), parent]:
-            current = state(path)
+            current = self.observed(path)
             if current != self.watched[path]:
                 raise ValueError(f"parent changed before creation: {path}")
             if current is None:
@@ -401,7 +422,7 @@ class OutputPlan:
             os.replace(temporary, path.name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
             temporary = None
             os.fsync(descriptor)
-            current = state(path)
+            current = self.observed(path)
             if current is None or current[0] != "file" or current[-1] != data:
                 raise ValueError(f"replacement outcome changed; reconcile: {path}")
             self.watched[path] = current
@@ -423,23 +444,41 @@ class OutputPlan:
         self.revalidate()
         self.mkdirs(path.parent)
         handle, name = tempfile.mkstemp(prefix=".agent-validation-", dir=path.parent)
-        temporary: str | None = name
+        # Keep the original descriptor available through replacement. If the
+        # path is lost or replaced, never unlink it or mask the primary error.
+        # Windows needs its file handle closed before os.replace.
+        retain_descriptor = sys.platform != "win32" and hasattr(os, "fchmod")
+        published = False
         try:
-            with os.fdopen(handle, "wb") as stream:
+            with os.fdopen(os.dup(handle) if retain_descriptor else handle, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.chmod(name, mode)
             self.revalidate()
+            if retain_descriptor:
+                os.fchmod(handle, mode)
+            else:
+                os.chmod(name, mode)
             os.replace(name, path)
-            temporary = None
-            current = state(path)
+            published = True
+            current = self.observed(path)
             if current is None or current[0] != "file" or current[-1] != data:
                 raise ValueError(f"replacement outcome changed; reconcile: {path}")
             self.watched[path] = current
+        except Exception:
+            if retain_descriptor and not published:
+                try:
+                    held = os.fstat(handle)
+                    current = os.lstat(name)
+                    if (stat.S_ISREG(current.st_mode)
+                            and (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino)):
+                        os.fchmod(handle, 0o600)
+                except OSError:
+                    pass
+            raise
         finally:
-            if temporary is not None:
-                os.unlink(temporary)
+            if retain_descriptor:
+                os.close(handle)
 
     def output_mode(self, path: Path) -> int:
         if path.parent.name == "scripts" and path.suffix == ".py":
@@ -449,13 +488,24 @@ class OutputPlan:
 
     def apply(self, stale: list[Path]):
         self.revalidate()
-        recovery = {"schema": "agent-validation-recovery/v1", "status": "prepared",
-                    "completed": [], "before": {str(path.relative_to(self.root)): {
-                        "mode": stat.S_IMODE(self.watched[path][1][2]) if self.watched[path] else None,
-                        "base64": base64.b64encode(self.watched[path][-1]).decode()
-                        if self.watched[path] and self.watched[path][0] == "file" else None,
-                        "wanted_sha256": digest(self.outputs[path])} for path in stale}}
+        recovery: dict[str, Any] = {}
         if self.journal:
+            limit = self.recovery_limit
+            assert limit is not None
+            before_bytes = sum(len(self.watched[path][-1]) for path in stale if self.watched[path])
+            if before_bytes * 4 // 3 > limit:
+                raise ValueError("installation would exceed the layout recovery journal limit")
+            recovery = {"schema": "agent-validation-recovery/v1", "status": "prepared",
+                        "completed": [], "before": {str(path.relative_to(self.root)): {
+                            "mode": stat.S_IMODE(self.watched[path][1][2]) if self.watched[path] else None,
+                            "base64": base64.b64encode(self.watched[path][-1]).decode()
+                            if self.watched[path] and self.watched[path][0] == "file" else None,
+                            "wanted_sha256": digest(self.outputs[path])} for path in stale}}
+            longest = {**recovery, "completed": [str(path.relative_to(self.root)) for path in stale]}
+            if len(encoded(longest)) > limit:
+                raise ValueError("installation would exceed the layout recovery journal limit")
+            assert self.revoke_validation_receipt is not None
+            self.revoke_validation_receipt()
             self.replace(self.journal, encoded(recovery), 0o600)
         in_flight = None
         try:
@@ -464,11 +514,11 @@ class OutputPlan:
                 self.replace(path, self.outputs[path], self.output_mode(path))
                 self.completed.append(in_flight)
                 in_flight = None
-                recovery["completed"] = list(self.completed)
                 if self.journal:
+                    recovery["completed"] = list(self.completed)
                     self.replace(self.journal, encoded(recovery), 0o600)
-            recovery["status"] = "complete"
             if self.journal:
+                recovery["status"] = "complete"
                 self.replace(self.journal, encoded(recovery), 0o600)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             # Keep prepared/per-file evidence; never auto-restore over a writer.
@@ -617,7 +667,7 @@ def validate_provenance(value: dict, root: Path):
         raise ValueError("malformed logical/canonical provenance")
 
 
-def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous) -> dict:
+def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous, *, scope_commit: str | None) -> dict:
     if SOURCE == plan.root:
         if previous is None or "layout" not in previous or previous["files"] != hashes:
             raise ValueError("installed source requires matching immutable origin provenance")
@@ -626,6 +676,8 @@ def source_identity(plan: OutputPlan, paths: dict, hashes: dict, previous) -> di
     commit = local_git(SOURCE, "rev-parse", "HEAD").decode().strip()
     if not re.fullmatch(GIT_OBJECT_ID, commit):
         raise ValueError("source must identify an immutable Git commit")
+    if commit != scope_commit:
+        raise ValueError("source commit changed after the scope probe")
     identities = {}
     for logical, path in paths.items():
         plan.regular_path(path)
@@ -689,9 +741,18 @@ def build_plan(args):
     if explicit and not DIRFD_ATOMIC:
         raise ValueError("explicit layout requires no-follow directory-descriptor replacement support")
     requested_root = args.repo_root.absolute()
-    # Public reviewed runner code is read here, never an owner data file.
-    # Refuse before layout, recipes, owner prose or output materialization.
-    scope_runner = load_module("agent_check_scope", SOURCE / "scripts/agent-check.py")
+    # Use immutable source bytes in the explicit layout before reading owner
+    # data. A separately modified working copy can never run as the scope guard.
+    runner_path = SOURCE / "scripts/agent-check.py"
+    scope_data = None
+    scope_commit = None
+    if explicit and SOURCE != requested_root.resolve():
+        top = Path(local_git(SOURCE, "rev-parse", "--show-toplevel").decode("utf-8").strip())
+        scope_commit = local_git(SOURCE, "rev-parse", "HEAD").decode("utf-8").strip()
+        relative = runner_path.relative_to(top).as_posix()
+        scope_data = local_git(top, "show", f"{scope_commit}:{relative}")
+        tracked(top, relative, scope_data, ("100644", "100755"))
+    scope_runner = load_module("agent_check_scope", runner_path, scope_data)
     scope_runner.require_source_scope(requested_root)
     # Preserve the explicit layout's final-root alias rejection while allowing
     # ordinary ambient prefixes such as macOS /tmp. Never resolve away lexical
@@ -705,7 +766,8 @@ def build_plan(args):
     plan = OutputPlan(root, explicit)
     complete = False
     try:
-        result = _build_plan(args, plan, requested_root=requested_root, recipe_path=recipe_path)
+        result = _build_plan(args, plan, requested_root=requested_root, recipe_path=recipe_path,
+                             scope_commit=scope_commit, scope_runner=scope_runner)
         complete = True
         return result
     finally:
@@ -713,7 +775,8 @@ def build_plan(args):
             plan.close()
 
 
-def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path):
+def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Path, scope_commit: str | None,
+                scope_runner):
     explicit, root = plan.layout, plan.root
     context: dict = {}
     if explicit:
@@ -732,14 +795,9 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     plan.regular_path(recipe_path)
     recipe = plan.read(recipe_path)
     config = strict_json(recipe)
-    if not isinstance(config, dict) or config.get("schema_version") != 1 or not config.get("base") or "checks" not in config:
+    if not isinstance(config, dict) or "checks" not in config:
         raise ValueError("owner recipes require schema_version=1, base and checks")
-    if (not isinstance(config["checks"], list)
-            or any(not isinstance(check, dict)
-                   or not isinstance(check.get("paths", ["*"]), list)
-                   or any(not isinstance(path, str) for path in check.get("paths", ["*"]))
-                   for check in config["checks"])):
-        raise ValueError("owner recipe checks must be objects with paths arrays of strings")
+    scope_runner.validate_config_contract(config, root)
     receipt_path = plan.regular_path(safe(root, PROVENANCE))
     previous = None
     if explicit and receipt_path.exists():
@@ -773,7 +831,7 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
     provenance = {"schema": "agent-validation-source/v1", "source": "ai-starter-pack",
                   "files": hashes, "recipes": "repository-owned"}
     if explicit:
-        context["source"] = source_identity(plan, sources, hashes, previous)
+        context["source"] = source_identity(plan, sources, hashes, previous, scope_commit=scope_commit)
         context["destinations"] = {name: {"canonical": destination(root, name, True).relative_to(root).as_posix(),
                                           "sha256": value} for name, value in hashes.items()}
         provenance["layout"] = context
@@ -787,8 +845,18 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
         plan.regular_path(path.parent, directory=True)
         plan.watch(path)
     if explicit:
-        plan.journal = plan.regular_path(safe(root, RECOVERY))
         require_private_recovery(plan)
+        if not (args.check or args.dry_run):
+            checkout = plan.resources.enter_context(scope_runner.checkout_validation_lock(root))
+            plan.validators.append(checkout.require_owner)
+            plan.revoke_validation_receipt = checkout.revoke_receipt
+        plan.recovery_limit = scope_runner.MAX_LAYOUT_RECOVERY_BYTES
+        plan.journal = safe(root, RECOVERY)
+        plan.regular_path(plan.journal)
+        try:
+            scope_runner.require_completed_layout_install(root)
+        except ValueError as exc:
+            raise ValueError(f"incomplete/malformed recovery evidence; reconcile without replay ({exc})") from None
     plan.revalidate()
     module = load_module("sync_agent_validation", sources["scripts/sync-agent-validation.py"],
                          plan.watched[sources["scripts/sync-agent-validation.py"]][-1])
@@ -800,13 +868,6 @@ def _build_plan(args, plan: OutputPlan, *, requested_root: Path, recipe_path: Pa
         plan.add(path, text.encode(), "instructions")
     if explicit and root / context["layout_file"]["path"] in plan.outputs:
         raise ValueError("bundle output overlaps the tracked owner layout")
-    journal_path = plan.journal
-    if journal_path is not None and journal_path.exists():
-        journal = strict_json(plan.read(journal_path))
-        if (not isinstance(journal, dict) or set(journal) != {"schema", "status", "before", "completed"}
-                or journal["schema"] != "agent-validation-recovery/v1" or journal["status"] != "complete"
-                or not isinstance(journal["before"], dict) or not isinstance(journal["completed"], list)):
-            raise ValueError("incomplete/malformed recovery evidence; reconcile without replay")
     plan.revalidate()
     return plan, config, owned
 
@@ -876,6 +937,16 @@ def main(argv=None) -> int:
                 print(f"RECOVERY {plan.journal.relative_to(plan.root)}")
             return int(args.check and bool(stale))
         plan.revalidate()
+
+        def owner_head():
+            try:
+                return local_git(plan.root, "rev-parse", "--verify", "--quiet", "HEAD").strip()
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != 1:
+                    raise
+                return b""  # Git reports an unborn branch as an unresolved HEAD.
+
+        approved_head = owner_head()
         approved_branch = require_task_branch(
             plan.root, config, owned, args.recipes is not None,
             plan.outputs[destination(plan.root, "scripts/agent-check.py", args.layout is not None)])
@@ -884,10 +955,13 @@ def main(argv=None) -> int:
             current = local_git(plan.root, "branch", "--show-current").decode("utf-8").strip()
             if current != approved_branch:
                 raise ValueError("task branch changed during installation")
+            if owner_head() != approved_head:
+                raise ValueError("task HEAD changed during installation")
 
         plan.validators.append(approved_branch_unchanged)
         if stale:
             plan.apply(stale)
+            approved_branch_unchanged()
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"AGENT-VALIDATION-INSTALL-BLOCKED: {exc}", file=sys.stderr)

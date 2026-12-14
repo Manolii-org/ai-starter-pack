@@ -72,6 +72,23 @@ def continuation_consumer(consumer):
     return root, source
 
 
+def test_template_manifest_installs_native_continuity_without_optional_surfaces(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    root = tmp_path / "consumer"
+    root.mkdir()
+    shutil.copyfile(REPO / "ai-manifest.yaml", root / "ai-manifest.yaml")
+    consumer = root, REPO
+    result = run(consumer, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    lock = json.loads((root / native.LOCK).read_text())
+    assert lock["surfaces"] == ["claude-code", "codex"]
+    assert (root / ".agents/skills/autonomy-follow-through/SKILL.md").is_file()
+    assert (root / ".agents/skills/release-verification/SKILL.md").is_file()
+    assert not (root / ".cursor").exists()
+    assert not (root / ".devin").exists()
+    assert run(consumer, "--check").returncode == 0
+
+
 @pytest.mark.parametrize("entrypoint", [
     "scripts/ai-resolve.py",
     "plugin/manolii-framework/scripts/ai-resolve.py",
@@ -211,7 +228,7 @@ def test_native_entrypoints_ignore_unrelated_lib_package(consumer, entrypoint):
     if entrypoint.endswith("build-registry.py"):
         assert target.read_bytes() == (REPO / ".claude/skills/design-feature-adoption/SKILL.md").read_bytes()
     else:
-        assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.2"
+        assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.3"
 
 
 def test_preview_install_repeat_and_check_preserve_local_guidance(consumer):
@@ -228,6 +245,9 @@ def test_preview_install_repeat_and_check_preserve_local_guidance(consumer):
     assert (root / "CLAUDE.md").read_bytes().splitlines()[2] == b"@.claude/skills/adaptable-development/SKILL.md"
     assert (root / ".cursor/rules/adaptable-development.mdc").read_text().startswith("---\n")
     assert "alwaysApply: true" in (root / ".cursor/rules/adaptable-development.mdc").read_text()
+    assert "staged cutovers, including retiring old paths" in (root / "AGENTS.md").read_text()
+    assert "staged cutovers, including retiring old paths" in (
+        root / ".cursor/rules/adaptable-development.mdc").read_text()
     installed = files(root)
     assert run(consumer, "--apply").returncode == 0
     assert files(root) == installed
@@ -242,12 +262,12 @@ def test_update_preserves_new_local_text(consumer):
         stream.write(b"\nNew local rule survives.\n")
     # A reviewed update changes only the managed source, never local tails.
     skill = source / "registry/platform/framework/skills/adaptable-development/SKILL.md"
-    skill.write_text(skill.read_text().replace("version: 1.0.2", "version: 1.0.3")
+    skill.write_text(skill.read_text().replace("version: 1.0.3", "version: 1.0.4")
                      .replace("Build the current approved feature", "Implement the current approved feature"))
     assert run(consumer, "--check").returncode == 1
     assert run(consumer, "--apply").returncode == 0
     assert (root / "AGENTS.md").read_bytes().endswith(b"New local rule survives.\n")
-    assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.3"
+    assert json.loads((root / native.LOCK).read_text())["policy_version"] == "1.0.4"
 
 
 @pytest.mark.parametrize("path", ["AGENTS.md", ".claude/skills/design-feature-adoption/SKILL.md"])
@@ -581,14 +601,21 @@ def test_bounded_mirror_generation_preserves_unrelated_content(consumer):
     unrelated.write_text("Mirror-owned existing content")
     changed = source / "registry/platform/framework/skills/design-feature-adoption/SKILL.md"
     changed.write_text("Old policy")
+    writer = source / "registry/platform/framework/scripts/lib/native_guidance.py"
+    writer.parent.mkdir(parents=True)
+    writer.write_text("Old writer")
     command = [sys.executable, str(REPO / "scripts/build-registry.py"), "--policy-only",
                "--registry-root", str(source / "registry")]
     preview = subprocess.run(command + ["--check"], capture_output=True)
     assert preview.returncode == 1
     assert changed.read_text() == "Old policy"
+    assert writer.read_text() == "Old writer"
     assert subprocess.run(command, capture_output=True).returncode == 0
     assert unrelated.read_text() == "Mirror-owned existing content"
+    assert writer.read_bytes() == (REPO / "scripts/lib/native_guidance.py").read_bytes()
     assert subprocess.run(command + ["--check"], capture_output=True).returncode == 0
+    writer.write_text("Old writer")
+    assert subprocess.run(command + ["--check"], capture_output=True).returncode == 1
 
 
 def test_native_pin_stays_at_verified_commit_after_checkout(consumer, monkeypatch):

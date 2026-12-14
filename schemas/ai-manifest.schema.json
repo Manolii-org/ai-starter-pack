@@ -7,7 +7,43 @@
   "required": ["version", "universe", "requires"],
   "additionalProperties": false,
   "properties": {
-    "version": { "type": "integer", "const": 1 },
+    "version": { "type": "integer", "const": 1, "description": "Manifest schema MAJOR version." },
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0", "1.1"],
+      "description": "Manifest schema minor (semver): absent means 1.0. Minor versions add optional, backward-compatible fields only; every 1.0 manifest stays valid. Fields introduced in 1.1 (channel, profile, extension_points, platform_connection) require \"1.1\". See docs/compatibility-policy.md."
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["edge", "stable"],
+      "default": "stable",
+      "description": "(1.1) Release channel: stable = tagged vX.Y.Z releases via Renovate; edge = Manolii-internal candidate commits. See docs/release-identity.md."
+    },
+    "profile": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "description": "(1.1) Named configuration profile the consumer follows (e.g. a product or industry variant)."
+    },
+    "extension_points": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}(\\.[a-z0-9][a-z0-9-]{0,63}){0,3}$" },
+      "uniqueItems": true,
+      "description": "(1.1) Declared extension points this repo implements (dotted identifiers)."
+    },
+    "platform_connection": {
+      "type": "object",
+      "required": ["enabled"],
+      "additionalProperties": false,
+      "description": "(1.1) Optional Manolii platform connection, OFF by default: the pack is fully functional unconnected. Security checks fail closed either way; platform-enhanced features fail open. See docs/platform-connection.md.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "features": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+          "uniqueItems": true
+        }
+      }
+    },
     "universe": {
       "type": "string",
       "minLength": 1,
@@ -44,5 +80,11 @@
       "uniqueItems": true,
       "description": "Agent surfaces. Full component resolution implements claude-code; --native-guidance delivers the shared policy and procedures for claude-code, codex, cursor and devin. openhands remains advisory."
     }
+  },
+  "dependentSchemas": {
+    "channel": { "required": ["schema_version"], "properties": { "schema_version": { "const": "1.1" } } },
+    "profile": { "required": ["schema_version"], "properties": { "schema_version": { "const": "1.1" } } },
+    "extension_points": { "required": ["schema_version"], "properties": { "schema_version": { "const": "1.1" } } },
+    "platform_connection": { "required": ["schema_version"], "properties": { "schema_version": { "const": "1.1" } } }
   }
 }

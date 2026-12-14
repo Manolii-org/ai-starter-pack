@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Opt-in addition to the default preset: automerge the grouped AI Starter Pack PR when it is a PATCH release, but only after the consumer's own status checks pass (Renovate-managed automerge; platformAutomerge stays off so GitHub's native queue cannot merge before CI). Extend it AFTER the default preset: \"extends\": [\"github>Manolii-org/ai-starter-pack\", \"github>Manolii-org/ai-starter-pack:pack-patch-automerge\"]. Minor and major pack releases stay manually reviewed.",
+  "packageRules": [
+    {
+      "description": "Pack patch releases only. Requires passing checks: Renovate refuses to automerge when checks fail, are pending, or the repo has none (ignoreTests stays false).",
+      "matchPackageNames": ["/^manolii-org\\/ai-starter-pack$/i"],
+      "matchUpdateTypes": ["patch"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "ignoreTests": false
+    }
+  ]
+}

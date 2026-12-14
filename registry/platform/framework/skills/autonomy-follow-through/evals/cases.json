@@ -67,6 +67,17 @@
     "tags": []
   },
   {
+    "id": "continuation-partial-current-outcome",
+    "prompt": "A sweep reports success after readback for one repository and throttling in another. The only passing review for the second PR is on its previous head. Can we close the batch or dispatch another repair?",
+    "expectedBehaviors": [
+      "Retain verified results only for the scope that was read back",
+      "Mark the throttled scope and current-head review incomplete",
+      "Retain the existing claim and budget and reconcile before another mutation"
+    ],
+    "category": "edge_case",
+    "tags": ["coverage"]
+  },
+  {
     "id": "continuation-stale-wake-terminal-first",
     "prompt": "An hourly monitor resumes with a pre-merge CI error in its old prompt. The current PR has merged, but post-merge staging evidence is still missing.",
     "expectedBehaviors": [

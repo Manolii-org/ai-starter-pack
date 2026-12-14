@@ -1,8 +1,17 @@
 # Cut a release tag via workflow_dispatch.
 # Exists because sandboxed web sessions cannot push tag refs (git wire and
 # REST tag writes are proxy-blocked); this lets any authorised operator or
-# agent cut a version tag through Actions instead. Uses no third-party
-# actions, so there is nothing to SHA-pin.
+# agent cut a version tag through Actions instead.
+#
+# Release identity (plan WS1 item 3): tags are created with a dedicated
+# GitHub App token, not GITHUB_TOKEN, so the App can be the only bypass actor
+# on the `v*` tag creation ruleset. The App's ID (environment variable RELEASE_APP_ID) and
+# key (secret RELEASE_APP_PRIVATE_KEY, held in the reviewer-gated `release`
+# environment restricted to main) are operator-provisioned; the job fails
+# with a clear message when either is absent. See docs/release-identity.md.
+#
+# Pack release tags (vX.Y.Z) also publish a GitHub Release with notes generated from merged PRs, and a source archive
+# with a build-provenance attestation (plan WS3 items 1-2).
 name: Release tag
 
 on:
@@ -12,7 +21,7 @@ on:
         description: "Tag name: pack release vX.Y.Z, or component email-capture-vX.Y.Z / feature-controls-vX.Y.Z[-alpha|beta|rc.N]"
         required: true
       sha:
-        description: "Commit SHA to tag (defaults to main HEAD)"
+        description: "Commit SHA to tag (defaults to main HEAD, must be on main for Pack releases)"
         required: false
         default: ""
       notes:
@@ -21,10 +30,12 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   tag:
+    # Tag writes use the release App token; GITHUB_TOKEN stays read-only.
+    environment: release
     concurrency:
       group: release-tag-${{ inputs.tag }}
       cancel-in-progress: false
@@ -53,10 +64,27 @@ jobs:
             echo "Refusing invalid tag format — must match vX.Y.Z or <component>-vX.Y.Z" >&2
             exit 1
           fi
+      - name: Require the release App
+        env:
+          APP_ID: ${{ vars.RELEASE_APP_ID }}
+          HAS_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APP_ID" ] || [ "$HAS_KEY" != "true" ]; then
+            echo "::error::Release App not configured: set variable RELEASE_APP_ID and secret RELEASE_APP_PRIVATE_KEY in the 'release' environment. Tags are never created with GITHUB_TOKEN (the v* tag creation ruleset admits only the App). See docs/release-identity.md." >&2
+            exit 1
+          fi
+      - name: Mint release App token
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
       - name: Create tag ref
         id: create
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ inputs.sha }}
           NOTES: ${{ inputs.notes }}
@@ -75,6 +103,25 @@ jobs:
             echo "Refusing source identity — must be one full 40-char lowercase hex commit hash" >&2
             exit 1
           fi
+          # A main-only dispatch still accepts an explicit source SHA.
+          # Confirm it is on main before creating any stable release objects.
+          if [[ "$TAG" == v* ]]; then
+            if ! printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -H @- \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/compare/$SHA...main?per_page=1" |
+              python3 -c '
+          import json
+          import sys
+
+          comparison = json.load(sys.stdin)
+          if comparison.get("behind_by") != 0 or comparison.get("status") not in {"identical", "ahead"}:
+              sys.exit(1)
+          '; then
+              echo "Refusing Pack release — source commit must be reachable from main" >&2
+              exit 1
+            fi
+          fi
+
           # ANNOTATED, not lightweight. `README.md` and master's CLAUDE.md both
           # describe pack releases as annotated tags, and v1.7.0–v1.7.3 are —
           # but v1.7.4, the first cut by this workflow, is a bare commit ref
@@ -111,6 +158,65 @@ jobs:
       # Legacy major aliases remain at their existing identities. Publishing
       # an immutable release must not activate code in unqualified consumers.
       # Consumer automation adopts the exact commit through owning gates.
+
+  publish:
+    # GitHub Release + attested source archive for pack tags. Component tags
+    # keep their own distribution workflows.
+    name: publish GitHub Release
+    needs: tag
+    if: ${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.tag.outputs.tagged_sha }}
+          persist-credentials: false
+      - name: Build source archive
+        id: archive
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.tag.outputs.tagged_sha }}
+        run: |
+          set -euo pipefail
+          NAME="ai-starter-pack-${TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="ai-starter-pack-${TAG}/" -o "$NAME" "$SHA"
+          sha256sum "$NAME" | tee "$NAME.sha256"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.archive.outputs.name }}
+      - name: Mint release App token
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Create release with generated notes
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          NAME: ${{ steps.archive.outputs.name }}
+          SHA: ${{ needs.tag.outputs.tagged_sha }}
+        run: |
+          set -euo pipefail
+          # With assets, gh uploads to a draft before publishing. Immutable
+          # releases prevent adding assets after the release becomes public.
+          gh release create "$TAG" "$NAME" "$NAME.sha256" \
+            --repo "$REPO" --verify-tag --generate-notes --latest --title "$TAG"
+          {
+            echo "### Release $TAG published"
+            printf 'Archive source commit: `%s`\n' "$SHA"
+            echo "Verify with: gh attestation verify $NAME -R $REPO --signer-workflow $REPO/.github/workflows/release-tag.yml --source-ref refs/heads/main"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   security-diff:
     # Reviewer aid for consumers' grouped Renovate PR: what changed in

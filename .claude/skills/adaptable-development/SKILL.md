@@ -1,6 +1,6 @@
 ---
 name: adaptable-development
-version: 1.0.2
+version: 1.0.3
 scope: platform
 author: AI Starter Pack contributors
 license: Apache-2.0
@@ -26,9 +26,9 @@ Preserve stable identifiers, existing defaults, configuration precedence, stored
 
 Prefer small, understandable boundaries. Introduce packages, generic engines or infrastructure when concrete reuse and lifecycle needs justify them.
 
-For design handoffs, new features and substantial redesigns, first read `.claude/skills/design-feature-adoption/SKILL.md`: reconcile current approved intent, map requirements to the real application, identify shared versus variable behaviour, and verify visual fidelity and complete functionality.
+For design handoffs, new features and substantial redesigns, read the installed `design-feature-adoption` skill first. Reconcile approved intent, map real dependencies, identify shared versus variable behaviour, and verify visual fidelity and functionality.
 
-For existing-app refactoring, first read `.claude/skills/compatibility-improvement/SKILL.md`: establish the current baseline, map affected consumers, make small reversible changes and prove preservation of relevant journeys, outputs and in-flight work.
+For existing-app refactoring or staged cutovers, including retiring old paths, read the installed `compatibility-improvement` skill first. Establish the baseline, map affected consumers and verify that journeys, outputs and in-flight work remain compatible.
 
 For material changes to shared boundaries, exercise one representative variation with proportionate existing tooling. Briefly record customisation locations, evidence, limitations and deferred work. Proceed through the authorised stage using the repository's current release rules.
 

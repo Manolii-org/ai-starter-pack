@@ -388,8 +388,13 @@ publishing account identifiers.
 An account that holds purchased credits is refused (`profile_funding_unverified`)
 unless the consent adds `"credit_balance_allowed": true`. With that grant a run
 is admitted only while included usage remains: it is refused when a usage
-window is at 80% or more, or when the provider reports a reached limit or spend
-control. These are admission-time checks, not per-turn enforcement; a run that
+window is at 80% or more, or when the provider reports a reached limit
+(`rateLimitReachedType`) or `spendControlReached: true`. Codex documents
+`spendControlReached: null` as unavailable, not reached, so a missing value does
+not refuse a run; the explicit `ordinaryUsageAllowed: true` and the window
+ceiling still gate it. A `blocked_quota` result records which condition refused
+the run (`capacity`: condition, window, used percent, reset time) and the
+assessment comment shows it. These are admission-time checks, not per-turn enforcement; a run that
 starts below the ceiling is bounded by `max_requests`/`max_seconds`, and keeping
 the balance untouched beyond that margin relies on the owner's provider-side
 spend settings. A plan that

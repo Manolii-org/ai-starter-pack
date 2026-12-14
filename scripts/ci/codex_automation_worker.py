@@ -440,8 +440,11 @@ def _passes(github, target, directory, config, rows, unmeasured, assignments, *,
                 result["autofix"] = {"outcome": "failed", "reason": type(exc).__name__}
         return result
     except profiles.ProfileError as exc:
-        return {"state": "blocked_quota" if str(exc) in {"profile_capacity_exhausted", "profile_session_busy"}
-                else "blocked_credentials", "reason": str(exc), "passes": passes}
+        blocked = {"state": "blocked_quota" if str(exc) in {"profile_capacity_exhausted", "profile_session_busy"}
+                   else "blocked_credentials", "reason": str(exc), "passes": passes}
+        if exc.detail:
+            blocked["capacity"] = exc.detail
+        return blocked
     except (Incomplete, BrokerError, OSError, ValueError, subprocess.SubprocessError,
             receipts.ReceiptError) as exc:
         return {"state": "failed", "reason": str(exc)[:200] or type(exc).__name__, "passes": passes}
@@ -597,6 +600,11 @@ def comment_body(target, result):
     event_names = {"APPROVE", "COMMENT", "REQUEST_CHANGES"}
     lines = [f"{MARKER}\n<!-- head={target['head_sha']} -->", "### Subscription automation assessment (advisory)", "",
              f"Head {target['head_sha']} · state {_safe(result['state'], 40)} · reason {_safe(result.get('reason', ''), 120)}", ""]
+    capacity = result.get("capacity")
+    if isinstance(capacity, dict):
+        parts = [f"{_safe(key, 20)} {_safe(capacity[key], 40)}"
+                 for key in ("condition", "type", "window", "used_percent", "resets_at") if key in capacity]
+        lines += [f"**Capacity check:** {' · '.join(parts)}", ""]
     for item in result.get("publication", []):
         if item.get("action") == "review":
             event = item.get("event") if item.get("event") in event_names else "UNKNOWN"

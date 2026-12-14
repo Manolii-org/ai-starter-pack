@@ -8,6 +8,7 @@ import json
 import importlib.util
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
 STEPS = {s.get("name"): s for s in WORKFLOW["jobs"]["tag"]["steps"]}
+APP_TOKEN_STEP = {
+    "name": "Mint release App token",
+    "id": "app",
+    "uses": "actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510",
+    "with": {"app-id": "${{ vars.RELEASE_APP_ID }}",
+             "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+             "permission-contents": "write"},
+}
 
 
 def _validate(tag: str) -> int:
@@ -67,6 +76,18 @@ try:
         if config.get('fail') == 'resolve':
             raise SystemExit(22)
         result = {'sha': config.get('resolve_sha', git('rev-parse', 'main'))}
+    elif method == 'GET' and '/compare/' in url:
+        if config.get('fail') == 'compare':
+            raise SystemExit(22)
+        assert url.startswith('https://api.github.com/repos/fixture/release/compare/')
+        assert url.endswith('...main?per_page=1')
+        base = url.split('/compare/', 1)[1].split('...', 1)[0]
+        behind, ahead = map(int, git('rev-list', '--left-right', '--count', base + '...main').split())
+        if behind:
+            status = 'diverged' if ahead else 'behind'
+        else:
+            status = 'ahead' if ahead else 'identical'
+        result = {'behind_by': behind, 'status': status}
     elif method == 'POST' and url.endswith('/git/tags'):
         if config.get('fail') == 'tag':
             raise SystemExit(22)
@@ -140,11 +161,15 @@ def _publish(root: Path, repo: Path, tag: str, *, sha: str = "", notes: str = ""
            "GITHUB_OUTPUT": str(output), "FIXTURE_REPO": str(repo),
            "FIXTURE_CALLS": str(calls), "FIXTURE_RESPONSES": json.dumps(responses or {}),
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_TERMINAL_PROMPT": "0"}
+           "GIT_TERMINAL_PROMPT": "0", "APP_ID": "123456", "HAS_KEY": "true"}
     results = []
     for step in (WORKFLOW if workflow is None else workflow)["jobs"]["tag"]["steps"]:
         if "run" not in step:
-            raise AssertionError("unreviewed non-shell tag writer")
+            # The only reviewed non-shell step mints the release App token,
+            # which the fixture supplies as GH_TOKEN.
+            if step != APP_TOKEN_STEP:
+                raise AssertionError("unreviewed non-shell tag writer")
+            continue
         proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True,
                               text=True, timeout=15)
         results.append(proc)
@@ -175,7 +200,8 @@ def test_pack_and_component_publication_preserve_all_retained_readers(tmp_path, 
     assert _git(repo, "rev-parse", "refs/tags/v1.0.0") == old_tag
     assert _git(repo, "show", "v1:reader.txt") == "retained reader"
     assert _git(repo, "tag", "-l", "v2") == ""
-    assert [c["method"] for c in result["calls"]] == ["GET", "POST", "POST"]
+    expected_reads = ["GET", "GET"] if tag.startswith("v") else ["GET"]
+    assert [c["method"] for c in result["calls"]] == expected_reads + ["POST", "POST"]
     assert result["calls"][-1]["payload"]["ref"] == "refs/tags/" + tag
     assert all(c["header_valid"] for c in result["calls"])
 
@@ -186,8 +212,8 @@ def test_explicit_source_and_literal_notes_are_not_reinterpreted(tmp_path):
     notes = f"quote '\" and newline\n$(touch {marker})"
     result = _publish(tmp_path / "api", repo, "v3.0.0", sha=retained, notes=notes)
     assert result["returncode"] == 0 and not marker.exists()
-    assert [c["method"] for c in result["calls"]] == ["POST", "POST"]
-    assert result["calls"][0]["payload"] == {
+    assert [c["method"] for c in result["calls"]] == ["GET", "POST", "POST"]
+    assert result["calls"][1]["payload"] == {
         "tag": "v3.0.0", "message": notes, "object": retained, "type": "commit"}
     assert _git(repo, "rev-parse", "v3.0.0^{}") == retained
 
@@ -199,7 +225,26 @@ def test_existing_immutable_tag_collision_never_overwrites_or_falls_back(tmp_pat
     assert result["returncode"] != 0 and result["output"] == ""
     assert _git(repo, "rev-parse", "refs/tags/v1.0.0") == old
     assert _git(repo, "rev-parse", "refs/tags/v1") == retained
-    assert [c["method"] for c in result["calls"]] == ["POST", "POST"]
+    assert [c["method"] for c in result["calls"]] == ["GET", "POST", "POST"]
+
+
+@pytest.mark.parametrize(("tag", "allowed"), [("v3.0.0", False), ("feature-controls-v0.3.0-rc.1", True)])
+def test_release_source_ancestry_applies_only_to_stable_pack_tags(tmp_path, tag, allowed):
+    repo, _, _ = _repository(tmp_path)
+    _git(repo, "switch", "-qc", "candidate")
+    _git(repo, "commit", "-qm", "candidate", "--allow-empty")
+    source = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    result = _publish(tmp_path / "api", repo, tag, sha=source)
+    if allowed:
+        assert result["returncode"] == 0
+        assert _git(repo, "rev-parse", tag + "^{}") == source
+        assert [c["method"] for c in result["calls"]] == ["POST", "POST"]
+    else:
+        assert result["returncode"] != 0 and result["output"] == ""
+        assert _git(repo, "tag", "-l", tag) == ""
+        assert [c["method"] for c in result["calls"]] == ["GET"]
+        assert "source commit must be reachable from main" in result["stdout_stderr"]
 
 
 @pytest.mark.parametrize("bad", ["a" * 39, "A" * 40, "a" * 40 + "\n",
@@ -230,7 +275,7 @@ def test_api_identity_requires_full_raw_token_before_shell_normalization(tmp_pat
     assert not any(c["url"].endswith("/git/refs") for c in result["calls"])
 
 
-@pytest.mark.parametrize("phase", ["resolve", "tag", "ref"])
+@pytest.mark.parametrize("phase", ["resolve", "compare", "tag", "ref"])
 def test_api_failure_is_failed_evidence_without_alias_fallback(tmp_path, phase):
     repo, retained, _ = _repository(tmp_path)
     result = _publish(tmp_path / "api", repo, "v1.2.3", responses={"fail": phase})
@@ -253,19 +298,79 @@ def test_ambiguous_ref_response_never_becomes_pass_or_overwrite_recovery(tmp_pat
     assert not any(c["method"] in {"PATCH", "DELETE"} for c in first["calls"] + second["calls"])
 
 
+def test_missing_release_app_fails_before_any_api_call(tmp_path):
+    repo, _retained, _selected = _repository(tmp_path)
+    gate = STEPS["Require the release App"]["run"]
+    for app_id, has_key in (("", "true"), ("123456", "false"), ("", "false")):
+        proc = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, timeout=10,
+                              env={"PATH": os.defpath, "APP_ID": app_id, "HAS_KEY": has_key})
+        assert proc.returncode != 0
+        assert "Release App not configured" in proc.stderr
+    assert STEPS["Require the release App"]["env"] == {
+        "APP_ID": "${{ vars.RELEASE_APP_ID }}",
+        "HAS_KEY": "${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}"}
+
+
+def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
+    publish = WORKFLOW["jobs"]["publish"]
+    step = next(s for s in publish["steps"] if s.get("name") == "Create release with generated notes")
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$GH_ARGS"\n')
+    gh.chmod(0o755)
+    args = tmp_path / "args"
+    summary = tmp_path / "summary"
+    name = "ai-starter-pack-v2.2.0.tar.gz"
+    subprocess.run(["bash", "-c", step["run"]], check=True, timeout=10,
+                   env={"PATH": f"{tmp_path}:{os.defpath}", "GH_ARGS": str(args),
+                        "GITHUB_STEP_SUMMARY": str(summary), "NAME": name,
+                        "TAG": "v2.2.0", "REPO": "example/pack", "SHA": "a" * 40})
+    # gh creates releases with assets as drafts and only publishes after upload.
+    assert args.read_text().splitlines() == [
+        "release", "create", "v2.2.0", name, f"{name}.sha256", "--repo", "example/pack",
+        "--verify-tag", "--generate-notes", "--latest", "--title", "v2.2.0"]
+    assert "Release v2.2.0 published" in summary.read_text()
+    assert "--signer-workflow example/pack/.github/workflows/release-tag.yml" in summary.read_text()
+    assert "--source-ref refs/heads/main" in summary.read_text()
+
+
+def test_release_archive_identifies_selected_commit(tmp_path):
+    repo, retained, head = _repository(tmp_path)
+    assert retained != head
+    publish = WORKFLOW["jobs"]["publish"]
+    archive = next(s for s in publish["steps"] if s.get("name") == "Build source archive")
+    name = "ai-starter-pack-v2.2.0.tar.gz"
+    subprocess.run(
+        ["bash", "-c", archive["run"]], check=True, timeout=10, cwd=repo,
+        env={"PATH": os.defpath, "TAG": "v2.2.0", "SHA": retained,
+             "GITHUB_OUTPUT": str(tmp_path / "output")},
+    )
+    with tarfile.open(repo / name, "r:gz") as source:
+        assert source.pax_headers["comment"] == retained
+        with source.extractfile("ai-starter-pack-v2.2.0/reader.txt") as reader:
+            assert reader.read() == b"retained reader\n"
+
+
 def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     inputs = WORKFLOW[True]["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"tag", "sha", "notes"}
     assert inputs["tag"]["required"] is True
     assert inputs["sha"]["default"] == inputs["notes"]["default"] == ""
     tag = WORKFLOW["jobs"]["tag"]
-    assert set(WORKFLOW["jobs"]) == {"tag", "security-diff", "outcome"}
+    assert set(WORKFLOW["jobs"]) == {"tag", "publish", "security-diff", "outcome"}
     assert tag["concurrency"]["cancel-in-progress"] is False
     assert tag["concurrency"]["group"].endswith("inputs.tag }}")
     assert tag["timeout-minutes"] == 5
-    assert [s["name"] for s in tag["steps"]] == ["Validate tag format", "Create tag ref"]
+    assert [s["name"] for s in tag["steps"]] == [
+        "Validate tag format", "Require the release App", "Mint release App token", "Create tag ref"]
     assert "env" not in tag and "GH_TOKEN" not in STEPS["Validate tag format"]["env"]
-    assert "secrets.GITHUB_TOKEN" in STEPS["Create tag ref"]["env"]["GH_TOKEN"]
+    # Release identity: tags are written with the release App token only.
+    assert STEPS["Create tag ref"]["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
+    assert "secrets.GITHUB_TOKEN" not in yaml.safe_dump(tag)
+    assert WORKFLOW["permissions"] == {"contents": "read"}
+    assert tag["environment"] == WORKFLOW["jobs"]["publish"]["environment"] == "release"
+    publish = WORKFLOW["jobs"]["publish"]
+    assert publish["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
+    assert publish["if"] == "${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}"
     assert WORKFLOW["jobs"]["security-diff"]["permissions"] == {"contents": "read"}
     assert WORKFLOW["jobs"]["outcome"]["needs"] == "tag"
     assert "FAILED: 'failure'" in WORKFLOW["jobs"]["outcome"]["steps"][0]["with"]["script"]

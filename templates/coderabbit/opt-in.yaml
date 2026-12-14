@@ -1,0 +1,30 @@
+# CodeRabbit standard profile: opt-in (review only when asked).
+#
+# Use as the organization default (a repository named exactly `coderabbit` holding this
+# file as .coderabbit.yaml) and in repositories without a PR-assessment judge.
+# CodeRabbit spends credits only when a ready pull request carries the
+# `coderabbit-review` label. After batching fixes, comment `@coderabbitai review`
+# to review the final commit once. See templates/coderabbit/README.md.
+
+reviews:
+  # Comment noise only; the commit status remains available to gates.
+  review_status: false
+  commit_status: true
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  profile: "assertive"
+  auto_review:
+    # With automatic review off, a positive label match still starts a review.
+    enabled: false
+    drafts: false
+    # Do not re-review every push; request one review after the batched fix.
+    auto_incremental_review: false
+    labels:
+      - "coderabbit-review"
+
+tone_instructions: |
+  Terse. No pleasantries. Cite file:line. Only post if finding is:
+  (1) verifiable against actual code, (2) has a concrete fix attached,
+  (3) is not already caught by existing CI checks.

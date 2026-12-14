@@ -3,6 +3,8 @@
 Canonical home for the AI Starter Pack: a [Copier](https://copier.readthedocs.io) template, Claude Code plugin marketplace, and reusable CI workflows for production-grade AI-assisted development.
 
 - **Render / update an instance:** `copier copy --vcs-ref=<release-commit-sha> gh:manolii-org/ai-starter-pack <dest>` then `copier update`.
+- **Install, upgrade, roll back:** [docs/install-upgrade-rollback.md](docs/install-upgrade-rollback.md) (one Copier command, pinned to the stable channel).
+- **Policies:** [compatibility and deprecation](docs/compatibility-policy.md) · [support boundaries](docs/support-boundaries.md) · [telemetry](docs/telemetry.md) · [platform connection](docs/platform-connection.md) · [security](SECURITY.md) · [contributing](CONTRIBUTING.md)
 - **Full pack docs:** [README-STARTER-PACK.md](./README-STARTER-PACK.md)
 - **License:** [Apache-2.0](./LICENSE) — free to deploy into your own and client environments.
 - **Native Muse subscription tasks:** [isolated executor and read-only smoke check](docs/muse-subscription.md), using only the consumer's own CLI credential.
@@ -16,8 +18,10 @@ Go-forward release: **`v1.25.1`** (annotated tag on `main`).
 # Reusable workflows
 uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
 # Plugin
-# /plugin install manolii-framework@v1.25.1
+# /plugin install framework@manolii
 ```
+
+The [plugin migration guide](https://github.com/Manolii-org/ai-starter-pack/blob/main/docs/plugin-identity.md) covers the deprecated `manolii-framework@manolii` alias.
 
 For ordinary callers, pin executable workflows and their `pack_ref` inputs to
 the same full 40-character release commit SHA, with a `# v1.25.1` comment.

@@ -128,7 +128,7 @@ version: 1
 universe: buro            # your universe id; unregistered repos still get platform/*
 requires:
   - plugin: platform/framework
-    ref: "2.0.0"          # exact semver | ^major | tag:vX.Y.Z | sha:<hex>
+    ref: "2.1.0"          # exact semver | ^major | tag:vX.Y.Z | sha:<hex>
 feature_flags: {}
 surfaces: [claude-code]
 ```
@@ -219,6 +219,11 @@ evidence of native policy installation.
   repository policy carrier and on-demand procedures. General non-Claude
   component rendering remains advisory; this adapter does not claim parity for
   hooks, settings or the rest of the plugin.
+  New manifests select Claude Code and Codex. The resolver installs continuity
+  and release-verification skills in Codex's repository skill directory.
+  Owners can add Cursor or Devin to their own manifest for that integration.
+  Copier preserves existing manifests and the resolver preserves managed files
+  until their owner explicitly reconciles them.
 - **OpenHands:** native policy rendering is not implemented; do not infer
   delivery from the schema accepting this surface.
 
@@ -236,7 +241,7 @@ evidence of native policy installation.
 
 | Legacy surface | Registry home | Invocation change |
 |----------------|---------------|-------------------|
-| `plugin/manolii-framework` | `registry/platform/framework` | `/manolii-framework:*` → `/framework:*` |
+| `plugin/manolii-framework` (deprecated alias, removal 2027-06-30; [plugin identity](https://github.com/Manolii-org/ai-starter-pack/blob/main/docs/plugin-identity.md)) | `registry/platform/framework` | `/manolii-framework:*` → `/framework:*` |
 | `plugin/manolii-om` | `registry/platform/om` | `/manolii-om:*` → `/om:*` |
 | `.claude/` template render | `registry/platform/*` (generated from it today; generates it in P2) | none (materialise-in-place) |
 | master ring-1/ring-2/routing copies | `registry/platform/*` + universe scopes | copies freeze in P2 |

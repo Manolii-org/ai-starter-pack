@@ -20,5 +20,16 @@
     ],
     "category": "edge_case",
     "tags": ["deployment", "compatibility"]
+  },
+  {
+    "id": "release-testflight-upload-without-distribution",
+    "prompt": "EAS submit is green for UAT build 47. App Store Connect shows build 46 on the internal group and the candidate has only simulator screenshots. Can we close device acceptance?",
+    "expectedBehaviors": [
+      "Bind the source and artifact to the correct app and App Store Connect build",
+      "Check processing and exact build assignment to the intended group before retrying",
+      "Hold signed-device acceptance until the installed app and build are verified on an eligible device"
+    ],
+    "category": "edge_case",
+    "tags": ["deployment", "mobile"]
   }
 ]
