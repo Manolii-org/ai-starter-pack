@@ -75,13 +75,16 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.github_pr())
         self.store = Store(self.path)
         self.assertFalse(self.github_pr())
-        claim = self.store.claim_delivery()
-        self.assertEqual(claim.event["head_sha"], HEAD)
-        self.assertNotIn("body", claim.event)
-        self.assertTrue(self.store.finish_delivery(claim, decision=None, retry_seconds=3))
+        scheduled = 10**10
+        with patch("agent_ci_state.time.time", return_value=scheduled):
+            claim = self.store.claim_delivery()
+            self.assertEqual(claim.event["head_sha"], HEAD)
+            self.assertNotIn("body", claim.event)
+            self.assertTrue(self.store.finish_delivery(claim, decision=None, retry_seconds=3))
         self.store = Store(self.path)
-        self.assertIsNone(self.store.claim_delivery())
-        with patch("agent_ci_state.time.time", return_value=10**10):
+        with patch("agent_ci_state.time.time", return_value=scheduled + 2):
+            self.assertIsNone(self.store.claim_delivery())
+        with patch("agent_ci_state.time.time", return_value=scheduled + 3):
             retry = self.store.claim_delivery()
             self.assertNotEqual(retry.fence, claim.fence)
             self.assertFalse(self.store.finish_delivery(claim, decision="eligible"))
@@ -177,6 +180,16 @@ class StoreTests(unittest.TestCase):
         replacement = self.store.reserve("sandbox", "case", "canary", units=6, concurrent=1)
         self.assertNotEqual(replacement.fence, admitted.fence)
         self.assertFalse(self.store.resolve(admitted.fence, state="accepted", provider_id="late-id"))
+
+    def test_rejection_with_recorded_provider_id_settles_and_releases_budget(self):
+        self.store.configure_budget("model", "canary", 10)
+        admitted = self.store.reserve("model", "case-a", "canary", units=8, concurrent=1)
+        self.assertTrue(self.store.record_provider_id(admitted.fence, "provider-1"))
+        self.assertFalse(self.store.resolve(admitted.fence, state="no_effect", actual=0, provider_id="other"))
+        self.assertTrue(self.store.resolve(admitted.fence, state="no_effect", actual=0, provider_id="provider-1"))
+        replacement = self.store.reserve("model", "case-b", "canary", units=10, concurrent=1)
+        self.assertEqual(replacement.status, "reserved")
+        self.assertNotEqual(replacement.fence, admitted.fence)
 
     def test_contending_workers_cannot_double_reserve_and_rollback_drains(self):
         self.store.configure_budget("sandbox", "canary", 8)

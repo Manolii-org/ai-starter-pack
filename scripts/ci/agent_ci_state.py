@@ -267,8 +267,10 @@ class Store:
             raise ValueError("invalid measured usage")
         if state == "accepted" and (not provider_id or len(provider_id) > 256):
             raise ValueError("accepted operation requires a stable provider ID")
-        if state == "no_effect" and (actual is None or provider_id is not None):
+        if state == "no_effect" and actual is None:
             raise ValueError("rejection must prove no effect and settle usage")
+        if provider_id is not None and (not provider_id or len(provider_id) > 256):
+            raise ValueError("invalid provider ID")
         with self._write() as db:
             changed = db.execute(
                 """UPDATE operation SET state = ?, provider_id = ?, actual = ?, settled_at = ?
