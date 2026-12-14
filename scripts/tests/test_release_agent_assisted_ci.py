@@ -37,6 +37,7 @@ RUN = CheckRun(123, 10, 100, 7, 1, "push", "staging", HEAD, "completed", "succes
 CLI_SPEC = importlib.util.spec_from_file_location("agent_ci_qualification", CONTRACT_DIR / "agent-ci-qualification.py")
 assert CLI_SPEC and CLI_SPEC.loader
 CLI = importlib.util.module_from_spec(CLI_SPEC)
+sys.modules[CLI_SPEC.name] = CLI
 CLI_SPEC.loader.exec_module(CLI)
 
 
@@ -153,6 +154,12 @@ class StoreTests(unittest.TestCase):
             revoke = self.store.claim_delivery()
             self.assertEqual(revoke.event["action"], "dismissed")
             self.assertEqual(revoke.event["review_id"], 50)
+
+    def test_other_authenticated_github_event_needs_no_pr_action(self):
+        body = json.dumps({"repository": {"id": 123, "full_name": "Example/product"}}).encode()
+        signature = "sha256=" + hmac.digest(b"synthetic-test-registration", body, "sha256").hex()
+        self.assertIsNone(self.github_pr(kind="push", body=body, signature=signature))
+        self.assertIsNone(self.store.claim_delivery())
 
     def test_lost_response_holds_budget_and_reads_exact_provider_id(self):
         self.store.configure_budget("model", "canary", 10)
@@ -282,13 +289,19 @@ class EvidenceTests(unittest.TestCase):
                 self.assertNotEqual(binding.digest(), changed.digest())
 
     def test_github_readback_checks_listing_scope_and_ref_again(self):
+        path = ".github/workflows/ci.yml"
         workflow = {
             "repository": {"id": 123}, "workflow_id": 10, "id": 100, "run_attempt": 1,
             "run_number": 7, "event": "push", "head_branch": "staging", "head_sha": HEAD,
+            "status": "completed", "conclusion": "success", "path": path,
+        }
+        job = {
+            "name": "test", "run_id": 100, "run_attempt": 1, "head_sha": HEAD,
             "status": "completed", "conclusion": "success",
         }
+        pin = CLI.WorkflowPin(10, path, BASE, ("test",))
 
-        def observe(ref_after, count):
+        def observe(ref_after=HEAD, count=1, *, blob=BASE, run=workflow, jobs=(job,)):
             refs = iter([HEAD, ref_after])
 
             def read(path):
@@ -296,20 +309,32 @@ class EvidenceTests(unittest.TestCase):
                     return {"id": 123}
                 if path == "repos/Example/product/git/ref/heads/staging":
                     return {"object": {"sha": next(refs)}}
+                if path == f"repos/Example/product/contents/.github/workflows/ci.yml?ref={HEAD}":
+                    return {"type": "file", "sha": blob}
+                if path == "repos/Example/product/actions/runs/100/attempts/1/jobs?per_page=100":
+                    return {"total_count": len(jobs), "jobs": jobs}
                 self.assertEqual(
                     path, f"repos/Example/product/actions/workflows/10/runs?branch=staging&event=push&head_sha={HEAD}&per_page=10",
                 )
-                return {"total_count": count, "workflow_runs": [workflow]}
+                return {"total_count": count, "workflow_runs": [run]}
 
             return CLI.observe(
                 repository="Example/product", repository_id=123, branch="staging",
-                source_sha=HEAD, workflow_ids=(10,), read_json=read,
+                source_sha=HEAD, pins=(pin,), read_json=read,
             )
 
-        self.assertEqual(observe(HEAD, 1).outcome, "qualified")
-        self.assertEqual(observe(BASE, 1).outcome, "superseded")
+        self.assertEqual(observe().outcome, "qualified")
+        self.assertEqual(observe(BASE).outcome, "superseded")
         with self.assertRaisesRegex(ValueError, "incomplete"):
-            observe(HEAD, 2)
+            observe(count=2)
+        with self.assertRaisesRegex(ValueError, "reviewed workflow bytes"):
+            observe(blob=HEAD)
+        with self.assertRaisesRegex(ValueError, "requested workflow"):
+            observe(run={**workflow, "path": ".github/workflows/another.yml"})
+        self.assertEqual(observe(jobs=()).outcome, "rejected")
+        self.assertEqual(observe(jobs=({**job, "conclusion": "skipped"},)).outcome, "rejected")
+        with self.assertRaisesRegex(ValueError, "exact workflow attempt"):
+            observe(jobs=({**job, "run_attempt": 2},))
 
 
 if __name__ == "__main__":

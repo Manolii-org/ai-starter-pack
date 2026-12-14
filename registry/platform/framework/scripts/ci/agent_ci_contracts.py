@@ -60,8 +60,11 @@ def receive_github_pr(
             or repository["full_name"].casefold() != allowed_repo.casefold()
         ):
             raise ValueError("GitHub repository outside registration")
+        actions = PR_ACTIONS.get(kind)
+        if actions is None:
+            return None
         action = payload["action"]
-        if action not in PR_ACTIONS.get(kind, ()):
+        if action not in actions:
             return None
         if ("review" in payload) != (kind == "pull_request_review"):
             raise ValueError("GitHub event header disagrees with the payload")

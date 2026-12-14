@@ -48,6 +48,7 @@ Persist the provider ID as soon as it is known. After a crash or lost response,
 page through `unsettled` and read the existing operation by ID or the owning
 provider's authoritative correlation key. Use `resolve` with that fence to
 record acceptance, or to release a definitive rejection with verified usage.
+Include the matching provider ID when it has already been recorded.
 A missing item in a listing leaves an uncertain operation fenced while the
 provider can still accept it. Unmeasured usage stays reserved. Report actual
 usage when it settles, including charges above the estimate.
@@ -68,16 +69,23 @@ those inputs for comparison. Keep dependency caches independent of permission
 to reuse a prior result. `qualify_push` validates exact branch, source, repository,
 workflow and run attempt evidence using authoritative provider reads.
 
-The read-only GitHub adapter implements that readback as a single pass.
-Provide the numeric repository and workflow IDs from the owning configuration.
-Use the same command for scheduled observation and protected job revalidation.
+The read-only GitHub adapter implements that readback as a single pass. Provide
+the numeric repository ID and a reviewed pin file from trusted owner
+configuration. The pin file binds each workflow ID to its path, approved Git
+blob and required job names. The adapter verifies those bytes at the exact
+source and checks the required jobs for the selected run attempt. Use the same
+command for scheduled observation and protected job revalidation.
 
 ```sh
 python3 scripts/ci/agent-ci-qualification.py \
   --repository Example/product --repository-id 123 --branch staging \
   --source-sha 1111111111111111111111111111111111111111 \
-  --workflow-id 10 --workflow-id 11 --workflow-id 12
+  --workflow-pins reviewed-workflows.json
 ```
+
+The version 1 pin file contains a `workflows` array. Each row has
+`workflow_id`, `path`, `blob_sha` and `required_jobs`.
+Update pins through the owning review process when a workflow definition changes.
 
 Exit 0 means qualified, 2 means waiting, rejected or superseded, and 1 means
 provider or evidence failure. Read the returned workflow run and attempt IDs
