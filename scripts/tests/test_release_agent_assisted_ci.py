@@ -303,8 +303,9 @@ class EvidenceTests(unittest.TestCase):
             "status": "completed", "conclusion": "success",
         }
         pin = CLI.WorkflowPin(10, path, BASE, ("test",))
+        tree_sha = "8" * 40
 
-        def observe(ref_after=HEAD, count=1, *, blob=BASE, run=workflow, jobs=(job,)):
+        def observe(ref_after=HEAD, count=1, *, tree=tree_sha, commit=HEAD, blob=BASE, run=workflow, jobs=(job,)):
             refs = iter([HEAD, ref_after])
 
             def read(path):
@@ -312,6 +313,8 @@ class EvidenceTests(unittest.TestCase):
                     return {"id": 123}
                 if path == "repos/Example/product/git/ref/heads/staging":
                     return {"object": {"sha": next(refs)}}
+                if path == f"repos/Example/product/git/commits/{HEAD}":
+                    return {"sha": commit, "tree": {"sha": tree}}
                 if path == f"repos/Example/product/contents/.github/workflows/ci.yml?ref={HEAD}":
                     return {"type": "file", "sha": blob}
                 if path == "repos/Example/product/actions/runs/100/attempts/1/jobs?per_page=100":
@@ -323,11 +326,15 @@ class EvidenceTests(unittest.TestCase):
 
             return CLI.observe(
                 repository="Example/product", repository_id=123, branch="staging",
-                source_sha=HEAD, pins=(pin,), read_json=read,
+                source_sha=HEAD, pins=CLI.QualificationPins(tree_sha, (pin,)), read_json=read,
             )
 
         self.assertEqual(observe().outcome, "qualified")
         self.assertEqual(observe(BASE).outcome, "superseded")
+        with self.assertRaisesRegex(ValueError, "approved source tree"):
+            observe(tree=BASE)
+        with self.assertRaisesRegex(ValueError, "approved source tree"):
+            observe(commit=BASE)
         with self.assertRaisesRegex(ValueError, "incomplete"):
             observe(count=2)
         with self.assertRaisesRegex(ValueError, "reviewed workflow bytes"):
@@ -338,6 +345,15 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(observe(jobs=({**job, "conclusion": "skipped"},)).outcome, "rejected")
         with self.assertRaisesRegex(ValueError, "exact workflow attempt"):
             observe(jobs=({**job, "run_attempt": 2},))
+
+    def test_github_qualification_pin_file_requires_source_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pins.json"
+            path.write_text(json.dumps({"schema_version": 1, "workflows": []}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "pin schema"):
+                CLI.read_pins(path)
+            path.write_text(json.dumps({"schema_version": 2, "source_tree_sha": BASE, "workflows": []}), encoding="utf-8")
+            self.assertEqual(CLI.read_pins(path), CLI.QualificationPins(BASE, ()))
 
 
 if __name__ == "__main__":

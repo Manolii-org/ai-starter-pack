@@ -71,10 +71,11 @@ workflow and run attempt evidence using authoritative provider reads.
 
 The read-only GitHub adapter implements that readback as a single pass. Provide
 the numeric repository ID and a reviewed pin file from trusted owner
-configuration. The pin file binds each workflow ID to its path, approved Git
-blob and required job names. The adapter verifies those bytes at the exact
-source and checks the required jobs for the selected run attempt. Use the same
-command for scheduled observation and protected job revalidation.
+configuration. The pin file binds the approved candidate Git tree and each
+workflow ID to its path, approved Git blob and required job names. Verifying
+the whole tree covers repository-local scripts, actions and reusable workflows.
+The adapter also checks the required jobs for the selected run attempt. Use the
+same command for scheduled observation and protected job revalidation.
 
 ```sh
 python3 scripts/ci/agent-ci-qualification.py \
@@ -83,9 +84,12 @@ python3 scripts/ci/agent-ci-qualification.py \
   --workflow-pins reviewed-workflows.json
 ```
 
-The version 1 pin file contains a `workflows` array. Each row has
-`workflow_id`, `path`, `blob_sha` and `required_jobs`.
-Update pins through the owning review process when a workflow definition changes.
+The version 2 pin file contains `schema_version`, `source_tree_sha` and a
+`workflows` array. Each workflow row has `workflow_id`, `path`, `blob_sha` and
+`required_jobs`. Supply `source_tree_sha` from the owning candidate approval or
+trusted release attestation. Keep these inputs outside the candidate workspace.
+Review changed workflow definitions and preserve immutable external action and
+reusable workflow pins through the existing owning policy.
 
 Exit 0 means qualified, 2 means waiting, rejected or superseded, and 1 means
 provider or evidence failure. Read the returned workflow run and attempt IDs

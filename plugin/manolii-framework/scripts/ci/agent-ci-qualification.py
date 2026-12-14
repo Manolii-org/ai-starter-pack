@@ -26,15 +26,24 @@ class WorkflowPin:
     required_jobs: tuple[str, ...]
 
 
-def read_pins(path: Path) -> tuple[WorkflowPin, ...]:
+@dataclass(frozen=True)
+class QualificationPins:
+    source_tree_sha: str
+    workflows: tuple[WorkflowPin, ...]
+
+
+def read_pins(path: Path) -> QualificationPins:
     with path.open("rb") as stream:
         content = stream.read(16_385)
     if len(content) > 16_384:
         raise ValueError("workflow pin file is too large")
     config = json.loads(content)
-    if not isinstance(config, dict) or config.get("schema_version") != 1:
+    if not isinstance(config, dict) or config.get("schema_version") != 2:
         raise ValueError("invalid workflow pin schema")
-    return tuple(WorkflowPin(**row) for row in config["workflows"])
+    return QualificationPins(
+        source_tree_sha=config["source_tree_sha"],
+        workflows=tuple(WorkflowPin(**row) for row in config["workflows"]),
+    )
 
 
 def read_github(path: str) -> dict:
@@ -71,19 +80,20 @@ def verify_jobs(read_json, repo_path: str, pin: WorkflowPin, run: CheckRun) -> b
 
 def observe(
     *, repository: str, repository_id: int, branch: str, source_sha: str,
-    pins: tuple[WorkflowPin, ...], read_json=read_github,
+    pins: QualificationPins, read_json=read_github,
 ) -> Qualification:
-    workflow_ids = tuple(pin.workflow_id for pin in pins)
+    workflow_ids = tuple(pin.workflow_id for pin in pins.workflows)
     if (
         not SLUG.fullmatch(repository) or any(part in {".", ".."} for part in repository.split("/"))
         or not branch or any(char.isspace() for char in branch)
-        or not SHA.fullmatch(source_sha) or type(repository_id) is not int or repository_id < 1
+        or not SHA.fullmatch(source_sha) or not SHA.fullmatch(pins.source_tree_sha)
+        or type(repository_id) is not int or repository_id < 1
         or not 1 <= len(workflow_ids) <= 8
         or any(type(value) is not int or value < 1 for value in workflow_ids)
         or len(set(workflow_ids)) != len(workflow_ids)
     ):
         raise ValueError("invalid GitHub qualification scope")
-    for pin in pins:
+    for pin in pins.workflows:
         if (
             not WORKFLOW_PATH.fullmatch(pin.path) or not SHA.fullmatch(pin.blob_sha)
             or not isinstance(pin.required_jobs, (tuple, list))
@@ -98,9 +108,12 @@ def observe(
     ref_path = f"{repo_path}/git/ref/heads/{quote(branch, safe='')}"
     if read_json(ref_path)["object"]["sha"] != source_sha:
         return Qualification("superseded")
+    commit = read_json(f"{repo_path}/git/commits/{source_sha}")
+    if commit["sha"] != source_sha or commit["tree"]["sha"] != pins.source_tree_sha:
+        raise ValueError("candidate source differs from the approved source tree")
     query = urlencode({"branch": branch, "event": "push", "head_sha": source_sha, "per_page": 10})
     records = []
-    for pin in pins:
+    for pin in pins.workflows:
         definition = read_json(f"{repo_path}/contents/{pin.path}?ref={source_sha}")
         if definition["type"] != "file" or definition["sha"] != pin.blob_sha:
             raise ValueError("candidate workflow differs from reviewed workflow bytes")
@@ -123,7 +136,7 @@ def observe(
     if decision.outcome == "qualified":
         jobs_valid = all(
             verify_jobs(read_json, repo_path, pin, run)
-            for pin, run in zip(pins, decision.evidence, strict=True)
+            for pin, run in zip(pins.workflows, decision.evidence, strict=True)
         )
         if not jobs_valid:
             decision = Qualification("rejected", decision.evidence)
