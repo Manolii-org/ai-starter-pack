@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in agent-assisted CI contracts for durable delivery, atomic spend admission, exact push qualification, and advisory proposals. Include synthetic restart and replay conformance checks.
+
 ## [2.1.0] — pending qualification
 
 ### Added
