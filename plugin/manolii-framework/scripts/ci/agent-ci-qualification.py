@@ -14,7 +14,6 @@ from urllib.parse import quote, urlencode
 
 from agent_ci_contracts import SHA, CheckRun, Qualification, qualify_push
 
-
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml")
 

@@ -377,6 +377,7 @@ _exclude:
   # qualification. These suites require the Pack-only registry/build machinery.
   - scripts/tests/test_release_manifest.py
   - scripts/tests/test_release_admission_git.py
+  - scripts/tests/test_release_agent_assisted_ci.py
   - scripts/tests/test_release_vector.py
   - scripts/tests/test_release_source_policy.py
   - scripts/tests/fixtures/release-manifest.c435.py

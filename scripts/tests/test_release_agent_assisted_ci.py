@@ -18,7 +18,7 @@ from unittest.mock import patch
 CONTRACT_DIR = Path(__file__).resolve().parents[1] / "ci"
 sys.path.insert(0, str(CONTRACT_DIR))
 
-from agent_ci_contracts import (  # noqa: E402
+from agent_ci_contracts import (
     AdvisoryProposal,
     CheckRun,
     ReplayBinding,
@@ -26,8 +26,7 @@ from agent_ci_contracts import (  # noqa: E402
     receive_github_pr,
     reserve_advisory,
 )
-from agent_ci_state import Store  # noqa: E402
-
+from agent_ci_state import Store
 
 HEAD = "1" * 40
 BASE = "2" * 40
@@ -109,10 +108,14 @@ class StoreTests(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable, "-c",
-                "import os, sys; from pathlib import Path; "
-                "sys.path.insert(0, sys.argv[1]); from agent_ci_state import Store; "
-                "Store(Path(sys.argv[2])).ingest('hook', 'delivery', 'candidate', {'test': True}); "
-                "os._exit(17)",
+                (
+                    "import os, sys\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "from agent_ci_state import Store\n"
+                    "Store(Path(sys.argv[2])).ingest('hook', 'delivery', 'candidate', {'test': True})\n"
+                    "os._exit(17)"
+                ),
                 str(CONTRACT_DIR), str(self.path),
             ],
             check=False, timeout=10,
