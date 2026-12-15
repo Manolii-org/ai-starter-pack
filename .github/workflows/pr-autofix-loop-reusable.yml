@@ -35,6 +35,9 @@ on:
       LITELLM_MASTER_KEY:
         required: false
         description: Required when provider_mode=proxy.
+      GH_AUTOMATION_APP_PRIVATE_KEY:
+        required: false
+        description: Private key for the explicitly configured publication App.
       GH_PAT:
         required: false
         description: CI-triggering publication credential; absent permits local repair but holds publication.
@@ -105,3 +108,4 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       LITELLM_MASTER_KEY: ${{ secrets.LITELLM_MASTER_KEY }}
       GH_PAT: ${{ secrets.GH_PAT }}
+      GH_AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}
