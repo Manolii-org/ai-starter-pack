@@ -73,7 +73,9 @@ Legacy `manolii-org/master@v1` still serves `routing-lint` / `shared-config` unt
 
 Standalone by default: all external integrations (OSS routing, remote memory, browser automation, telemetry, cross-provider review) are feature-flagged off.
 
-The v2 release line defaults to Node 24 in supported workflows.
+The v2.3.0 standard CI workflow (`ci.yml`) and its reusable form
+(`ci-reusable.yml`) default to Node 24. The reusable UI smoke workflow
+(`ui-smoke-reusable.yml`) defaults to Node 22.
 See [Node runtime support](docs/node-runtime-support.md) for compatibility,
 explicit Node 22 overrides and qualification steps.
 
