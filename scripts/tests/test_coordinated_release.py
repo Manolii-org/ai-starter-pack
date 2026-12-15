@@ -46,11 +46,12 @@ def feature(data, *, activate=True, active=False, requires=None):
 
 
 class CoordinatedReleaseTests(unittest.TestCase):
-    def validate(self, data, phase="qualify", subject=None, *, seal=True, approved=None):
+    def validate(self, data, phase="qualify", subject=None, *, seal=True, expected=None, approved=None):
+        identity = release.release_identity(data)
         if seal:
-            data["evidence"]["release_id"] = release.release_identity(data)
+            data["evidence"]["release_id"] = identity
         return release.validate(data, subject or data["subject"], phase, now=NOW,
-                                approved_release_id=approved or release.release_identity(data))
+                                expected_release_id=expected or identity, approved_release_id=approved or identity)
 
     def test_inert_database_preparation_is_independent_of_app_readiness(self):
         result = self.validate(bundle(), "prepare")
@@ -82,6 +83,12 @@ class CoordinatedReleaseTests(unittest.TestCase):
         feature(data, activate=False, active=True)
         data["evidence"]["checks"][-1]["result"] = "failure"
         with self.assertRaises(release.Held):
+            self.validate(data)
+
+    def test_protected_client_inventory_must_name_a_cohort(self):
+        data = bundle()
+        data["supported_clients"] = []
+        with self.assertRaisesRegex(release.Held, "release identity list is empty"):
             self.validate(data)
 
     def test_activation_sql_cannot_hide_in_schema_preparation(self):
@@ -120,7 +127,7 @@ class CoordinatedReleaseTests(unittest.TestCase):
         data["evidence"]["ready_components"] = {"web": data["subject"]["sources"]["web"]}
         self.validate(data, "activate")
 
-    def test_evidence_and_approval_bind_cohorts_classification_checks_and_intent(self):
+    def test_evidence_and_trusted_ids_bind_cohorts_classification_checks_and_intent(self):
         original = bundle()
         self.validate(original)
         approved = release.release_identity(original)
@@ -128,13 +135,22 @@ class CoordinatedReleaseTests(unittest.TestCase):
                              ("pending_migrations", []), ("features", [{"id": "new"}])):
             data = copy.deepcopy(original)
             data[field] = value
-            with self.subTest(field=field), self.assertRaisesRegex(release.Held, "another release plan"):
-                self.validate(data, seal=False)
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(release.Held, "another release plan"):
+                    self.validate(data, seal=False)
+                with self.assertRaisesRegex(release.Held, "identity from the trusted plan"):
+                    self.validate(data, expected=approved)
         data = copy.deepcopy(original)
         data["pending_migrations"] = []
         data["evidence"]["release_id"] = release.release_identity(data)
         with self.assertRaisesRegex(release.Held, "approved release identity"):
             self.validate(data, "prepare", seal=False, approved=approved)
+
+    def test_qualification_requires_independently_supplied_release_identity(self):
+        data = bundle()
+        data["evidence"]["release_id"] = release.release_identity(data)
+        with self.assertRaisesRegex(release.Held, "identity from the trusted plan"):
+            release.validate(data, data["subject"], "qualify", now=NOW)
 
     def test_version_policy_requires_enforcement_and_unknown_client_tests(self):
         for mode in ("verified-targeting", "verified-minimum"):
@@ -203,8 +219,9 @@ class CoordinatedReleaseTests(unittest.TestCase):
         data = bundle()
         expected = "7" * 64
         data["tested_subject_sha256"] = expected
-        data["evidence"]["release_id"] = release.release_identity(data)
-        result = release.validate(data, data["subject"], "qualify", now=NOW,
+        plan_id = release.release_identity(data)
+        data["evidence"]["release_id"] = plan_id
+        result = release.validate(data, data["subject"], "qualify", now=NOW, expected_release_id=plan_id,
                                   expected_tested_subject_sha256=expected)
         self.assertEqual(result["tested_subject_sha256"], expected)
         self.assertEqual((result["run_id"], result["run_attempt"]), (123, 1))
@@ -212,12 +229,12 @@ class CoordinatedReleaseTests(unittest.TestCase):
 
         for trusted in (None, "8" * 64, True):
             with self.subTest(trusted=trusted), self.assertRaisesRegex(release.Held, "trusted manifest subject"):
-                release.validate(data, data["subject"], "qualify", now=NOW,
+                release.validate(data, data["subject"], "qualify", now=NOW, expected_release_id=plan_id,
                                  expected_tested_subject_sha256=trusted)
         del data["tested_subject_sha256"]
         data["evidence"]["release_id"] = release.release_identity(data)
         with self.assertRaisesRegex(release.Held, "trusted manifest subject"):
-            release.validate(data, data["subject"], "qualify", now=NOW,
+            release.validate(data, data["subject"], "qualify", now=NOW, expected_release_id=plan_id,
                              expected_tested_subject_sha256=expected)
 
     def test_manifest_binding_changes_the_plan_identity_and_grants_no_execution(self):
@@ -225,10 +242,11 @@ class CoordinatedReleaseTests(unittest.TestCase):
         identity = release.release_identity(data)
         expected = "7" * 64
         data["tested_subject_sha256"] = expected
-        self.assertNotEqual(release.release_identity(data), identity)
+        plan_id = release.release_identity(data)
+        self.assertNotEqual(plan_id, identity)
         data["evidence"]["release_id"] = identity
         with self.assertRaisesRegex(release.Held, "another release plan"):
-            release.validate(data, data["subject"], "qualify", now=NOW,
+            release.validate(data, data["subject"], "qualify", now=NOW, expected_release_id=plan_id,
                              expected_tested_subject_sha256=expected)
         data["evidence"]["release_id"] = release.release_identity(data)
         for phase in ("prepare", "activate"):
@@ -275,7 +293,8 @@ class CoordinatedReleaseTests(unittest.TestCase):
             output = root / "result.json"
             self.assertEqual(release.main([
                 "--bundle", str(root / "bundle.json"), "--expected-subject", str(root / "subject.json"),
-                "--phase", "qualify", "--expected-tested-subject-sha256", expected, "--output", str(output),
+                "--phase", "qualify", "--expected-release-id", data["evidence"]["release_id"],
+                "--expected-tested-subject-sha256", expected, "--output", str(output),
             ]), 0)
             receipt = json.loads(output.read_text())
         self.assertEqual(receipt["tested_subject_sha256"], expected)

@@ -26,11 +26,15 @@ artifact/migration digests). Explicit empty artifact/baseline maps support
 database-only/no-database services. All digests are raw lowercase SHA-256.
 
 `supported_clients` identifies every protected installed cohort, including the
-deployed web/worker source. `required_checks` lists executable checks. Evidence
-records the identical subject, successful check IDs and their covered clients,
-completion time, exact run/attempt and `ready_components` bound to source SHAs.
+deployed web/worker source. Supply at least one cohort. `required_checks` lists
+executable checks. Evidence records the identical subject, successful check IDs
+and their covered clients, completion time, exact run/attempt and
+`ready_components` bound to source SHAs.
 `evidence.release_id` must equal the hash of the entire plan excluding evidence,
 including classifications, features, required checks and supported cohorts.
+For `qualify`, the trusted adapter computes `release_identity` from its own
+plan before handing the plan to the evidence producer. Pass that value as
+`expected_release_id` so qualification checks the inventories the adapter chose.
 Execution phases also require `approved_release_id` from the trusted protected
 decision. Editing the plan cannot reuse either the tested or approved identity.
 Evidence expires after 24 hours; a changed plan/policy requires requalification
@@ -43,8 +47,9 @@ plan against the same subject projection used by `validate-release-manifest`.
 Compute `digest(qualification_subject(subject))` with the existing manifest
 reader. Pass that independent trusted value as `expected_tested_subject_sha256`
 and include it as `tested_subject_sha256` in the plan before hashing the plan and
-collecting evidence. The action requires both values to match and returns that
-digest with the evidence run ID and attempt.
+collecting evidence. Supply the resulting plan identity as `expected_release_id`.
+The action verifies both the plan and the manifest subject digest and returns
+the tested digest with the evidence run ID and attempt.
 
 Use `qualify` for this binding. The `release_id` in the qualification output
 identifies the plan. The protected controller separately validates the final

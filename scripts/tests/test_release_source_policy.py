@@ -84,9 +84,11 @@ class QualificationRosterTests(unittest.TestCase):
         data["tested_subject_sha256"] = tested
         data["evidence"].update(run_id=row["run_id"], run_attempt=row["run_attempt"],
                                 completed_at=row["completed_at"])
-        data["evidence"]["release_id"] = client_release.release_identity(data)
+        plan_id = client_release.release_identity(data)
+        data["evidence"]["release_id"] = plan_id
         receipt = client_release.validate(
-            data, data["subject"], "qualify", expected_tested_subject_sha256=tested, now=NOW,
+            data, data["subject"], "qualify", expected_release_id=plan_id,
+            expected_tested_subject_sha256=tested, now=NOW,
         )
         row["evidence_sha256"] = hashlib.sha256((json.dumps(receipt, sort_keys=True) + "\n").encode()).hexdigest()
         record = prepared(value, policy)

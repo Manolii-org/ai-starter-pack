@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate entity-local release evidence; never approve or execute a deployment.
 
-The owning trusted adapter authenticates evidence and observes the expected
-subject. This offline contract is shared; provider commands stay in that adapter.
+The owning trusted adapter authenticates evidence, observes the expected subject
+and supplies the trusted plan identity. Provider commands stay in that adapter.
 """
 from __future__ import annotations
 
@@ -89,8 +89,8 @@ def release_identity(bundle: dict) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def validate(bundle: dict, expected_subject: dict, phase: str, *, approved_release_id=None,
-             expected_tested_subject_sha256=None, now=None) -> dict:
+def validate(bundle: dict, expected_subject: dict, phase: str, *, expected_release_id=None,
+             approved_release_id=None, expected_tested_subject_sha256=None, now=None) -> dict:
     fields(bundle, {"schema_version", "subject", "supported_clients", "pending_migrations",
                     "features", "required_checks", "evidence"}, {"tested_subject_sha256"})
     require(type(bundle["schema_version"]) is int and bundle["schema_version"] == 1,
@@ -106,15 +106,18 @@ def validate(bundle: dict, expected_subject: dict, phase: str, *, approved_relea
     subject(bundle["subject"])
     subject(expected_subject)
     require(bundle["subject"] == expected_subject, "release subject changed; qualify and approve the new plan")
-    clients = set(names(bundle["supported_clients"]))
-    required = set(names(bundle["required_checks"], nonempty=True))
     evidence = bundle["evidence"]
     fields(evidence, {"subject", "release_id", "completed_at", "run_id", "run_attempt", "checks", "ready_components"})
     require(evidence["subject"] == expected_subject, "evidence belongs to another release subject")
     identity = release_identity(bundle)
     require(evidence["release_id"] == identity, "evidence belongs to another release plan")
-    if phase != "qualify":
+    if phase == "qualify":
+        require(expected_release_id == identity,
+                "qualification requires the release identity from the trusted plan")
+    else:
         require(approved_release_id == identity, "execution requires the exact approved release identity")
+    clients = set(names(bundle["supported_clients"], nonempty=True))
+    required = set(names(bundle["required_checks"], nonempty=True))
     for key in ("run_id", "run_attempt"):
         require(type(evidence[key]) is int and evidence[key] > 0, "exact evidence run/attempt required")
     try:
@@ -209,6 +212,7 @@ def main(argv=None) -> int:
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--expected-subject", type=Path, required=True)
     parser.add_argument("--phase", choices=("qualify", "prepare", "activate"), required=True)
+    parser.add_argument("--expected-release-id", help="Identity of the trusted plan. Required for qualification.")
     parser.add_argument("--approved-release-id", help="Identity bound by the existing protected production decision")
     parser.add_argument("--expected-tested-subject-sha256",
                         help="Trusted digest of the v2 manifest qualification subject")
@@ -219,6 +223,7 @@ def main(argv=None) -> int:
         for path in (args.bundle, args.expected_subject):
             require(path.stat().st_size <= 4 * 1024 * 1024, "release evidence exceeds size bound")
         result = validate(strict_json(args.bundle.read_text()), strict_json(args.expected_subject.read_text()), args.phase,
+                          expected_release_id=args.expected_release_id,
                           approved_release_id=args.approved_release_id,
                           expected_tested_subject_sha256=args.expected_tested_subject_sha256 or None)
         text = json.dumps(result, sort_keys=True) + "\n"

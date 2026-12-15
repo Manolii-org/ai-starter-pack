@@ -10,6 +10,10 @@ inputs:
   phase:
     description: qualify, prepare, or activate
     required: true
+  expected_release_id:
+    description: Exact release identity computed from the trusted plan. Required for qualify.
+    required: false
+    default: ''
   approved_release_id:
     description: Exact plan identity bound by production approval; required for prepare/activate
     required: false
@@ -27,10 +31,12 @@ runs:
         RELEASE_BUNDLE: ${{ inputs.bundle }}
         RELEASE_SUBJECT: ${{ inputs.expected_subject }}
         RELEASE_PHASE: ${{ inputs.phase }}
+        EXPECTED_RELEASE_ID: ${{ inputs.expected_release_id }}
         APPROVED_RELEASE_ID: ${{ inputs.approved_release_id }}
         EXPECTED_TESTED_SUBJECT_SHA256: ${{ inputs.expected_tested_subject_sha256 }}
       run: |
         python3 "$GITHUB_ACTION_PATH/validate.py" --bundle "$RELEASE_BUNDLE" \
           --expected-subject "$RELEASE_SUBJECT" --phase "$RELEASE_PHASE" \
+          --expected-release-id "$EXPECTED_RELEASE_ID" \
           --approved-release-id "$APPROVED_RELEASE_ID" \
           --expected-tested-subject-sha256 "$EXPECTED_TESTED_SUBJECT_SHA256"
