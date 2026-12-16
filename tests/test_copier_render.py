@@ -252,6 +252,13 @@ def test_pack_terminal_fixture_suite_is_not_rendered(default_render):
         ROOT / "scripts/session-unfinished-work-check.py").read_bytes()
 
 
+def test_pack_publisher_identity_is_not_rendered(default_render, branded_render):
+    for rendered in (default_render, branded_render):
+        assert not (rendered / ".github/scripts/plan-pack-release.py").exists()
+        assert not (rendered / "config/workflow-owner-approvals.json").exists()
+        assert (rendered / "scripts/lib/release_subject.py").is_file()
+
+
 def test_cost_profile_lean_omits_measured_waste_callers(default_render):
     """cost_profile=lean drops the two callers measured as pure spend (L-3/L-7)
     while keeping the rest of the CI surface byte-identical to standard."""

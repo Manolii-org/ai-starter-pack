@@ -398,7 +398,7 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
 @pytest.fixture
 def standing_route(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    spec = importlib.util.spec_from_file_location("plan_pack_release", ROOT / "scripts/plan-pack-release.py")
+    spec = importlib.util.spec_from_file_location("plan_pack_release", ROOT / ".github/scripts/plan-pack-release.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     sha = "a" * 40
@@ -509,7 +509,8 @@ def test_owning_release_check_selects_publication_inputs_without_preparation(tmp
     assert recipe["environment"] == "release-contract-python"
     assert any("test_release_*.py" in command for command in recipe["commands"])
     assert any("tests/test_release_tag_namespaces.py" in command for command in recipe["commands"])
-    paths = [".github/workflows/release-tag.yml", "tests/test_release_tag_namespaces.py",
+    paths = [".github/workflows/release-tag.yml", ".github/scripts/plan-pack-release.py",
+             "config/workflow-owner-approvals.json", "tests/test_release_tag_namespaces.py",
              "tests/test_hydrate_assessment.py", "tests/test_workflow_security.py",
              "tests/test_renovate_config.py", "README.md", "default.json",
              ".github/workflows/REUSABLE-WORKFLOWS.md", "docs/renovate-preset.md",

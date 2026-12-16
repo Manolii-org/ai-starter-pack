@@ -296,7 +296,7 @@
         "plugin/manolii-framework/scripts/lib/delivery_component.py",
         "registry/platform/framework/scripts/lib/delivery_component.py",
         ".github/workflows/release-tag.yml",
-        "scripts/plan-pack-release.py",
+        ".github/scripts/plan-pack-release.py",
         "config/workflow-owner-approvals.json",
         "tests/test_release_tag_namespaces.py",
         "tests/test_hydrate_assessment.py",

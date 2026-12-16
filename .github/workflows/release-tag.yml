@@ -59,7 +59,8 @@ jobs:
           REQUESTED_SHA: ${{ inputs.sha }}
           PACK_STANDING_ENABLED: ${{ vars.PACK_STANDING_RELEASES_ENABLED }}
           PACK_RELEASE_HOLD: ${{ vars.PACK_STANDING_RELEASES_HOLD || 'false' }}
-        run: python3 scripts/plan-pack-release.py
+          PYTHONPATH: scripts
+        run: python3 .github/scripts/plan-pack-release.py
 
   tag:
     # Tag writes use the release App token; GITHUB_TOKEN stays read-only.
