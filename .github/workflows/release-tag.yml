@@ -65,10 +65,10 @@ jobs:
   tag:
     # Tag writes use the release App token; GITHUB_TOKEN stays read-only.
     needs: prepare
-    if: >-
-      needs.prepare.outputs.environment != 'release-standing' ||
-      (github.run_attempt == '1' && github.actor == github.triggering_actor)
-    environment: ${{ needs.prepare.outputs.environment }}
+    # Reruns can retain prepare's outputs, so the writer checks the attempt.
+    environment: >-
+      ${{ github.run_attempt == '1' && github.actor == github.triggering_actor &&
+        needs.prepare.outputs.environment == 'release-standing' && 'release-standing' || 'release' }}
     concurrency:
       group: release-tag-${{ inputs.tag }}
       cancel-in-progress: false
@@ -197,11 +197,10 @@ jobs:
     # keep their own distribution workflows.
     name: publish GitHub Release
     needs: [prepare, tag]
-    if: >-
-      needs.tag.result == 'success' && startsWith(inputs.tag, 'v') &&
-      (needs.prepare.outputs.environment != 'release-standing' ||
-      (github.run_attempt == '1' && github.actor == github.triggering_actor))
-    environment: ${{ needs.prepare.outputs.environment }}
+    if: needs.tag.result == 'success' && startsWith(inputs.tag, 'v')
+    environment: >-
+      ${{ github.run_attempt == '1' && github.actor == github.triggering_actor &&
+        needs.prepare.outputs.environment == 'release-standing' && 'release-standing' || 'release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -372,13 +372,17 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert STEPS["Create tag ref"]["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
     assert "secrets.GITHUB_TOKEN" not in yaml.safe_dump(tag)
     assert WORKFLOW["permissions"] == {"contents": "read"}
-    assert tag["environment"] == WORKFLOW["jobs"]["publish"]["environment"] == "${{ needs.prepare.outputs.environment }}"
     assert tag["needs"] == "prepare"
     publish = WORKFLOW["jobs"]["publish"]
     assert publish["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
-    assert "needs.tag.result == 'success'" in publish["if"]
-    first_attempt = "github.run_attempt == '1' && github.actor == github.triggering_actor"
-    assert first_attempt in tag["if"] and first_attempt in publish["if"]
+    writer_environment = (
+        "${{ github.run_attempt == '1' && github.actor == github.triggering_actor && "
+        "needs.prepare.outputs.environment == 'release-standing' && 'release-standing' || 'release' }}"
+    )
+    assert " ".join(tag["environment"].split()) == writer_environment
+    assert " ".join(publish["environment"].split()) == writer_environment
+    assert "if" not in tag
+    assert publish["if"] == "needs.tag.result == 'success' && startsWith(inputs.tag, 'v')"
     assert publish["needs"] == ["prepare", "tag"]
     assert WORKFLOW["jobs"]["prepare"]["permissions"] == {
         "actions": "read", "contents": "read", "deployments": "read",
