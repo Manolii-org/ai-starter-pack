@@ -164,11 +164,17 @@ def test_bootstrap_mirror_seed(tmp_path):
     assert (root / "registry/secrets-allowlist.txt").is_file()
     # Generated workflow must not invoke files the scaffold never seeds,
     # and must authenticate the lint's own `gh api` visibility check.
-    wf = (root / ".github/workflows/registry-lint.yml").read_text()
+    workflow_path = root / ".github/workflows/registry-lint.yml"
+    wf = workflow_path.read_text()
     assert "registry-lint.py" in wf
     assert "GH_TOKEN" in wf
     assert "build-registry.py" not in wf
     assert "pytest" not in wf
+    pins = sp.run(
+        [sys.executable, "scripts/check-pinned-uses.py", str(workflow_path)],
+        cwd=pack, capture_output=True, text=True,
+    )
+    assert pins.returncode == 0, pins.stdout + pins.stderr
 
 def test_bootstrap_mirror_fails_closed(tmp_path):
     """Seeding refuses (rc 2, nothing written) when repo visibility cannot
