@@ -258,7 +258,6 @@ _exclude:
   - pack-patch-automerge.json
   - docs/release-identity.md
   - config/workflow-owner-approvals.json
-  - .github/scripts/plan-pack-release.py
   - docs/plugin-identity.md
   - pack.manifest.yml
   - .brand

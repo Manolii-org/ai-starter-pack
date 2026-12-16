@@ -252,11 +252,22 @@ def test_pack_terminal_fixture_suite_is_not_rendered(default_render):
         ROOT / "scripts/session-unfinished-work-check.py").read_bytes()
 
 
-def test_pack_publisher_identity_is_not_rendered(default_render, branded_render):
-    for rendered in (default_render, branded_render):
-        assert not (rendered / ".github/scripts/plan-pack-release.py").exists()
+def test_rendered_release_workflow_ships_helper_without_pack_roster(default_render, branded_render, tmp_path):
+    for mode, rendered in (("default", default_render), ("branded", branded_render)):
+        planner = rendered / ".github/scripts/plan-pack-release.py"
+        assert planner.is_file()
         assert not (rendered / "config/workflow-owner-approvals.json").exists()
         assert (rendered / "scripts/lib/release_subject.py").is_file()
+        output = tmp_path / mode
+        subprocess.run(
+            [sys.executable, str(planner)], cwd=rendered, check=True, timeout=15,
+            env=os.environ | {
+                "PYTHONPATH": "scripts", "PACK_STANDING_ENABLED": "false",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_OUTPUT": str(output),
+            },
+        )
+        assert output.read_text().splitlines() == ["environment=release", "source_sha=", "archive_sha256="]
 
 
 def test_cost_profile_lean_omits_measured_waste_callers(default_render):
