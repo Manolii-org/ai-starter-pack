@@ -1,29 +1,41 @@
 # Agent release experience
 
-**Contract version:** 1.0.0. **Status:** target contract for qualified adoption.
+**Contract version:** 1.1.0. **Status:** target contract for qualified adoption.
 This document does not change a repository's installed approval gates or authorize
 production execution. Its owning release contract and platform controls apply.
 
-## One production decision
+## Approval for qualified delivery
 
 The normal delivery path is automated preparation, source review, required
-checks, integration, preview/staging, release qualification, one human production
-approval, execution, verification and outcome recording. Keep the owner's branch
-topology: an integration branch is not necessarily `main`.
+checks, integration, preview/staging, release qualification, production
+authorization, execution, verification and outcome recording. Keep the owner's
+branch topology: an integration branch is not necessarily `main`.
 
-Development and staging need no routine human acknowledgement. Failed tests,
-review findings and missing infrastructure still require repair; they do not
-create a fresh consent prompt for already-authorized work. Explicit security,
-legal, business-risk and human-merge holds remain real decisions. Track them as
-exceptions to the normal path rather than silently bypassing them.
+Development and staging need no routine human acknowledgement. In qualified
+production workflows, the owning organization can also give named accounts
+standing authorization for routine releases. An eligible release from one of
+those accounts proceeds after automated qualification without an approval click.
+All other releases use the owning workflow's native approval path. Failed
+checks, explicit holds and unknown evidence stop the affected route. Required
+checks, independent review and branch protection still apply.
 
-Automatically prepare an exact-candidate production approval when qualification
-passes. An approval authorizes only the named repository, target, source SHA,
-artifact/deployment digest and migration set. A changed candidate requires a new
-decision. Prefer the existing protected environment. If a human dispatch is the
-sole approved decision, attest its actor and exact scope in trusted execution;
-an automatically dispatched workflow or typed confirmation string is not human
-approval.
+Supply the shared evaluator with the organization-local approval profile
+(`schema_version: 1`, GitHub `organization`, and numeric GitHub `actor_ids`).
+Read it from reviewed control source and pass its independently resolved
+revision. Authenticate the original request actor from the provider's trusted
+request record and bind it to the exact release. A workflow input, commit
+author, rerun actor, bot merge actor or mutable login alone cannot stand in for
+that request. On a push-triggered release, preserve the authenticated request
+through integration and associate it with the exact merged candidate. Keep
+profiles and provider credentials in the owning organization's control plane.
+
+Both paths bind authorization to the exact repository, target, source,
+artifact, migration and recovery set. A changed candidate must qualify again.
+Before enabling unattended operation, the owning adapter must verify the
+current qualification receipt, resolve holds, bind its production credentials
+to the reviewed workflow, and prove that every production writer is fenced.
+Automatic authorization is a policy decision recorded under the original
+requester's identity. A qualified native production gate records human decisions.
 
 The approval also names the exact predeclared recovery action, recovery artifact
 or deployment digest, and recovery migration set. A change to any of these
@@ -84,7 +96,7 @@ Use event-driven continuation and existing reconciliation, with bounded backoff.
 Do not allocate a runner to await approval or add an extra per-PR poller. Reuse
 evidence only when its source, subject, policy and trust context still match.
 Preserve required status names. Measure human interventions before production
-(target zero), production decisions per release (target one), abandoned open
+(target zero), production decisions per release (target zero on qualified automatic routes), abandoned open
 PRs, approval delay, duplicate jobs, repair rounds and total runner/model spend.
 Report measured changes; an architectural saving estimate is not a saving.
 
@@ -95,16 +107,19 @@ complete release identity, approval-scope comparison and per-approval stage keys
 It binds repository, target, source/artifact, ordered migrations/compatibility,
 verification, trusted policy/workflow revisions and exact recovery. Every changed
 field invalidates the comparison. Rejection, cancellation and expiry retain holds.
-The helper never grants execution authority: even a matching document returns
-`execution_authorized: false` and requires authenticated native approval proof.
-Owners must integrate it into their trusted controller, durable idempotency/fence
-and every actual production writer before retiring a pre-merge acknowledgement.
-Shipping the helper alone is preparation, not qualified boundary adoption.
+`production_approval_route` selects `automatic`, `human` or `hold`. A route
+known to lack a qualified automatic writer uses the existing human path.
+Unknown writer readiness for an eligible request, a foreign profile, a changed
+policy or a mismatched qualification holds it. The adapter supplies current
+writer readiness and hold state from its own verified control plane. Compare
+a human decision with `compare_approval` and verify its native provenance.
+Owners must enforce the selected route in their trusted controller and durable
+production fence. Shipping the helper alone is preparation for qualified boundary adoption.
 
 Inventory every production entry point and live protection first. Denied or
 missing observations remain unknown. Exercise development, staging, a held exact
-candidate, approval/rejection, changed-head invalidation, duplicate events,
-verification and recovery. Prove that publishing a repair and reporting its SHA
+candidate, both approval routes, a foreign or unknown account, changed-head
+invalidation, explicit holds, duplicate events, verification and recovery. Prove that publishing a repair and reporting its SHA
 retain the merge commitment. Verify each agent platform's actual hooks/wake
 capability; an instruction file does not install them.
 
