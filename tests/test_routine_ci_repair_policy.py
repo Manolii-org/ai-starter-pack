@@ -26,8 +26,10 @@ def test_routine_ci_policy_preserves_release_contract_and_fails_closed():
     assert "requested post-merge verification" in done_row
     assert "Merge alone is not `done`" in done_row
     release = (ROOT / "docs/agent-release-experience.md").read_text()
-    assert "Contract version:** 1.0.0" in release
-    assert "one human production" in release
+    assert "Contract version:** 1.1.0" in release
+    assert "after automated qualification without an approval click" in release
+    assert "All other releases use the owning workflow's native approval path" in release
+    assert "explicit holds and unknown evidence stop" in release
 
 
 def test_policy_generated_plugin_and_registry_parity_uses_existing_assembler(tmp_path):
