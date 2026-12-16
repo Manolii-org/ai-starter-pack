@@ -6,6 +6,7 @@ import os
 import re
 import json
 import importlib.util
+import hashlib
 import subprocess
 import sys
 import tarfile
@@ -333,16 +334,20 @@ def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
     assert "--source-ref refs/heads/main" in summary.read_text()
 
 
-def test_release_archive_identifies_selected_commit(tmp_path):
+@pytest.mark.parametrize("standing", [False, True])
+def test_release_archive_identifies_selected_commit(tmp_path, standing):
     repo, retained, head = _repository(tmp_path)
     assert retained != head
     publish = WORKFLOW["jobs"]["publish"]
     archive = next(s for s in publish["steps"] if s.get("name") == "Build source archive")
     name = "ai-starter-pack-v2.2.0.tar.gz"
+    digest = hashlib.sha256(subprocess.check_output(
+        ["git", "archive", "--format=tar", "--prefix=ai-starter-pack-v2.2.0/", retained], cwd=repo,
+    )).hexdigest() if standing else ""
     subprocess.run(
         ["bash", "-c", archive["run"]], check=True, timeout=10, cwd=repo,
         env={"PATH": os.defpath, "TAG": "v2.2.0", "SHA": retained,
-             "GITHUB_OUTPUT": str(tmp_path / "output")},
+             "EXPECTED_ARCHIVE_SHA": digest, "GITHUB_OUTPUT": str(tmp_path / "output")},
     )
     with tarfile.open(repo / name, "r:gz") as source:
         assert source.pax_headers["comment"] == retained
@@ -404,6 +409,21 @@ def standing_route(monkeypatch):
 
     def read(repo, path):
         assert repo == "example/pack"
+        for run_id, (workflow, required) in enumerate(module.QUALIFICATION_WORKFLOWS.items(), 1):
+            if path.startswith(f"actions/workflows/{workflow}/runs?"):
+                assert f"head_sha={sha}" in path
+                return {"total_count": 1, "workflow_runs": [{
+                    "id": run_id, "path": f".github/workflows/{workflow}", "head_sha": sha,
+                    "head_branch": "main", "event": "push", "head_repository": {"full_name": repo},
+                    "status": "completed", "conclusion": "success", "run_attempt": 1,
+                }]}
+            if path == f"actions/runs/{run_id}/attempts/1/jobs?per_page=100":
+                return {"total_count": len(required), "jobs": [{
+                    "name": name, "run_id": run_id, "run_attempt": 1, "head_sha": sha,
+                    "status": "completed", "conclusion": "success",
+                } for name in required]}
+        if path == "git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha}}
         if path.endswith("/deployment-branch-policies"):
             return {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
         assert path == "environments/release-standing"
@@ -450,6 +470,30 @@ def test_standing_route_refuses_unrestricted_branch_policy(standing_route):
         return response
     with pytest.raises(ValueError, match="admit exactly main"):
         module.route(event, profile, wrong_branch, lambda *args: "sha256:" + "d" * 64)
+
+
+
+@pytest.mark.parametrize("change", ["pending-run", "wrong-head", "skipped-build", "main-moved"])
+def test_standing_route_requires_independent_candidate_checks(standing_route, change):
+    module, event, profile, read = standing_route
+
+    def unqualified(repo, path):
+        result = read(repo, path)
+        if path.startswith("actions/workflows/ci.yml/runs?"):
+            if change == "pending-run":
+                result["workflow_runs"][0]["status"] = "queued"
+            if change == "wrong-head":
+                result["workflow_runs"][0]["head_sha"] = "b" * 40
+        if change == "skipped-build" and path == "actions/runs/1/attempts/1/jobs?per_page=100":
+            next(job for job in result["jobs"] if job["name"] == "Build")["conclusion"] = "skipped"
+        if change == "main-moved" and path == "git/ref/heads/main":
+            result["object"]["sha"] = "b" * 40
+        assert "/environments/" not in f"/{path}"
+        return result
+
+    with pytest.raises(ValueError, match="has not passed|incomplete|Main moved"):
+        module.route(event, profile, unqualified, lambda *args: "sha256:" + "d" * 64)
+
 
 
 def test_owning_release_check_selects_publication_inputs_without_preparation(tmp_path):

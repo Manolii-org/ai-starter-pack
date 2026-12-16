@@ -25,7 +25,9 @@ The reviewed [owner profile](../config/workflow-owner-approvals.json) lists the
 Manolii account eligible for the standing route. The native dispatch must come
 from that GitHub account on protected `main`, and its first attempt must
 select the exact workflow commit and a stable Pack tag. The preparation job
-binds the uncompressed source archive digest. Publication checks that digest
+requires successful native CI, secret scan and plugin evaluation jobs from the
+exact main push. It checks the run and job attempts, rechecks the live main
+reference and binds the uncompressed source archive digest. Publication checks that digest
 before attaching and attesting the archive. Other requests use `release`.
 
 An administrator provisions `release-standing` with a custom branch rule for
