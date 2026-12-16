@@ -39,6 +39,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      deployments: read
     runs-on: ubuntu-slim
     timeout-minutes: 3
     outputs:
@@ -63,7 +64,9 @@ jobs:
   tag:
     # Tag writes use the release App token; GITHUB_TOKEN stays read-only.
     needs: prepare
-    if: needs.prepare.outputs.environment != 'release-standing' || github.actor == github.triggering_actor
+    if: >-
+      needs.prepare.outputs.environment != 'release-standing' ||
+      (github.run_attempt == '1' && github.actor == github.triggering_actor)
     environment: ${{ needs.prepare.outputs.environment }}
     concurrency:
       group: release-tag-${{ inputs.tag }}
@@ -195,7 +198,8 @@ jobs:
     needs: [prepare, tag]
     if: >-
       needs.tag.result == 'success' && startsWith(inputs.tag, 'v') &&
-      (needs.prepare.outputs.environment != 'release-standing' || github.actor == github.triggering_actor)
+      (needs.prepare.outputs.environment != 'release-standing' ||
+      (github.run_attempt == '1' && github.actor == github.triggering_actor))
     environment: ${{ needs.prepare.outputs.environment }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

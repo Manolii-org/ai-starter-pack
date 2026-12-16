@@ -377,9 +377,12 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     publish = WORKFLOW["jobs"]["publish"]
     assert publish["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
     assert "needs.tag.result == 'success'" in publish["if"]
-    assert "github.actor == github.triggering_actor" in tag["if"] and "github.actor == github.triggering_actor" in publish["if"]
+    first_attempt = "github.run_attempt == '1' && github.actor == github.triggering_actor"
+    assert first_attempt in tag["if"] and first_attempt in publish["if"]
     assert publish["needs"] == ["prepare", "tag"]
-    assert WORKFLOW["jobs"]["prepare"]["permissions"] == {"actions": "read", "contents": "read"}
+    assert WORKFLOW["jobs"]["prepare"]["permissions"] == {
+        "actions": "read", "contents": "read", "deployments": "read",
+    }
     assert WORKFLOW["jobs"]["security-diff"]["permissions"] == {"contents": "read"}
     assert WORKFLOW["jobs"]["outcome"]["needs"] == "tag"
     assert "FAILED: 'failure'" in WORKFLOW["jobs"]["outcome"]["steps"][0]["with"]["script"]
