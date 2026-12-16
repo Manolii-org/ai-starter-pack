@@ -257,6 +257,7 @@ _exclude:
   # Pack-only release docs and the opt-in pack-patch preset (WS3).
   - pack-patch-automerge.json
   - docs/release-identity.md
+  - config/workflow-owner-approvals.json
   - docs/plugin-identity.md
   - pack.manifest.yml
   - .brand

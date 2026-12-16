@@ -356,7 +356,7 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert inputs["tag"]["required"] is True
     assert inputs["sha"]["default"] == inputs["notes"]["default"] == ""
     tag = WORKFLOW["jobs"]["tag"]
-    assert set(WORKFLOW["jobs"]) == {"tag", "publish", "security-diff", "outcome"}
+    assert set(WORKFLOW["jobs"]) == {"prepare", "tag", "publish", "security-diff", "outcome"}
     assert tag["concurrency"]["cancel-in-progress"] is False
     assert tag["concurrency"]["group"].endswith("inputs.tag }}")
     assert tag["timeout-minutes"] == 5
@@ -367,10 +367,14 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert STEPS["Create tag ref"]["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
     assert "secrets.GITHUB_TOKEN" not in yaml.safe_dump(tag)
     assert WORKFLOW["permissions"] == {"contents": "read"}
-    assert tag["environment"] == WORKFLOW["jobs"]["publish"]["environment"] == "release"
+    assert tag["environment"] == WORKFLOW["jobs"]["publish"]["environment"] == "${{ needs.prepare.outputs.environment }}"
+    assert tag["needs"] == "prepare"
     publish = WORKFLOW["jobs"]["publish"]
     assert publish["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
-    assert publish["if"] == "${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}"
+    assert "needs.tag.result == 'success'" in publish["if"]
+    assert "github.actor == github.triggering_actor" in tag["if"] and "github.actor == github.triggering_actor" in publish["if"]
+    assert publish["needs"] == ["prepare", "tag"]
+    assert WORKFLOW["jobs"]["prepare"]["permissions"] == {"actions": "read", "contents": "read"}
     assert WORKFLOW["jobs"]["security-diff"]["permissions"] == {"contents": "read"}
     assert WORKFLOW["jobs"]["outcome"]["needs"] == "tag"
     assert "FAILED: 'failure'" in WORKFLOW["jobs"]["outcome"]["steps"][0]["with"]["script"]
@@ -380,6 +384,72 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert release["load_bearing_jobs"] == ["tag"]
     assert release["outcome_reporter_job"] == "outcome"
     assert release["outcomes"] == ["EXECUTED", "FAILED"]
+
+
+
+@pytest.fixture
+def standing_route(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("plan_pack_release", ROOT / "scripts/plan-pack-release.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sha = "a" * 40
+    event = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REF_PROTECTED": "true", "GITHUB_SHA": sha, "GITHUB_WORKFLOW_SHA": sha,
+        "TAG": "v2.3.1", "REQUESTED_SHA": "", "GITHUB_REPOSITORY": "example/pack",
+        "GITHUB_RUN_ATTEMPT": "1", "PACK_STANDING_ENABLED": "true", "GITHUB_ACTOR_ID": "101",
+    }
+    profile = {"schema_version": 1, "organization": "example", "actor_ids": [101]}
+
+    def read(repo, path):
+        assert repo == "example/pack"
+        if path.endswith("/deployment-branch-policies"):
+            return {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
+        assert path == "environments/release-standing"
+        return {"name": "release-standing", "protection_rules": [{"type": "branch_policy"}],
+                "deployment_branch_policy": {"custom_branch_policies": True, "protected_branches": False}}
+
+    return module, event, profile, read
+
+
+def test_standing_route_binds_the_exact_owner_source_and_archive(standing_route):
+    module, event, profile, read = standing_route
+    digest = lambda sha, tag: "sha256:" + "d" * 64
+    assert module.route(event, profile, read, digest) == ("release-standing", "a" * 40, "d" * 64)
+
+
+@pytest.mark.parametrize("changed", [
+    {"PACK_STANDING_ENABLED": "false"}, {"GITHUB_ACTOR_ID": "202"}, {"GITHUB_RUN_ATTEMPT": "2"},
+    {"TAG": "feature-controls-v0.2.0-rc.1"}, {"REQUESTED_SHA": "b" * 40},
+])
+def test_other_requests_keep_the_existing_native_approval(standing_route, changed):
+    module, event, profile, _ = standing_route
+    def read(*args):
+        pytest.fail("manual fallback accessed the standing environment")
+    assert module.route(event | changed, profile, read, lambda *args: "sha256:" + "d" * 64) == ("release", "", "")
+
+
+@pytest.mark.parametrize("changed", [
+    {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_WORKFLOW_SHA": "b" * 40},
+    {"GITHUB_REF": "refs/heads/topic"}, {"PACK_RELEASE_HOLD": "true"},
+    {"GITHUB_REPOSITORY": "other/pack"},
+])
+def test_standing_route_stops_when_authority_is_unqualified(standing_route, changed):
+    module, event, profile, read = standing_route
+    with pytest.raises(ValueError):
+        module.route(event | changed, profile, read, lambda *args: "sha256:" + "d" * 64)
+
+
+def test_standing_route_refuses_unrestricted_branch_policy(standing_route):
+    module, event, profile, read = standing_route
+    def wrong_branch(repo, path):
+        response = read(repo, path)
+        if path.endswith("/deployment-branch-policies"):
+            response["branch_policies"][0]["name"] = "*"
+        return response
+    with pytest.raises(ValueError, match="admit exactly main"):
+        module.route(event, profile, wrong_branch, lambda *args: "sha256:" + "d" * 64)
 
 
 def test_owning_release_check_selects_publication_inputs_without_preparation(tmp_path):
