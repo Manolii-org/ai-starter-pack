@@ -154,6 +154,14 @@ def test_judge_pass_runs_unchanged_decision_logic_and_captures_publication(sandb
     assert result["pass"] == "judge" and result["publication"], result
     assert all(item["action"] in {"review", "advisory", "dismiss"} for item in result["publication"])
     assert set(calls) <= {"judge"}
+    assert result["coverage"]["binding"]["base_sha"] == value["base_sha"]
+    assert "systems-consistency" in result["coverage"]["completed_roles"]
+
+    candidate["_assessment"]["head"] = "f" * 40
+    (inbox / "systems-consistency.json").write_text(json.dumps(candidate))
+    stale = guest.judge(guest._context(), module=module)
+    assert stale["coverage"]["completed_roles"] == []
+    assert stale["coverage"]["adjudicated"] is False
 
 
 def test_stages_share_one_bounded_time_budget(sandbox, monkeypatch):
