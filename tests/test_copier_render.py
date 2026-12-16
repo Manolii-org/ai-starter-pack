@@ -260,7 +260,7 @@ def test_rendered_release_workflow_ships_helper_without_pack_roster(default_rend
         assert (rendered / "scripts/lib/release_subject.py").is_file()
         output = tmp_path / mode
         subprocess.run(
-            [sys.executable, str(planner)], cwd=rendered, check=True, timeout=15,
+            [sys.executable, "-B", str(planner)], cwd=rendered, check=True, timeout=15,
             env=os.environ | {
                 "PYTHONPATH": "scripts", "PACK_STANDING_ENABLED": "false",
                 "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
