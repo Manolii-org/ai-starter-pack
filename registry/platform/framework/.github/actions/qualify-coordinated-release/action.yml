@@ -1,0 +1,42 @@
+name: Qualify coordinated release
+description: Offline release-plan and client-behavior checks; grants no production authority
+inputs:
+  bundle:
+    description: Entity-local release plan and authenticated executable evidence JSON
+    required: true
+  expected_subject:
+    description: Fresh subject observed by the trusted owning adapter
+    required: true
+  phase:
+    description: qualify, prepare, or activate
+    required: true
+  expected_release_id:
+    description: Exact release identity computed from the trusted plan. Required for qualify.
+    required: false
+    default: ''
+  approved_release_id:
+    description: Exact plan identity bound by production approval; required for prepare/activate
+    required: false
+    default: ''
+  expected_tested_subject_sha256:
+    description: Trusted digest of the v2 manifest qualification subject; qualify only
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Check exact release and behavioral compatibility
+      shell: bash
+      env:
+        RELEASE_BUNDLE: ${{ inputs.bundle }}
+        RELEASE_SUBJECT: ${{ inputs.expected_subject }}
+        RELEASE_PHASE: ${{ inputs.phase }}
+        EXPECTED_RELEASE_ID: ${{ inputs.expected_release_id }}
+        APPROVED_RELEASE_ID: ${{ inputs.approved_release_id }}
+        EXPECTED_TESTED_SUBJECT_SHA256: ${{ inputs.expected_tested_subject_sha256 }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/validate.py" --bundle "$RELEASE_BUNDLE" \
+          --expected-subject "$RELEASE_SUBJECT" --phase "$RELEASE_PHASE" \
+          --expected-release-id "$EXPECTED_RELEASE_ID" \
+          --approved-release-id "$APPROVED_RELEASE_ID" \
+          --expected-tested-subject-sha256 "$EXPECTED_TESTED_SUBJECT_SHA256"
