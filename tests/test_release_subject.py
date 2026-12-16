@@ -124,6 +124,7 @@ class ProductionApprovalRouteTests(unittest.TestCase):
         self.assertEqual(self.route(), "automatic")
         self.assertEqual(self.route(requester_id=202), "automatic")
         self.assertEqual(self.route(requester_id=303), "human")
+        self.assertEqual(self.route(requester_id=303, qualified_release_id=None), "human")
 
     def test_unadopted_routes_use_native_human_approval(self):
         self.assertEqual(self.route(trusted_profile=None), "human")

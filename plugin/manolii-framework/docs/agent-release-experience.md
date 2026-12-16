@@ -96,8 +96,9 @@ Use event-driven continuation and existing reconciliation, with bounded backoff.
 Do not allocate a runner to await approval or add an extra per-PR poller. Reuse
 evidence only when its source, subject, policy and trust context still match.
 Preserve required status names. Measure human interventions before production
-(target zero), production decisions per release (target zero on qualified automatic routes), abandoned open
-PRs, approval delay, duplicate jobs, repair rounds and total runner/model spend.
+(target zero), manual decisions per production release (target zero on
+qualified automatic routes), abandoned open PRs, approval delay, duplicate
+jobs, repair rounds and total runner/model spend.
 Report measured changes; an architectural saving estimate is not a saving.
 
 ## Adoption and rollback
@@ -109,18 +110,22 @@ verification, trusted policy/workflow revisions and exact recovery. Every change
 field invalidates the comparison. Rejection, cancellation and expiry retain holds.
 `production_approval_route` selects `automatic`, `human` or `hold`. A route
 known to lack a qualified automatic writer uses the existing human path.
-Unknown writer readiness for an eligible request, a foreign profile, a changed
-policy or a mismatched qualification holds it. The adapter supplies current
-writer readiness and hold state from its own verified control plane. Compare
-a human decision with `compare_approval` and verify its native provenance.
+A foreign profile or changed policy holds the request. The automatic route
+holds on unknown writer readiness or a mismatched qualification. The human
+route uses the owning workflow's existing qualification and native approval
+for the exact candidate. The adapter supplies current writer readiness and
+hold state from its verified control plane. Compare a human decision with
+`compare_approval` and verify its native provenance.
 Owners must enforce the selected route in their trusted controller and durable
-production fence. Shipping the helper alone is preparation for qualified boundary adoption.
+production fence. Shipping the helper alone is preparation for qualified
+boundary adoption.
 
 Inventory every production entry point and live protection first. Denied or
 missing observations remain unknown. Exercise development, staging, a held exact
 candidate, both approval routes, a foreign or unknown account, changed-head
-invalidation, explicit holds, duplicate events, verification and recovery. Prove that publishing a repair and reporting its SHA
-retain the merge commitment. Verify each agent platform's actual hooks/wake
+invalidation, explicit holds, duplicate events, verification and recovery.
+Prove that publishing a repair and reporting its SHA retain the merge
+commitment. Verify each agent platform's actual hooks/wake
 capability; an instruction file does not install them.
 
 Release portable source through the existing immutable pack/registry route.
