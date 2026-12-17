@@ -19,6 +19,36 @@ How pack releases are cut, protected and verified. Plan source: master
 If the variable or the secret is missing, the `Require the release App` step fails with an error
 naming both. No tag is created with `GITHUB_TOKEN` as a fallback.
 
+### Standing authorization for a Pack release
+
+The reviewed [owner profile](../config/workflow-owner-approvals.json) lists the
+Manolii account eligible for the standing route. The native dispatch must come
+from that GitHub account on protected `main`, and its first attempt must
+select the exact workflow commit and a stable Pack tag. The preparation job
+requires successful native CI, secret scan and plugin evaluation jobs from the
+exact main push. It checks the run and job attempts, rechecks the live main
+reference and binds the uncompressed source archive digest. Publication checks that digest
+before attaching and attesting the archive. Unlisted accounts, component releases,
+historical source pins and retries use `release`. A hold or failed qualification stops
+the standing request before either writing job runs. A publication retry retains the
+successful tag output and requires approval on `release` for that attempt.
+
+An administrator provisions `release-standing` with a custom branch rule for
+`main` only, and the repository-scoped Release App ID and private key as an
+environment variable and secret. Keep the existing required-reviewer
+`release` environment for the manual path. Audit that the reviewed
+`release-tag.yml` is the only workflow entitled to enter the new environment.
+After readback, enable the standing route with `PACK_STANDING_RELEASES_ENABLED`
+set to `true`. Missing or drifted environment configuration stops the job
+before the App token is minted. `PACK_STANDING_RELEASES_HOLD=true` stops new
+standing approvals when a hold is needed.
+
+Verify the native run records the requesting account, succeeds without a
+waiting environment review, and publishes the attested archive and tag for the
+selected commit. Exercise an unlisted requester and a stale source before
+counting the route as adopted. Disable the repository variable to restore the
+manual path.
+
 ## 2. Tag protection
 
 Both rulesets target tags matching `refs/tags/v*`.

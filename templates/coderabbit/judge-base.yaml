@@ -1,0 +1,27 @@
+# CodeRabbit base for repositories with a PR-assessment judge.
+# Repository owners apply their review labels and path instructions separately.
+
+reviews:
+  review_status: false
+  commit_status: true
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_title_keywords:
+      - "chore: sync routing config and mesh artifacts from master"
+      - "chore: sync capability tooling from master"
+      - "chore(deps):"
+      - "fix(deps):"
+      - "re-vendor"
+      - "(review round"
+      - "-review round"
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+
+tone_instructions: |
+  Terse. No pleasantries. Cite file:line. Only post if finding is:
+  (1) verifiable against actual code, (2) has a concrete fix attached,
+  (3) is not already caught by existing CI checks.
