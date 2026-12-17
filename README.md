@@ -12,11 +12,11 @@ Canonical home for the AI Starter Pack: a [Copier](https://copier.readthedocs.io
 
 ## Consumer pins
 
-Stable release: **`v2.3.0`** (annotated tag on `main`).
+Stable release: **`v2.4.0`** (annotated tag on `main`).
 
 ```yaml
 # Reusable workflows
-uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@861e31b7be91381a05dadc4de5bc196a85d125fb # v2.3.0
+uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@f5f1ecf1b4f026f1cbd93530480a663403957c18 # v2.4.0
 # Plugin
 # /plugin install framework@manolii
 ```
@@ -24,7 +24,7 @@ uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@861e31b7be91
 The [plugin migration guide](https://github.com/Manolii-org/ai-starter-pack/blob/main/docs/plugin-identity.md) covers the deprecated `manolii-framework@manolii` alias.
 
 For ordinary callers, pin executable workflows and their `pack_ref` inputs to
-the same full 40-character release commit SHA, with a `# v2.3.0` comment.
+the same full 40-character release commit SHA, with a `# v2.4.0` comment.
 Version tags are immutable release discovery and compatibility identities;
 executable workflow pins stay exact SHAs. Explicitly opted-in Jev shadow callers
 use the [full patch release-tag exception](.github/workflows/REUSABLE-WORKFLOWS.md#opt-in-jev-shadow-exception)
@@ -41,7 +41,7 @@ verify that they select the same release commit. This is required adoption
 behaviour, not evidence that every consumer has installed it. Publication alone
 does not qualify or activate any consumer.
 
-Renovate preset: `extends: ["github>Manolii-org/ai-starter-pack"]` (optionally pin `#v2.3.0`).
+Renovate preset: `extends: ["github>Manolii-org/ai-starter-pack"]` (optionally pin `#v2.4.0`).
 
 Legacy `manolii-org/master@v1` still serves `routing-lint` / `shared-config` until those move to the pack — dual Renovate extends are expected during dual-run.
 
@@ -73,7 +73,7 @@ Legacy `manolii-org/master@v1` still serves `routing-lint` / `shared-config` unt
 
 Standalone by default: all external integrations (OSS routing, remote memory, browser automation, telemetry, cross-provider review) are feature-flagged off.
 
-The v2.3.0 standard CI workflow (`ci.yml`) and its reusable form
+The v2.4.0 standard CI workflow (`ci.yml`) and its reusable form
 (`ci-reusable.yml`) default to Node 24. The reusable UI smoke workflow
 (`ui-smoke-reusable.yml`) defaults to Node 22.
 See [Node runtime support](docs/node-runtime-support.md) for compatibility,
