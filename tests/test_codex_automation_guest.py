@@ -177,13 +177,14 @@ def test_judge_pass_runs_unchanged_decision_logic_and_captures_publication(sandb
     assert stale["coverage"]["adjudicated"] is False
 
     sibling["_assessment"]["head"] = value["head_sha"]
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
     candidate["_assessment"]["head"] = value["head_sha"]
     (inbox / "systems-consistency.json").write_text(json.dumps({
         "source": "systems-consistency", "first_party": False, "findings": [],
         "skipped": "no proxy credential",
         "_assessment": candidate["_assessment"]}))
     skipped = guest.judge(guest._context(), module=module)
-    assert "systems-consistency" not in skipped["coverage"]["completed_roles"]
+    assert skipped["coverage"]["completed_roles"] == ["scope-adherence"]
     assert skipped["coverage"]["adjudicated"] is False
 
 
