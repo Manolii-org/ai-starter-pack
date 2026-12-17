@@ -158,8 +158,10 @@ as unavailable. Inference usage and a successful Actions job cannot supply it.
 
 A completed review needs at least one selected role, validated candidate
 artifacts for every selected role and a completed Judge verdict. The report
-lists known missing roles or null when classification never established the
-selection. It starts incomplete before model work so interruption leaves an
+lists known missing roles, or null when the worker has no usable role
+selection — classification never established a selection, or a later
+specialist-stage failure left the worker without a completed assessment.
+It starts incomplete before model work so interruption leaves an
 honest checkpoint when Actions retains the artifact. Absence of an artifact is
 also unknown. An empty diff is not applicable. The Actions summary and report
 are advisory. Native publication, repair, required checks and both merge paths
