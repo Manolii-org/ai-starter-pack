@@ -119,7 +119,7 @@ def registry():
 
 
 # Admission refuses a run when any provider-reported usage window is at or above
-# this percentage. Owner decision 2026-12-18 (Manolii-org/master#8040): raised
+# this percentage. Owner decision 2026-12-18: raised
 # from 80 to 95 so core review/assessment work is not held with a fifth of the
 # window unused. Spend control, reached limits and unreadable windows still hold.
 WINDOW_CEILING_PERCENT = 95
