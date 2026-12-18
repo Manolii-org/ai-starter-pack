@@ -308,7 +308,7 @@ def test_quota_and_funding_fail_closed(policy, change, reason):
     if change == "unknown_credits":
         del data["rateLimits"]["credits"]
     if change == "near_limit":
-        data["rateLimits"]["primary"]["usedPercent"] = 80
+        data["rateLimits"]["primary"]["usedPercent"] = 95
     if change == "nan":
         data["rateLimits"]["primary"]["usedPercent"] = float("nan")
     if change == "reset":
@@ -369,7 +369,7 @@ def test_a_non_boolean_credit_state_is_never_admitted(policy, value):
 def test_a_credit_balance_still_stops_below_the_window_ceiling(policy):
     bound = {**profiles.select("example/project", "code"), "credit_balance_allowed": True}
     data = credit_balance()
-    data["rateLimits"]["primary"]["usedPercent"] = 80
+    data["rateLimits"]["primary"]["usedPercent"] = 95
     with pytest.raises(profiles.ProfileError, match="capacity_exhausted"):
         profiles.capacity({"account": {"type": "chatgpt"}}, data, bound)
 
@@ -668,7 +668,7 @@ def test_a_non_boolean_spend_control_state_is_never_admitted(policy, value):
      {"condition": "rate_limit_reached", "type": "rate_limit_reached"}),
     ({"rateLimitReachedType": "secret-ish free text"}, None,
      {"condition": "rate_limit_reached", "type": "unrecognised"}),
-    ({}, {"usedPercent": 84.25}, {"condition": "window_high", "window": "primary", "used_percent": 84.2}),
+    ({}, {"usedPercent": 96.25}, {"condition": "window_high", "window": "primary", "used_percent": 96.2}),
     ({}, {"usedPercent": float("nan")}, {"condition": "window_usage_unreadable", "window": "primary"}),
     ({}, {"resetsAt": None}, {"condition": "window_reset_invalid", "window": "primary", "used_percent": 10.0}),
 ])
@@ -684,3 +684,13 @@ def test_a_capacity_refusal_names_its_condition_without_changing_the_category(po
     if expected["condition"] in {"window_high", "window_usage_unreadable"}:
         assert isinstance(detail.pop("resets_at"), int)
     assert detail == expected
+
+
+@pytest.mark.parametrize("used", [80, 92, 94.9])
+def test_windows_below_the_95_percent_ceiling_are_admitted(policy, used):
+    """Owner decision (master#8040): 80-94.9% no longer holds core work."""
+    bound = profiles.select("example/project", "code")
+    data = limits()
+    data["rateLimits"]["primary"]["usedPercent"] = used
+    snapshot = profiles.capacity({"account": {"type": "chatgpt"}}, data, bound)
+    assert snapshot["windows"]["primary"]["used_percent"] == used
