@@ -118,6 +118,13 @@ def registry():
     return data
 
 
+# Admission refuses a run when any provider-reported usage window is at or above
+# this percentage. Owner decision 2026-12-18 (Manolii-org/master#8040): raised
+# from 80 to 95 so core review/assessment work is not held with a fifth of the
+# window unused. Spend control, reached limits and unreadable windows still hold.
+WINDOW_CEILING_PERCENT = 95
+
+
 def select(repository, lane, *, reserved=None):
     return _select(repository, lane, reserved=reserved, automation=False)
 
@@ -398,7 +405,7 @@ def capacity(account, limits, assignment):
         # A purchased balance is admitted only when the owner's consent says so.
         # This is an admission-time check, not per-turn enforcement: a run is
         # refused when the provider already reports a reached limit or spend
-        # control, or (below) when a usage window is at 80% or more. A run that
+        # control, or (below) when a usage window is at WINDOW_CEILING_PERCENT (95%) or more. A run that
         # starts below that ceiling is bounded by max_requests/max_seconds, not
         # re-checked; keeping the balance untouched beyond that margin relies on
         # the owner's provider-side spend settings.
@@ -406,7 +413,7 @@ def capacity(account, limits, assignment):
         # Codex documents spendControlReached `null` as "unavailable", and the
         # backend often omits it. That is not a reached limit: included usage is
         # already backed by the explicit ordinaryUsageAllowed=true required
-        # above, and the usage windows below must still be under 80%. Treating
+        # above, and the usage windows below must still be under WINDOW_CEILING_PERCENT. Treating
         # null as reached refused every run once the account held a balance.
         if assignment.get("credit_balance_allowed") is not True:
             raise ProfileError("profile_funding_unverified")
@@ -432,7 +439,7 @@ def capacity(account, limits, assignment):
         used = window.get("usedPercent")
         reset = window.get("resetsAt")
         numeric = type(used) in {int, float} and math.isfinite(used)
-        if not numeric or not 0 <= used < 80:
+        if not numeric or not 0 <= used < WINDOW_CEILING_PERCENT:
             raise ProfileError("profile_capacity_exhausted", {
                 "condition": "window_high" if numeric else "window_usage_unreadable", "window": key,
                 **({"used_percent": round(float(used), 1)} if numeric else {}),

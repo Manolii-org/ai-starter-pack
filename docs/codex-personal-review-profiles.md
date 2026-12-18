@@ -154,7 +154,7 @@ attempt suppression remains. Do not delete receipts or blindly retry paid work.
 ## Funding controls and activation
 
 The account probe must confirm ChatGPT auth, backend ordinary included usage
-permission, both short/weekly windows below 80%, future reset times, and no
+permission, both short/weekly windows below 95%, future reset times, and no
 available/unlimited credit balance. Unknown telemetry blocks work. The 20%
 headroom is an admission guard, not a token-to-plan conversion or a guaranteed
 spend cap. Zero available credits is deliberately conservative: an account with
