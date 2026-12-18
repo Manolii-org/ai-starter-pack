@@ -98,7 +98,7 @@ def _opener(
 ALL_HIGH = dict.fromkeys(shadow.judge_shadow_questions(), 0.9)
 
 
-@pytest.mark.parametrize("model", ["jev-1.13.0", "jev-1.14.0"])
+@pytest.mark.parametrize("model", ["jev-1.13.0", "jev-1.14.0", "jev-1.16.0"])
 def test_explicit_model_pin_reaches_wire_receipt_and_summary(tmp_path, model):
     calls = []
     reason, receipts = shadow.run_shadow(
@@ -152,8 +152,8 @@ def test_generic_model_override_does_not_select_this_surface(tmp_path):
         env=_env(JEV_MODEL="jev-1.13.0"),
         opener=_opener(ALL_HIGH, sink=calls),
     )
-    assert json.loads(calls[0].data)["model"] == "jev-1.14.0"
-    assert receipts[0]["pinned_model"] == "jev-1.14.0"
+    assert json.loads(calls[0].data)["model"] == shadow.MODEL
+    assert receipts[0]["pinned_model"] == shadow.MODEL
 
 
 def test_surface_model_pin_overrides_generic_model_when_both_are_set(tmp_path):
@@ -263,7 +263,7 @@ def test_classification_and_payload_free_receipts(tmp_path):
     blob = json.dumps(receipts)
     assert SECRET_MESSAGE not in blob and KEY not in blob and "src.py" not in blob
     assert all(
-        r["pinned_model"] == "jev-1.14.0" and r["entity"] == "example" for r in receipts
+        r["pinned_model"] == shadow.MODEL and r["entity"] == "example" for r in receipts
     )
     state = json.loads(sent[0].data)["state"]
     assert "hunter2hunter2" not in state and "[REDACTED]" in state

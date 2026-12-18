@@ -32,9 +32,9 @@ from pathlib import Path
 from typing import Any
 
 FLAG_NAME = "JEV_ENABLED_JUDGE_FINDING_SHADOW"
-MODEL = "jev-1.14.0"
+MODEL = "jev-1.16.0"
 MODEL_ENV = "JEV_JUDGE_FINDING_SHADOW_MODEL"
-SUPPORTED_MODELS = frozenset({MODEL, "jev-1.13.0"})
+SUPPORTED_MODELS = frozenset({MODEL, "jev-1.14.0", "jev-1.13.0"})
 POLICY_VERSION = "pack-judge-shadow-v1"
 SCHEMA_VERSION = 1
 SURFACE = "pack_judge_finding_shadow"
@@ -45,7 +45,9 @@ REQUEST_TIMEOUT_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 1_000_000
 EXCERPT_RADIUS = 20
 MAX_STATE_CHARS = 20_000
-DEFAULT_BASE_URL = "https://api.typesafe.ai"
+# US-only processing host (same key, 1.1x list price); the global host may
+# process in the EU/APAC from 2027-01-16. TYPESAFE_BASE_URL still overrides.
+DEFAULT_BASE_URL = "https://api.us.typesafe.ai"
 ENTITY_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # Orgs whose product/CI AI policy forbids this third-party call regardless of
 # caller inputs. CPDcheck keeps all AI on Azure OpenAI (australiaeast).

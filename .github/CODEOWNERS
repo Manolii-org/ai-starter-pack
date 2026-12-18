@@ -8,17 +8,20 @@ registry/**/hooks/**  @adrian-patty
 
 # Capability registry — per-scope ownership.
 # Scope owners approve changes to their universe's plugins and promotions into platform/.
+# Only accounts or teams with write access to this repository are valid owners.
+# No organization team currently holds access here, so each scope routes to the
+# repository's verified owner. Grant a team write access before naming it below.
 # GitHub only discovers CODEOWNERS here (or repo root/docs/) — do not re-add
 # registry/CODEOWNERS; nested files are inert.
 
-registry/platform/    @manolii-org/maintainers
-registry/manolii/     @manolii-org/maintainers
-registry/buro/        @manolii-org/buro-owners
-registry/impaktful/   @manolii-org/impaktful-owners
-registry/cpdcheck/    @manolii-org/cpdcheck-owners
-registry/repo/        @manolii-org/maintainers
-registry/personal/    @manolii-org/maintainers
+registry/platform/    @adrian-patty
+registry/manolii/     @adrian-patty
+registry/buro/        @adrian-patty
+registry/impaktful/   @adrian-patty
+registry/cpdcheck/    @adrian-patty
+registry/repo/        @adrian-patty
+registry/personal/    @adrian-patty
 
 # Registry machinery (schemas, lint, resolver inputs)
-registry/plugins.json @manolii-org/maintainers
-registry/README.md    @manolii-org/maintainers
+registry/plugins.json @adrian-patty
+registry/README.md    @adrian-patty
