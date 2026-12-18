@@ -145,3 +145,25 @@ That later artifact requires fresh exact-head checks and review. Existing
 protected-role, source-admission and release gates remain unchanged. No merge,
 workflow adoption, provider call, deployment or protected activation follows
 from publication of this helper correction.
+
+## Subscription worker measurement
+
+The existing result artifact includes `review-coverage.json` with schema
+`automation.review-coverage/v1`. It identifies the repository, PR, full base
+and head SHAs and controller run and attempt. Read it from the trusted worker
+run for that request. Compare all six coordinates when joining records and
+deduplicate repeated downloads by those coordinates. A changed base alone is
+a different revision. An older worker may have no coverage file. Record that
+as unavailable. Inference usage and a successful Actions job cannot supply it.
+
+A completed review needs at least one selected role, validated candidate
+artifacts for every selected role and a completed Judge verdict. The report
+lists known missing roles, or null when the worker has no usable role
+selection — classification never established a selection, or a later
+specialist-stage failure left the worker without a completed assessment.
+It starts incomplete before model work so interruption leaves an
+honest checkpoint when Actions retains the artifact. Absence of an artifact is
+also unknown. An empty diff is not applicable. The Actions summary and report
+are advisory. Native publication, repair, required checks and both merge paths
+use their existing contracts. Consumers adopt this output by updating both
+pack pins through their normal release process.
