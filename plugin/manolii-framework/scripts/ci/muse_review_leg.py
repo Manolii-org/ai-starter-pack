@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""muse_review_leg.py — Muse Code PR review as an auto-merge reviewer leg.
+
+The trusted Muse review worker (`scripts/ci/muse_review_worker.py`, run by the
+default-branch `Muse Trusted Review Worker` workflow) posts ONE formal PR review
+per head commit as `github-actions[bot]`:
+
+  * `event=COMMENT` with a `clean` publication when Muse found nothing blocking;
+  * `event=REQUEST_CHANGES` with a `blocking` publication otherwise.
+
+This module turns the PR's reviews into a verdict for one exact head SHA:
+
+  block    — a trusted Muse review on the head requests changes or publishes a
+             blocking verdict (a veto; always honoured, even beside malformed
+             evidence)
+  satisfy  — a trusted, well-formed clean Muse review on the head
+  none     — no usable Muse evidence; the gate keeps its other legs
+
+A Muse verdict is its own leg. It never uses or imitates a Codex or CodeRabbit
+marker, phrase or identity, and those reviewers' evidence never satisfies it.
+
+Trust is author identity + exact head + a typed publication line written by the
+publisher (never by the model), not prose alone:
+
+  <!-- muse-pr-review:v1 -->
+  <!-- muse-pr-review-publication-v1 {"complete":true,"findings":0,"head":"<sha>",
+       "model":"<model>","result":"<sha256>","verdict":"clean"} -->
+
+and, for a clean verdict, a line that OPENS with CLEAN_PHRASE (model text is
+rendered on single list lines, so it cannot supply that line).
+
+Reads the PR reviews JSON array (`GET /pulls/{n}/reviews`) on stdin and prints
+exactly one verdict. Malformed input -> `none`. Exit 0 always.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+
+MARKER = "<!-- muse-pr-review:v1 -->"
+PUBLICATION_PREFIX = "<!-- muse-pr-review-publication-v1 "
+CLEAN_PHRASE = "Muse Code found no blocking issues on this commit."
+AUTHOR = "github-actions[bot]"
+AUTHOR_ID = 41898282
+VERDICTS = ("clean", "blocking")
+_PUBLICATION_KEYS = {"complete", "findings", "head", "model", "result", "verdict"}
+_SHA = re.compile(r"[0-9a-f]{40}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_PUBLICATION = re.compile(r"^<!-- muse-pr-review-publication-v1 (\{[^\n]*\}) -->$", re.MULTILINE)
+
+
+def _valid_fields(data: dict) -> bool:
+    checks = (
+        data["complete"] is True,
+        data["verdict"] in VERDICTS,
+        isinstance(data["head"], str) and bool(_SHA.fullmatch(data["head"])),
+        isinstance(data["result"], str) and bool(_DIGEST.fullmatch(data["result"])),
+        isinstance(data["model"], str) and bool(data["model"]),
+        type(data["findings"]) is int and data["findings"] >= 0,
+    )
+    return all(checks)
+
+
+def publication(body: str) -> dict | None:
+    """The single typed publication line, or None when absent/ambiguous/malformed."""
+    if not isinstance(body, str) or body.count(PUBLICATION_PREFIX) != 1:
+        return None
+    lines = _PUBLICATION.findall(body)
+    if len(lines) != 1:
+        return None
+    try:
+        data = json.loads(lines[0])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or set(data) != _PUBLICATION_KEYS or not _valid_fields(data):
+        return None
+    return data
+
+
+def _has_clean_line(body: str) -> bool:
+    return any(line.strip() == CLEAN_PHRASE for line in body.splitlines())
+
+
+def _trusted(review: dict) -> bool:
+    user = review.get("user")
+    return (isinstance(user, dict) and user.get("login") == AUTHOR and user.get("type") == "Bot"
+            and type(user.get("id")) is int and user["id"] == AUTHOR_ID)
+
+
+def _is_candidate(review, head_sha: str) -> bool:
+    if not isinstance(review, dict):
+        return False
+    body = review.get("body")
+    return (review.get("commit_id") == head_sha and isinstance(body, str) and MARKER in body
+            and _trusted(review))  # Another identity can neither satisfy nor veto this leg.
+
+
+def _candidates(reviews: list, head_sha: str) -> list | None:
+    """Trusted Muse reviews on the head, de-duplicated; None on conflicting ids."""
+    found, seen = [], {}
+    for review in reviews:
+        if not _is_candidate(review, head_sha):
+            continue
+        rid = review.get("id")
+        if type(rid) is not int or rid <= 0 or (rid in seen and seen[rid] != review):
+            return None
+        if rid not in seen:
+            seen[rid] = review
+            found.append(review)
+    return found
+
+
+def _blocks(review: dict) -> bool:
+    data = publication(review["body"])
+    return review.get("state") == "CHANGES_REQUESTED" or bool(data and data["verdict"] == "blocking")
+
+
+def _clean(review: dict, head_sha: str) -> bool:
+    data = publication(review["body"])
+    return bool(review.get("state") in ("COMMENTED", "APPROVED") and data and data["head"] == head_sha
+                and data["verdict"] == "clean" and _has_clean_line(review["body"]))
+
+
+def muse_verdict(reviews, head_sha: str) -> str:
+    """Classify the PR's reviews for one exact head; see the module docstring."""
+    if not isinstance(reviews, list) or not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+        return "none"
+    candidates = _candidates(reviews, head_sha)
+    if candidates is None:
+        return "none"
+    if any(_blocks(review) for review in candidates):
+        return "block"  # A veto wins over any clean review on the same head.
+    return "satisfy" if any(_clean(review, head_sha) for review in candidates) else "none"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--head-sha", required=True)
+    args = parser.parse_args(argv)
+    try:
+        reviews = json.load(sys.stdin)
+    except (ValueError, RecursionError):
+        reviews = None
+    print(muse_verdict(reviews, args.head_sha))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
