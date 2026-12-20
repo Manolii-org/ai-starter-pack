@@ -919,33 +919,17 @@ def test_independence_hold_failure_persists_a_failed_result(harness, monkeypatch
     assert events == []
 
 
-def test_independence_rejects_an_invalid_provider_order_at_runtime(harness, monkeypatch):
+@pytest.mark.parametrize("bad", [["codex", "codex"], [], [{}], [["codex"]], [None]])
+def test_invalid_provider_order_is_a_failed_result_at_runtime(harness, monkeypatch, bad):
+    """An invalid review_providers order reaches execute() as a failed result,
+    including non-hashable elements that would crash set() in valid_order."""
     run, events, _, _ = harness
     monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
-
-    class Commit:
-        def json(self, route):
-            return {"commit": {"message": "X-Originating-Agent: codex"}}
+    _commit_message(monkeypatch, "X-Originating-Agent: codex")
+    original = worker.independence_hold
     monkeypatch.setattr(worker, "independence_hold",
-                        lambda g, t, c, m: worker.independence_hold(Commit(), t, c, m))
-    result, _ = run(pr_meta=None)
-    assert result["state"] == "failed" and result["reason"] == "controller_policy_invalid"
+                        lambda g, t, c, m: original(g, t, {**c, "review_providers": bad}, m))
+    result, rows = run(pr_meta=None)
+    assert result == {"state": "failed", "reason": "controller_policy_invalid"} and rows == []
     assert events == []
 
-
-def test_independence_rejects_non_string_order_elements_covered_at_runtime(harness, monkeypatch):
-    """[{}] and [["codex"]] must surface as controller_policy_invalid via the
-    runtime catch, not crash set() in valid_order."""
-    run, _, _, _ = harness
-    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
-
-    class Commit:
-        def json(self, route):
-            return {"commit": {"message": "X-Originating-Agent: codex"}}
-    for bad in ([{}], [["codex"]]):
-        assert worker.valid_order(bad) is False
-        monkeypatch.setattr(worker, "independence_hold",
-                            lambda g, t, c, m, _bad=bad: worker.independence_hold(
-                                Commit(), t, {"review_providers": _bad}, m))
-        result, _ = run(pr_meta=None)
-        assert result["state"] == "failed" and result["reason"] == "controller_policy_invalid"
