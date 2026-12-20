@@ -101,7 +101,8 @@ class GitHub:
                      "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28"},
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
+        # Fixed `https://api.github.com` prefix joined with SAFE_SLUG-checked repository; no caller-chosen scheme or host.
+        with urllib.request.urlopen(request, timeout=30) as response:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
             raw = response.read()
             return json.loads(raw) if raw else {}
 
