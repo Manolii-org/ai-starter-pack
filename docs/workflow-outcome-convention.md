@@ -70,6 +70,7 @@ outcome reporters can tell the two apart:
 | Reusable | `activation` values | Inert when | Opt-in failure |
 |---|---|---|---|
 | `coverage-ratchet-reusable` | `active`, `inert` | no committed baseline (`baseline_path`) | `fail_on_inert` or `require_baseline` |
+| `complexity-advisory-reusable` | `active`, `inert` | the event is not a `pull_request`, Lizard cannot be installed, or there is no merge base with the base branch | none: warn-only by design, it never fails |
 | `e2e-playwright-reusable` | `active`, `inert`, `unknown` | Playwright executed no test (all skipped, or none found); `unknown` when no reporter summary is readable | `fail_on_inert` |
 | `pr-autofix-loop-reusable` | `active`, `skipped` | never: missing credentials and an agent step that produced no execution already fail the job | none |
 | `secret-scan-reusable` | `npm_audit_activation` and `pip_audit_activation`, each `active`, `inert` | per audit: no root `package-lock.json` (npm), or no `requirements*.txt` / `uv.lock` (pip; a bare `pyproject.toml` still runs a fallback audit of the runner's own packages, so it reports `inert`). The workflow is INERT for dependencies only when both are; Gitleaks always runs | `fail_on_inert` fails the `Dependency Vulnerability Audit` job when neither audit can run |

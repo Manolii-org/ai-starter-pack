@@ -214,6 +214,12 @@ _exclude:
   # Pack-only: consumers call these reusables by pinned SHA, never a local copy.
   - .github/workflows/codex-automation-request-reusable.yml
   - .github/workflows/codex-automation-worker-reusable.yml
+  # Pack-only: the complexity advisory reusable checks out its script and
+  # pinned requirements from the pack at pack_ref, never a caller copy.
+  - .github/workflows/complexity-advisory-reusable.yml
+  - scripts/ci/complexity_advisory.py
+  - config/complexity-advisory-requirements.txt
+  - tests/test_complexity_advisory.py
   # The pack's own leaf context manifest (master context governance); a rendered
   # instance must author its own, never inherit the template's identity.
   - /.ai/repo-context.yaml

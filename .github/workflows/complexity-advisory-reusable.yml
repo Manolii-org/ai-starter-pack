@@ -1,0 +1,211 @@
+name: Complexity Advisory (Reusable)
+# Reusable workflow_call form. Caller owns `on:`; call it from a pull_request
+# job. Cite: .github/workflows/REUSABLE-WORKFLOWS.md
+#
+# WARN-ONLY. Measures the cyclomatic complexity (Lizard CCN) of every function
+# in the files a pull request adds or modifies, on the head version and on the
+# merge-base version, then reports functions the change made worse: new at
+# >= ccn_threshold, increased and now >= ccn_threshold, or crossed into the
+# >= 25 / >= 50 band. Findings go to the job summary and to `::warning::`
+# annotations. The job never fails: a tool error is reported as a warning.
+# There is deliberately no enforce mode.
+#
+#   - not a pull_request event -> INERT: warns `complexity-advisory INERT`,
+#     sets output activation=inert and exits 0 (no checkout, no measurement).
+#   - lizard missing, or no merge base with the base branch -> INERT too, with
+#     the reason in the warning and the job summary.
+#   - otherwise activation=active and `findings` holds the number reported.
+#     (docs/workflow-outcome-convention.md § Activation contract)
+#
+# Needs no repository or organisation credentials. Fork-safe: it runs only on
+# `pull_request` (never `pull_request_target`), reads with a `contents: read`
+# token, never executes source from the pull request (Lizard only parses it)
+# and escapes every path and function name before it reaches a workflow
+# command or Markdown.
+#
+# Check name: the called job id is `advisory` with no `name:`, so the check is
+# `<caller job name, or its id when unnamed> / advisory` (e.g.
+# `complexity / advisory`). It can never fail, so do not bind it as required.
+#
+# Caller example (pin by full SHA with a version trailer; keep pack_ref equal
+# to the same SHA so the script matches the workflow you pinned):
+#
+#   complexity:
+#     if: github.event_name == 'pull_request'
+#     uses: Manolii-org/ai-starter-pack/.github/workflows/complexity-advisory-reusable.yml@<sha> # vX.Y.Z
+#     with:
+#       pack_ref: <sha> # vX.Y.Z
+#       paths_ignore: |
+#         **/*.test.ts
+#         tests/**
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+        description: Runner label. ubuntu-slim is enough (git and pure Python, no docker or sudo).
+      python_version:
+        type: string
+        required: false
+        default: '3.12'
+        description: Python version for setup-python (runs the advisory script and Lizard).
+      extensions:
+        type: string
+        required: false
+        default: 'py,ts,tsx,js,jsx'
+        description: Comma-separated file extensions to measure (no dots). Others are ignored.
+      paths_ignore:
+        type: string
+        required: false
+        default: ''
+        description: Newline- or comma-separated globs of changed files to skip (`*` also matches `/`, so `tests/**` skips the whole tree).
+      ccn_threshold:
+        type: number
+        required: false
+        default: 10
+        description: Report new functions and increases at or above this CCN. The >= 25 and >= 50 band crossings are always reported.
+      max_annotations:
+        type: number
+        required: false
+        default: 50
+        description: Cap on `::warning::` annotations (hard maximum 50). The job summary lists up to 100 findings.
+      pack_ref:
+        type: string
+        required: false
+        default: ''
+        description: Override the pack revision providing the script. Default is this reusable workflow's own pinned commit (job.workflow_sha); pass the same SHA as your uses pin.
+    outputs:
+      activation:
+        description: >-
+          active when the changed files were measured; inert when the event is
+          not a pull_request, lizard is missing or the merge base cannot be
+          found. Empty if the job stopped before deciding.
+        value: ${{ jobs.advisory.outputs.activation }}
+      findings:
+        description: Number of functions reported (0 when inert).
+        value: ${{ jobs.advisory.outputs.findings }}
+
+permissions:
+  contents: read
+
+jobs:
+  # No `name:` — a caller binding `jobs.complexity` reports `complexity / advisory`.
+  advisory:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      activation: ${{ steps.measure.outputs.activation || steps.gate.outputs.activation }}
+      findings: ${{ steps.measure.outputs.findings || '0' }}
+    steps:
+      - name: Event gate
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run=false" >> "$GITHUB_OUTPUT"
+          echo "activation=inert" >> "$GITHUB_OUTPUT"
+          echo "::warning::complexity-advisory INERT: event '$EVENT_NAME' is not a pull_request; nothing was measured"
+          {
+            echo "## Complexity advisory (warn-only)"
+            echo
+            echo "INERT: the event is \`$EVENT_NAME\`, not a pull_request; nothing was measured."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve pack revision
+        if: steps.gate.outputs.run == 'true'
+        id: pack
+        shell: bash
+        env:
+          PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
+        run: |
+          # job.workflow_sha is the commit of the workflow file that defines
+          # this job (the caller's pinned pack commit). If it ever resolved
+          # empty, checkout would fall back to the pack's default branch, so
+          # refuse to measure instead of running mutable code.
+          if ! printf '%s' "$PACK_REF" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::warning::complexity-advisory INERT: could not resolve this workflow's pack commit; pass pack_ref: <40-char commit SHA>"
+            echo "ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ref=$PACK_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pull request (full history for the merge base)
+        if: steps.gate.outputs.run == 'true'
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Checkout advisory script (this workflow's own revision)
+        if: steps.gate.outputs.run == 'true' && steps.pack.outputs.ref != ''
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: Manolii-org/ai-starter-pack
+          ref: ${{ steps.pack.outputs.ref }}
+          path: .complexity-advisory-pack
+          sparse-checkout: |
+            scripts/ci/complexity_advisory.py
+            config/complexity-advisory-requirements.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Python
+        if: steps.gate.outputs.run == 'true'
+        continue-on-error: true
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install Lizard (hash-pinned)
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          # Lizard 1.26.1 and its two pure-Python dependencies, by hash. A failed
+          # install is reported by the measure step as INERT; it never fails the job.
+          # -I: keep the pull request's working directory off sys.path, so source
+          # from the pull request can never be imported by this tooling.
+          python3 -I -m pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r .complexity-advisory-pack/config/complexity-advisory-requirements.txt \
+            || echo "::warning::complexity-advisory: could not install lizard==1.26.1"
+
+      - name: Measure complexity
+        if: steps.gate.outputs.run == 'true'
+        id: measure
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXTENSIONS: ${{ inputs.extensions }}
+          PATHS_IGNORE: ${{ inputs.paths_ignore }}
+          CCN_THRESHOLD: ${{ inputs.ccn_threshold }}
+          MAX_ANNOTATIONS: ${{ inputs.max_annotations }}
+        run: |
+          rc=0
+          python3 -I .complexity-advisory-pack/scripts/ci/complexity_advisory.py \
+            --base-ref="origin/$BASE_REF" \
+            --base-sha="$BASE_SHA" \
+            --head=HEAD \
+            --extensions="$EXTENSIONS" \
+            --paths-ignore="$PATHS_IGNORE" \
+            --ccn-threshold="$CCN_THRESHOLD" \
+            --max-annotations="$MAX_ANNOTATIONS" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "activation=inert" >> "$GITHUB_OUTPUT"
+            echo "findings=0" >> "$GITHUB_OUTPUT"
+            echo "::warning::complexity-advisory INERT: the advisory script could not run (exit $rc); nothing was measured"
+          fi
+          exit 0

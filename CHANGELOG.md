@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `complexity-advisory-reusable.yml`: a warn-only pull-request advisory that compares per-function Lizard CCN on the head and merge-base versions of changed files and reports new functions at or above `ccn_threshold`, increases at or above it, and crossings into the >= 25 / >= 50 bands, in the job summary and as capped `::warning::` annotations. No secrets, `contents: read`, `pull_request` only (other events report `activation=inert`), never fails, no enforce mode. Ships `scripts/ci/complexity_advisory.py` and a hash-pinned `config/complexity-advisory-requirements.txt` (`lizard==1.26.1`). Additive: new inputs `extensions`, `paths_ignore`, `ccn_threshold`, `max_annotations`, `python_version`, `runs_on`, `pack_ref`; outputs `activation`, `findings`.
 - Jev judge shadow: default pin `jev-1.16.0` (first TypeSafe LTS release; `jev-1.14.0` and `jev-1.13.0` stay selectable) and TypeSafe's US-only host `api.us.typesafe.ai`, ahead of the global host's EU/APAC processing from 2027-01-16.
 - Add opt-in agent-assisted CI contracts for durable delivery, atomic spend admission, exact push qualification, and advisory proposals. Include synthetic restart and replay conformance checks.
 
