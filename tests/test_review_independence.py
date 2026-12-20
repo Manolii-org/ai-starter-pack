@@ -29,6 +29,11 @@ def test_trailers_must_be_whole_lines():
     assert ri.authoring_provider("see `X-Originating-Agent: codex` in the docs") is None
 
 
+def test_trailers_with_crlf_line_endings_are_recognised():
+    assert ri.authoring_provider("X-Originating-Agent: codex\r\n") == "codex"
+    assert ri.authoring_provider("X-Authoring-Provider: muse_code\r\n\r\nbody") == "muse_code"
+
+
 def test_explicit_trailer_wins_over_origin_and_last_value_wins():
     body = "X-Originating-Agent: codex\nX-Authoring-Provider: claude\nX-Authoring-Provider: muse_code"
     assert ri.authoring_provider(body) == "muse_code"
@@ -57,6 +62,7 @@ def test_hold_only_when_this_lane_would_review_its_own_change():
 @pytest.mark.parametrize(("order", "ok"), [
     (["codex"], True), (["muse_code", "codex"], True),
     ([], False), (["codex", "codex"], False), (["Codex"], False), ("codex", False), ([1], False),
+    ([{}], False), ([["codex"]], False), ([None], False),
 ])
 def test_valid_order(order, ok):
     assert ri.valid_order(order) is ok

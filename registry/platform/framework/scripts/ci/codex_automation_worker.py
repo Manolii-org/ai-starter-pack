@@ -478,7 +478,14 @@ def early_hold(github, target, config, pr_meta):
     """Holds decided before consent, custody or any model work."""
     held = demand_hold(github, target, config)
     if held is None and independence.enabled():
-        held = independence_hold(github, target, config, pr_meta)
+        try:
+            held = independence_hold(github, target, config, pr_meta)
+        except Incomplete as exc:
+            # Failed lookup (rate limit, 5xx, oversized) or invalid policy must
+            # still produce a result via `result.json` so release can fence it
+            # and the next attempt is free to retry. Distinct from the advisory
+            # `held` reason so the hold is not overloaded.
+            held = {"state": "failed", "reason": str(exc)[:200] or "independence_check_failed"}
     return held
 
 
