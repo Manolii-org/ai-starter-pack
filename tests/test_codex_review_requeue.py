@@ -136,7 +136,7 @@ def test_scan_reads_only_authenticated_receipts_for_the_current_head(monkeypatch
     }.items():
         monkeypatch.setenv(name, value)
     github = fx.FakeGitHub()
-    github.data["/pulls?state=open&per_page=100"] = [{**fx.PR, "labels": []}]
+    github.data["/pulls?state=open"] = [{**fx.PR, "labels": []}]
     refused = fx.worker.receipt_for(
         fx.TARGET, "blocked_quota", "profile_capacity_exhausted",
         "sha256:" + "d" * 64, provider_invocation_started=started,

@@ -122,7 +122,7 @@ def _authenticated(github, worker, artifact, name, pr, lane, repository, workflo
 def scan(github, worker):
     repository = github.json("")
     workflow = github.json("/actions/workflows/codex-review-worker.yml")
-    pulls = github.pages("/pulls?state=open&per_page=100")[:MAX_PULLS]
+    pulls = github.pages("/pulls?state=open")[:MAX_PULLS]
     decisions = []
     for pr in pulls:
         for lane in LANES:
