@@ -428,3 +428,27 @@ def test_unreadable_or_colliding_workflow_copies_hold(sandbox, monkeypatch, tmp_
     monkeypatch.setattr(guest.subprocess, "run", failing_show)
     with pytest.raises(guest.GuestHold, match="candidate_workflow_unreadable"):
         guest._workflow_heads({"base_sha": base, "head_sha": head}, tmp_path / "wk2")
+
+
+class _Completed:
+    def __init__(self, stderr):
+        self.returncode, self.stderr = 1, stderr.encode()
+
+
+@pytest.mark.parametrize(
+    "stderr,reason",
+    [
+        ("[classifier] required classification failed (reason=subscription_text_input_exhausted) — failing closed\n",
+         "subscription_text_input_exhausted"),
+        ("[classifier] required classification failed (reason=unsafe_review_input) — failing closed\n",
+         "stage_failed:run-pr-classifier.py"),
+    ],
+)
+def test_classifier_overflow_keeps_its_specific_reason(monkeypatch, stderr, reason):
+    monkeypatch.setattr(guest, "_remaining", lambda: 60)
+    monkeypatch.setattr(guest, "_stage_env", lambda value: {})
+    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: _Completed(stderr))
+    with pytest.raises(guest.GuestHold) as held:
+        guest._run("run-pr-classifier.py", [], {}, Path("."))
+    assert held.value.args[0] == reason
+    assert "reason=" in held.value.detail
