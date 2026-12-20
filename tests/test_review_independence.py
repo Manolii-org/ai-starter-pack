@@ -1,0 +1,71 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+import review_independence as ri
+
+
+@pytest.mark.parametrize(("texts", "expected"), [
+    (("body\n\nX-Originating-Agent: codex\n",), "codex"),
+    (("X-Originating-Agent: claude-web",), "claude"),
+    (("X-Originating-Agent: cursor-cloud",), "cursor"),
+    (("X-Originating-Agent: managed-cli",), ri.UNKNOWN),
+    (("X-Originating-Agent: something-new",), ri.UNKNOWN),
+    (("X-Originating-Agent: managed-cli", "msg\n\nX-Authoring-Provider: muse_code"), "muse_code"),
+    (("X-Authoring-Provider: Muse-Code",), "muse_code"),
+    (("X-Originating-Agent: human",), None),
+    (("X-Originating-Agent: renovate",), None),
+    (("plain human description", None), None),
+    ((None, 42), None),
+])
+def test_authoring_provider(texts, expected):
+    assert ri.authoring_provider(*texts) == expected
+
+
+def test_trailers_must_be_whole_lines():
+    assert ri.authoring_provider("see `X-Originating-Agent: codex` in the docs") is None
+
+
+def test_explicit_trailer_wins_over_origin_and_last_value_wins():
+    body = "X-Originating-Agent: codex\nX-Authoring-Provider: claude\nX-Authoring-Provider: muse_code"
+    assert ri.authoring_provider(body) == "muse_code"
+
+
+@pytest.mark.parametrize(("author", "order", "expected"), [
+    ("codex", ["codex"], []),
+    ("muse_code", ["codex"], ["codex"]),
+    ("codex", ["muse_code", "codex"], ["muse_code"]),
+    (ri.UNKNOWN, ["codex", "muse_code"], []),
+    (None, ["codex"], ["codex"]),
+])
+def test_reviewers_exclude_the_author(author, order, expected):
+    assert ri.reviewers(order, author) == expected
+
+
+def test_hold_only_when_this_lane_would_review_its_own_change():
+    assert ri.hold(["codex"], "X-Originating-Agent: claude-web") is None
+    assert ri.hold(["codex"], "no trailers") is None
+    assert ri.hold(["codex"], "X-Originating-Agent: codex") == {
+        "state": "held", "reason": ri.REASON, "authoring_provider": "codex"}
+    # Unknown author: treated as possibly the reviewer.
+    assert ri.hold(["codex"], "X-Originating-Agent: managed-cli")["authoring_provider"] == ri.UNKNOWN
+
+
+@pytest.mark.parametrize(("order", "ok"), [
+    (["codex"], True), (["muse_code", "codex"], True),
+    ([], False), (["codex", "codex"], False), (["Codex"], False), ("codex", False), ([1], False),
+])
+def test_valid_order(order, ok):
+    assert ri.valid_order(order) is ok
+
+
+def test_enabled_only_for_exact_true(monkeypatch):
+    monkeypatch.delenv("REVIEW_PROVIDER_FAILOVER_ENABLED", raising=False)
+    assert ri.enabled() is False
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "1")
+    assert ri.enabled() is False
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    assert ri.enabled() is True

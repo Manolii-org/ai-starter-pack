@@ -244,7 +244,7 @@ def test_preferred_account_is_used_without_reading_backup(two_accounts):
     value, _, reads, probes = two_accounts
     with hosted.session(hosted.select(REPO, "assessment", value), REPO, "assessment") as (auth, _):
         assert auth["tokens"]["account_id"] == ACCOUNT
-    assert hosted.account_selection() == {"slot": "primary"}
+    assert hosted.account_selection() == {"slot": "primary", "account_sha256": ACCOUNT_SHA}
     assert reads == [value["credential"]["secret"]]
     assert probes == [ACCOUNT]
 
@@ -266,7 +266,7 @@ def test_backup_stays_selected_across_the_assessment_and_judge(two_accounts, mon
             assert auth["tokens"]["account_id"] == BACKUP_ACCOUNT
             assert not auth["tokens"]["refresh_token"]
     assert probes == [ACCOUNT, BACKUP_ACCOUNT, BACKUP_ACCOUNT]
-    assert hosted.account_selection() == {"slot": "backup", "primary_reason": reason}
+    assert hosted.account_selection() == {"slot": "backup", "primary_reason": reason, "account_sha256": BACKUP_SHA}
 
 
 def test_credential_mismatch_does_not_activate_backup(two_accounts):
@@ -346,7 +346,8 @@ def test_revoked_backup_does_not_interrupt_primary(two_accounts):
     value["backup"]["consent"]["revoked"] = True
     with hosted.session(hosted.select(REPO, "assessment", value), REPO, "assessment"):
         pass
-    assert hosted.account_selection() == {"slot": "primary", "backup_unavailable": "profile_consent_unavailable"}
+    assert hosted.account_selection() == {"slot": "primary", "backup_unavailable": "profile_consent_unavailable",
+                                         "account_sha256": ACCOUNT_SHA}
     assert reads == [value["credential"]["secret"]] and probes == [ACCOUNT]
 
 

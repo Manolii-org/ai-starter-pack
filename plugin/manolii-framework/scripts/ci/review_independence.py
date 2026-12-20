@@ -1,0 +1,94 @@
+"""Reviewer independence for the subscription automation review lane.
+
+A provider must never be the sole reviewer of a pull request it authored.
+This lane reviews with the Codex subscription, so a Codex-authored change is
+held with reason ``review_independence_wait`` and left to the independent
+legs (native review bots, CodeRabbit, a human). The hold is advisory: the
+lane never fails a check.
+
+Authorship comes from the pull request body and head commit message, both
+untrusted data used only for this decision:
+
+* ``X-Authoring-Provider: <provider>`` (explicit, wins), else
+* ``X-Originating-Agent: <agent>`` mapped to its provider. An agent whose
+  provider cannot be named (for example ``managed-cli``, which runs either
+  subscription) is ``unknown`` and treated as possibly the reviewer.
+
+No signal, or a human/dependency-bot origin, is a human change and is
+reviewed as before. A forged trailer can only withhold this advisory review;
+the independent legs still gate merge.
+
+Off unless the caller passes ``REVIEW_PROVIDER_FAILOVER_ENABLED=true``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+
+REASON = "review_independence_wait"
+REVIEWER = "codex"
+DEFAULT_ORDER = ("codex",)
+UNKNOWN = "unknown"
+PROVIDER = re.compile(r"[a-z0-9_]{1,32}")
+_EXPLICIT = re.compile(r"^X-Authoring-Provider:[ \t]*([A-Za-z0-9_-]{1,32})[ \t]*$", re.MULTILINE)
+_ORIGIN = re.compile(r"^X-Originating-Agent:[ \t]*([A-Za-z0-9_.-]{1,40})[ \t]*$", re.MULTILINE)
+HUMAN_ORIGINS = frozenset({"human", "renovate", "dependabot"})
+ORIGIN_PROVIDER = {
+    "codex": "codex",
+    "claude-cli": "claude",
+    "claude-web": "claude",
+    "claude-routine": "claude",
+    "sonnet-sdk": "claude",
+    "cursor": "cursor",
+    "cursor-cloud": "cursor",
+    "devin": "devin",
+    "muse": "muse_code",
+    "muse-code": "muse_code",
+    "muse_code": "muse_code",
+}
+
+
+def enabled() -> bool:
+    return os.environ.get("REVIEW_PROVIDER_FAILOVER_ENABLED") == "true"
+
+
+def _last(pattern: re.Pattern, texts: tuple) -> str | None:
+    found = None
+    for text in texts:
+        if isinstance(text, str):
+            for match in pattern.finditer(text):
+                found = match.group(1).lower()
+    return found
+
+
+def authoring_provider(*texts: object) -> str | None:
+    """The authoring provider, ``unknown`` for an unattributable agent, or None for a human."""
+    explicit = _last(_EXPLICIT, texts)
+    if explicit is not None:
+        explicit = explicit.replace("-", "_")
+        return explicit if PROVIDER.fullmatch(explicit) else UNKNOWN
+    origin = _last(_ORIGIN, texts)
+    if origin is None or origin in HUMAN_ORIGINS:
+        return None
+    return ORIGIN_PROVIDER.get(origin, UNKNOWN)
+
+
+def reviewers(order, author: str | None) -> list[str]:
+    """Review providers in order, without the author (none when the author is unknown)."""
+    if author == UNKNOWN:
+        return []
+    return [provider for provider in order if provider != author]
+
+
+def valid_order(order: object) -> bool:
+    return (isinstance(order, list) and bool(order) and len(order) == len(set(order))
+            and all(isinstance(p, str) and PROVIDER.fullmatch(p) for p in order))
+
+
+def hold(order, *texts: object) -> dict | None:
+    """None when this lane may review; otherwise the held result to return."""
+    author = authoring_provider(*texts)
+    if author is None or REVIEWER in reviewers(order, author):
+        return None
+    return {"state": "held", "reason": REASON, "authoring_provider": author}

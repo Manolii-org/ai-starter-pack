@@ -854,3 +854,40 @@ def test_a_held_claim_is_not_recorded(harness, monkeypatch):
     monkeypatch.setattr(worker.custody, "claim", hold)
     result, _ = run()
     assert result["state"] == "held" and worker._claimed() == []
+
+
+def _commit_message(monkeypatch, message):
+    calls = []
+
+    def json_(self, route, *args, **kwargs):
+        calls.append(route)
+        assert route == f"/commits/{TARGET['head_sha']}"
+        return {"commit": {"message": message}}
+
+    monkeypatch.setattr(FakeGitHub, "json", json_, raising=False)
+    return calls
+
+
+def test_independence_holds_a_codex_authored_change_before_consent(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Originating-Agent: codex")
+    result, rows = run(pr_meta={"title": "t", "body": "plain"})
+    assert result == {"state": "held", "reason": "review_independence_wait", "authoring_provider": "codex"}
+    assert events == [] and rows == []
+
+
+def test_independence_reviews_another_providers_change(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Authoring-Provider: muse_code")
+    result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: managed-cli"})
+    assert result["state"] == "completed"
+
+
+def test_independence_is_off_by_default(harness, monkeypatch):
+    run, _, _, _ = harness
+    monkeypatch.delenv("REVIEW_PROVIDER_FAILOVER_ENABLED", raising=False)
+    calls = _commit_message(monkeypatch, "X-Originating-Agent: codex")
+    result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: codex"})
+    assert result["state"] == "completed" and calls == []

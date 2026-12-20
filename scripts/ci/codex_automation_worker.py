@@ -38,6 +38,7 @@ import codex_automation_hosted as hosted
 import codex_automation_receipts as receipts
 import codex_automation_request as requests_
 import codex_review_profiles as profiles
+import review_independence as independence
 from codex_review_broker import BrokerError, Subscription, serve
 from codex_review_worker import GitHub, Incomplete, docker, git_input
 
@@ -85,7 +86,8 @@ def policy():
             or type(value.get("max_autofix_rounds", 1)) is not int
             or not 1 <= value.get("max_autofix_rounds", 1) <= 4
             or any(type(value.get(k)) is not int or not 0 < value[k] <= limit
-                   for k, limit in (("max_requests", 64), ("max_seconds", 1800)))):
+                   for k, limit in (("max_requests", 64), ("max_seconds", 1800)))
+            or not independence.valid_order(value.get("review_providers", list(independence.DEFAULT_ORDER)))):
         raise Incomplete("controller_policy_invalid")
     return value
 
@@ -331,6 +333,14 @@ def write_pr_meta(directory, meta):
     return path
 
 
+def independence_hold(github, target, config, pr_meta):
+    """Held result when this lane's provider authored the change (advisory)."""
+    commit = github.json(f"/commits/{target['head_sha']}")
+    message = ((commit or {}).get("commit") or {}).get("message") if isinstance(commit, dict) else None
+    order = config.get("review_providers", list(independence.DEFAULT_ORDER))
+    return independence.hold(order, (pr_meta or {}).get("body"), message)
+
+
 def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, guest=run_guest,
             session=None, image_builder=build_image, source_loader=git_input,
             pr_meta=None, deadline=None, checkpoint=None):
@@ -339,6 +349,10 @@ def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, gue
     if session is None:
         session = hosted.session if hosted.enabled() else profiles.automation_session
     rows = []
+    if independence.enabled():
+        held = independence_hold(github, target, config, pr_meta)
+        if held:
+            return held, rows
     try:
         assignments = consent(target, ("assessment", "judge"))
     except profiles.ProfileError as exc:
