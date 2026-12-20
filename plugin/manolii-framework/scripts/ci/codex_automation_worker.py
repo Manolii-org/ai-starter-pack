@@ -56,6 +56,15 @@ MD_UNSAFE = re.compile(r"([\\`*_\[\]()<>#|~!])")
 STATES = frozenset({"completed", "held", "blocked_credentials", "blocked_quota", "failed"})
 MAX_PR_TITLE_BYTES = 1024
 MAX_PR_BODY_BYTES = 64 * 1024
+# Demand shaping (opt-in `skip_paths`): fixed reason, never PR-derived text.
+DEMAND_SKIPPED_PATHS = "demand_skipped_paths"
+MAX_SKIP_GLOBS = 32
+MAX_GLOB_CHARS = 200
+MAX_PATH_CHARS = 1024
+# GitHub lists at most 3000 files for a pull request; a listing that reaches
+# the cap cannot be told apart from a truncated one and never authorises a skip.
+MAX_LISTED_FILES = 3000
+FILES_PAGE_SIZE = 100
 
 
 def _policy_path():
@@ -71,6 +80,13 @@ def _policy_path():
 
 
 def policy():
+    """Controller policy: a pure local read (no network), validated before admission."""
+    value = _policy_document()
+    _demand_policy(value)
+    return value
+
+
+def _policy_document():
     value = json.loads(_policy_path().read_text(encoding="utf-8"))
     roster = value.get("roster")
     if (value.get("schema") != "codex-automation-worker/v1"
@@ -343,6 +359,129 @@ def independence_hold(github, target, config, pr_meta):
     return independence.hold(order, (pr_meta or {}).get("body"), message)
 
 
+def _valid_glob(glob):
+    return isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS and not any(c in glob for c in "\x00\n\r")
+
+
+def _demand_policy(value):
+    """Validated opt-in demand-shaping keys (pure; called from ``policy()``).
+
+    ``skip_paths``: optional list of at most 32 glob strings; absent or empty
+    is off. Returns the globs as a tuple."""
+    globs = value.get("skip_paths", [])
+    if not isinstance(globs, list) or len(globs) > MAX_SKIP_GLOBS or any(not _valid_glob(g) for g in globs):
+        raise Incomplete("controller_policy_invalid")
+    return tuple(globs)
+
+
+def _segment_match(pattern, text):
+    """``*`` and ``?`` within one path segment; iterative, no regex backtracking
+    (the matched names are attacker-chosen)."""
+    p = t = 0
+    star = mark = -1
+    while t < len(text):
+        if p < len(pattern) and pattern[p] == "*":
+            star, mark = p, t
+            p += 1
+        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == text[t]):
+            p += 1
+            t += 1
+        elif star >= 0:
+            mark += 1
+            t, p = mark, star + 1
+        else:
+            return False
+    return not pattern[p:].strip("*")
+
+
+def _advance(segment, last, reach, parts):
+    """``reach[j]``: the pattern so far matches the first ``j`` path segments.
+    ``**`` is zero or more segments, but at least one when it ends the glob
+    (``docs/**`` is the tree below ``docs``, not a file named ``docs``)."""
+    if segment != "**":
+        return [False] + [reach[j - 1] and _segment_match(segment, parts[j - 1]) for j in range(1, len(parts) + 1)]
+    out, seen = [], False
+    for ok in reach:
+        before, seen = seen, seen or ok
+        out.append(before if last else seen)
+    return out
+
+
+def glob_matches(glob, path):
+    parts = path.split("/")
+    reach = [True] + [False] * len(parts)
+    segments = glob.split("/")
+    for index, segment in enumerate(segments):
+        reach = _advance(segment, index == len(segments) - 1, reach, parts)
+    return reach[-1]
+
+
+def _listed_names(rows):
+    """Current and previous names of one listing page, or None for an unusable row."""
+    names = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("filename"), str):
+            return None
+        names.append(row["filename"])
+        if isinstance(row.get("previous_filename"), str):
+            names.append(row["previous_filename"])
+    return names
+
+
+def _listable_count(pr, target):
+    """The PR's ``changed_files`` when it is the admitted head and a complete
+    listing is possible (below the 3000-file cap), else None."""
+    head = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
+    expected = pr.get("changed_files") if head == target["head_sha"] else None
+    return expected if type(expected) is int and 0 < expected < MAX_LISTED_FILES else None
+
+
+def changed_paths(github, target):
+    """Every path (rename sources included) of the admitted head, or None unless
+    the paginated listing is provably complete: head unchanged, count equals the
+    PR's ``changed_files`` and below the 3000-file listing cap."""
+    number = int(target["pull_request"])
+    expected = _listable_count(github.json(f"/pulls/{number}"), target)
+    if expected is None:
+        return None
+    names, count = [], 0
+    for page in range(1, MAX_LISTED_FILES // FILES_PAGE_SIZE + 1):
+        rows = github.json(f"/pulls/{number}/files?per_page={FILES_PAGE_SIZE}&page={page}")
+        listed = _listed_names(rows) if isinstance(rows, list) else None
+        if listed is None:
+            return None
+        names += listed
+        count += len(rows)
+        if len(rows) < FILES_PAGE_SIZE:
+            return names if count == expected else None
+    return None
+
+
+def demand_hold(github, target, config):
+    """Held result when the opted-in policy says every changed path is skippable.
+
+    Runs only after admission, spends no model work and claims no custody. Any
+    doubt (no opt-in, API error, partial or oversized listing) means: assess."""
+    globs = _demand_policy(config)
+    if not globs:
+        return None
+    try:
+        paths = changed_paths(github, target)
+    except (Incomplete, OSError, ValueError):
+        return None
+    if paths and all(len(p) <= MAX_PATH_CHARS and any(glob_matches(g, p) for g in globs) for p in paths):
+        return {"state": "held", "reason": DEMAND_SKIPPED_PATHS}
+    return None
+
+
+def early_hold(github, target, config, pr_meta):
+    """Holds decided before consent, custody or any model work."""
+    held = demand_hold(github, target, config)
+    if held is None and independence.enabled():
+        held = independence_hold(github, target, config, pr_meta)
+    return held
+
+
 def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, guest=run_guest,
             session=None, image_builder=build_image, source_loader=git_input,
             pr_meta=None, deadline=None, checkpoint=None):
@@ -351,10 +490,9 @@ def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, gue
     if session is None:
         session = hosted.session if hosted.enabled() else profiles.automation_session
     rows = []
-    if independence.enabled():
-        held = independence_hold(github, target, config, pr_meta)
-        if held:
-            return held, rows
+    held = early_hold(github, target, config, pr_meta)
+    if held:
+        return held, rows
     try:
         assignments = consent(target, ("assessment", "judge"))
     except profiles.ProfileError as exc:
