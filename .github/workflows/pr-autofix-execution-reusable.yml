@@ -322,6 +322,11 @@ jobs:
       if: steps.lock.outputs.go == 'true' && steps.custody_dispatch.outputs.skip == 'false'
       id: claude
       env:
+        ANTHROPIC_MODEL: ${{ steps.cred.outputs.model }}
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ steps.cred.outputs.model }}
+        ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ steps.cred.outputs.model }}
+        ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ steps.cred.outputs.model }}
+        ANTHROPIC_SMALL_FAST_MODEL: ${{ steps.cred.outputs.model }}
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.hooksPath
         GIT_CONFIG_VALUE_0: ${{ runner.temp }}/autofix-git-hooks
@@ -1628,6 +1633,10 @@ jobs:
         != 'true' && steps.custody_dispatch.outputs.skip == 'false'
       env:
         ANTHROPIC_MODEL: ${{ steps.model.outputs.model }}
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ steps.model.outputs.model }}
+        ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ steps.model.outputs.model }}
+        ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ steps.model.outputs.model }}
+        ANTHROPIC_SMALL_FAST_MODEL: ${{ steps.model.outputs.model }}
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.hooksPath
         GIT_CONFIG_VALUE_0: ${{ runner.temp }}/autofix-git-hooks
