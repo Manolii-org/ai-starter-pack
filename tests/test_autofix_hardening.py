@@ -160,6 +160,40 @@ def test_reusable_anthropic_model_env_matches_the_model_flag() -> None:
     assert step["if"] == GATE+" && steps.custody_dispatch.outputs.skip == 'false'"
 
 
+MODEL_SLOTS = ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+               "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
+
+
+def _claude_action_steps() -> list[tuple[str, str, dict]]:
+    """Every Claude Code action step in every workflow of the pack."""
+    found = []
+    for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+        spec = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for job_id, job in (spec.get("jobs") or {}).items():
+            for step in job.get("steps", []) or []:
+                if str(step.get("uses", "")).startswith(ACTION):
+                    found.append((path.name, job_id, step))
+    return found
+
+
+def test_every_claude_code_step_pins_all_model_slots_to_its_model_flag() -> None:
+    """Owner direction 2026-12-20: no Anthropic model on the usage-priced path.
+    --model and ANTHROPIC_MODEL only set the main slot; the haiku/sonnet/opus
+    and small-fast slots stay unset, so Claude Code's background and auxiliary
+    requests fell back to a default Anthropic model and were billed through
+    the same OpenRouter/proxy key. Every slot must carry the resolved model."""
+    steps = _claude_action_steps()
+    assert {job for _, job, _ in steps} >= {"standalone_editor", "reusable_editor"}, steps
+    for workflow, job, step in steps:
+        where = f"{workflow}:{job}"
+        args = shlex.split(step["with"]["claude_args"])
+        assert args.count("--model") == 1, where
+        flag = args[args.index("--model") + 1]
+        env = step.get("env", {})
+        for slot in MODEL_SLOTS:
+            assert env.get(slot) == flag, f"{where}: {slot} must equal the --model expression {flag!r}"
+
+
 def test_standalone_lock_is_on_the_agent_job_and_never_cancels() -> None:
     """A workflow-level cancel let a bot comment's run (skipped by preflight)
     cancel an agent that had passed every gate (acceptance run on PR #250)."""
