@@ -454,8 +454,7 @@ class DopplerClient:
             "Authorization": "Bearer " + self._token, "Accept": "application/json",
             "User-Agent": "gha-secrets-contract-check"}, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310 (host validated above)
-                # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL base is fixed to DOPPLER_API (or loopback) in DopplerClient.__init__
+            with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- base URL pinned to DOPPLER_API (or loopback in tests) in __init__
                 payload = json.load(resp)
         except urllib.error.HTTPError as exc:
             raise DopplerError(exc.code, f"HTTP {exc.code} from {path}") from None
