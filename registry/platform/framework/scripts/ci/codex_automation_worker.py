@@ -86,8 +86,7 @@ def policy():
             or type(value.get("max_autofix_rounds", 1)) is not int
             or not 1 <= value.get("max_autofix_rounds", 1) <= 4
             or any(type(value.get(k)) is not int or not 0 < value[k] <= limit
-                   for k, limit in (("max_requests", 64), ("max_seconds", 1800)))
-            or not independence.valid_order(value.get("review_providers", list(independence.DEFAULT_ORDER)))):
+                   for k, limit in (("max_requests", 64), ("max_seconds", 1800)))):
         raise Incomplete("controller_policy_invalid")
     return value
 
@@ -338,6 +337,9 @@ def independence_hold(github, target, config, pr_meta):
     commit = github.json(f"/commits/{target['head_sha']}")
     message = ((commit or {}).get("commit") or {}).get("message") if isinstance(commit, dict) else None
     order = config.get("review_providers", list(independence.DEFAULT_ORDER))
+    # Validated here, after admission, so policy() stays a pure pre-admission read.
+    if not independence.valid_order(order):
+        raise Incomplete("controller_policy_invalid")
     return independence.hold(order, (pr_meta or {}).get("body"), message)
 
 

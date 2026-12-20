@@ -891,3 +891,14 @@ def test_independence_is_off_by_default(harness, monkeypatch):
     calls = _commit_message(monkeypatch, "X-Originating-Agent: codex")
     result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: codex"})
     assert result["state"] == "completed" and calls == []
+
+
+def test_independence_rejects_an_invalid_provider_order_after_admission(monkeypatch):
+    class Commit:
+        def json(self, route):
+            return {"commit": {"message": "X-Originating-Agent: codex"}}
+
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.independence_hold(Commit(), TARGET, {"review_providers": ["codex", "codex"]}, {"body": ""})
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.independence_hold(Commit(), TARGET, {"review_providers": []}, {"body": ""})
