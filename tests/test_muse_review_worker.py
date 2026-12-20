@@ -199,7 +199,10 @@ def test_worker_runs_trusted_revision_only_and_installs_before_the_secret():
     text = (ROOT / ".github/workflows/muse-review-worker.yml").read_text()
     data = workflow("muse-review-worker.yml")
     assert data[True]["workflow_run"]["workflows"] == ["Muse PR Review"]
-    steps = data["jobs"]["review"]["steps"]
+    gate, *steps = data["jobs"]["review"]["steps"]
+    assert gate["id"] == "gate" and "secrets." not in str(gate)
+    assert '"$WR_HEAD_REPO_ID" != "$REPO_ID"' in gate["run"]
+    assert all(step["if"] == "steps.gate.outputs.skip != 'true'" for step in steps)
     assert steps[0]["with"]["ref"] == "${{ github.workflow_sha }}"
     assert steps[0]["with"]["persist-credentials"] is False
     assert "env" not in steps[1] and "install-muse-cli.sh" in steps[1]["run"]

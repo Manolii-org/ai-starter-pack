@@ -26,7 +26,20 @@ jobs:
     timeout-minutes: 20
     continue-on-error: true
     steps:
+      - name: Admit only a same-repository request run
+        id: gate
+        env:
+          WR_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id || '' }}
+          REPO_ID: ${{ github.event.repository.id }}
+        run: |
+          if [[ -z "$WR_HEAD_REPO_ID" || "$WR_HEAD_REPO_ID" != "$REPO_ID" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Request run head repository is not this repository; no secret is used."
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
       - name: Check out trusted controller revision
+        if: steps.gate.outputs.skip != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           ref: ${{ github.workflow_sha }}
@@ -34,8 +47,10 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts
       - name: Install Muse CLI before any credential is present
+        if: steps.gate.outputs.skip != 'true'
         run: bash trusted/scripts/ci/install-muse-cli.sh
       - name: Review the exact head and publish one formal review
+        if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           MUSE_REVIEW_ENABLED: ${{ vars.MUSE_REVIEW_ENABLED }}
