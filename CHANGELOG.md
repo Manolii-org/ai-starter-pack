@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Codex review: add the dark, report-only `Codex Review Requeue Plan` that lists pre-start quota refusals safe to rearm on an unchanged head (`REVIEW_REQUEUE_ENABLED`); it never re-requests a review.
 - Jev judge shadow: default pin `jev-1.16.0` (first TypeSafe LTS release; `jev-1.14.0` and `jev-1.13.0` stay selectable) and TypeSafe's US-only host `api.us.typesafe.ai`, ahead of the global host's EU/APAC processing from 2027-01-16.
 - Add opt-in agent-assisted CI contracts for durable delivery, atomic spend admission, exact push qualification, and advisory proposals. Include synthetic restart and replay conformance checks.
 
