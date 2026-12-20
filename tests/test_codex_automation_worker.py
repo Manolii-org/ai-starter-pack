@@ -932,4 +932,3 @@ def test_invalid_provider_order_is_a_failed_result_at_runtime(harness, monkeypat
     result, rows = run(pr_meta=None)
     assert result == {"state": "failed", "reason": "controller_policy_invalid"} and rows == []
     assert events == []
-
