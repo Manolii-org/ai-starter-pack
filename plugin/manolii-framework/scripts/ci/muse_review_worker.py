@@ -97,13 +97,20 @@ def _muse_runtime():
     return module
 
 
+def _api_url(path: str) -> str:
+    """Only an absolute path on the fixed https API host; never another scheme or host."""
+    if not path.startswith("/") or path.startswith("//") or any(c in path for c in "@\\\r\n"):
+        raise ValueError("API path must be an absolute path on the fixed GitHub API host")
+    return f"{API}{path}"
+
+
 def _api(method: str, path: str, token: str, body: dict | None = None, accept: str = "application/vnd.github+json"):
     request = urllib.request.Request(
-        f"{API}{path}", method=method,
+        _api_url(path), method=method,
         data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "Accept": accept,
                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "muse-review-worker"})
-    with urllib.request.urlopen(request, timeout=30) as response:  # fixed https API host
+    with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- _api_url pins the https GitHub API host
         data = response.read(MAX_DIFF_BYTES + 1)
     return data if accept.endswith(".diff") else json.loads(data or b"null")
 

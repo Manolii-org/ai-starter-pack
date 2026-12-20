@@ -270,3 +270,11 @@ def test_worker_run_name_carries_the_pr_scope_the_gate_followup_parses():
     data = workflow("muse-review-worker.yml")
     assert data["run-name"] == ("Muse Trusted Review [pr=${{ github.event.workflow_run.pull_requests[0].number }} "
                                 "sha=${{ github.event.workflow_run.head_sha }}]")
+
+
+def test_api_url_pins_the_github_host():
+    assert worker._api_url("/repos/o/r/pulls/1") == "https://api.github.com/repos/o/r/pulls/1"
+    for bad in ("repos/o/r", "//evil.example/x", "@evil.example/x", "/x@evil.example",
+                "/x\\y", "/x\r\nHost: evil", "file:///etc/passwd", ""):
+        with pytest.raises(ValueError):
+            worker._api_url(bad)
