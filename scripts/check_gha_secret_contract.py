@@ -696,8 +696,8 @@ def main(argv: list[str] | None = None) -> int:
     findings, manifest = offline_check(root, args.manifest)
     skipped_online = False
     if args.doppler and manifest is not None:
-        token = os.environ.get("DOPPLER_TOKEN", "")
-        if not token:
+        doppler_auth = os.environ.get("DOPPLER_TOKEN", "")
+        if not doppler_auth:
             skipped_online = True
             print("SKIP online checks: DOPPLER_TOKEN is not set (names-only token from the environment required).",
                   file=sys.stderr)
@@ -706,7 +706,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "--require-online set but DOPPLER_TOKEN is not set"))
         else:
             try:
-                client = DopplerClient(token, args.doppler_api_url)
+                client = DopplerClient(doppler_auth, args.doppler_api_url)
             except ValueError as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
