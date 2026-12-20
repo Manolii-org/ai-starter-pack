@@ -11,6 +11,16 @@
         ]
       },
       {
+        "matcher": "Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if _mp() { [ \"$(cd \"$1\" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)\" != \"$(cd \"$1\" 2>/dev/null && pwd -P)\" ] && { for _k in \"$1\"/*/ \"$1\"/.[!.]*/ \"$1\"/..?*/; do [ -e \"$_k.git\" ] && [ \"$(cd \"$_k\" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)\" = \"$(cd \"$_k\" 2>/dev/null && pwd -P)\" ] && return 0; done; return 1; }; }; _R=\"${CLAUDE_PROJECT_DIR:-}\"; { [ -n \"$_R\" ] && [ -d \"$_R\" ] && ! _mp \"$_R\"; } || _R=\"$(git rev-parse --show-toplevel 2>/dev/null)\"; if [ -z \"$_R\" ]; then _n=0; for _c in \"$PWD\"/*; do [ -f \"$_c/.ai/hook-root\" ] && { _R=\"$_c\"; _n=$((_n+1)); }; done; [ \"$_n\" -eq 1 ] || _R=\"\"; fi; [ -n \"$_R\" ] || _R=\"$PWD\"; _RP=\"$(cd \"$_R\" 2>/dev/null && pwd -P)\"; _HP=\"$(cd \"${HOME:-/nonexistent}\" 2>/dev/null && pwd -P)\"; _GT=\"$(cd \"$_R\" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)\"; if [ \"$_GT\" != \"$_RP\" ] && { { [ -n \"$_HP\" ] && [ \"$_RP\" = \"$_HP\" ]; } || _mp \"$_R\"; }; then echo \"[manolii-hook] no repository root resolved (would run in the home directory or a multi-repo parent) \u2014 skipping repository-local work to avoid writing .ai/ state outside a repo\" >&2; false; else CLAUDE_PROJECT_DIR=\"$_R\"; export CLAUDE_PROJECT_DIR; cd \"$_R\"; fi; then ( python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/gha_secrets_guard.py\" ); else ( : ); fi",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "Bash|mcp__.*__create_pull_request",
         "hooks": [
           {

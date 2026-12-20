@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add the GitHub Actions secrets contract as a platform standard: `docs/gha-secrets-contract.md`, the per-repo `config/gha-secrets.yaml` manifest (`schemas/gha-secrets.schema.json`, starter in `templates/gha-secrets/`), an offline and `--doppler` online checker (`scripts/check_gha_secret_contract.py`, including the `GET /v3/integrations` one-repo-level-sync check), and a separate PreToolUse guard (`scripts/gha_secrets_guard.py`, its own hook entry) that blocks Doppler sync and secret writes and `gh secret` writes until the contract check has been acked or an audited override recorded.
 - Jev judge shadow: default pin `jev-1.16.0` (first TypeSafe LTS release; `jev-1.14.0` and `jev-1.13.0` stay selectable) and TypeSafe's US-only host `api.us.typesafe.ai`, ahead of the global host's EU/APAC processing from 2027-01-16.
 - Add opt-in agent-assisted CI contracts for durable delivery, atomic spend admission, exact push qualification, and advisory proposals. Include synthetic restart and replay conformance checks.
 
