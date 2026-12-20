@@ -57,7 +57,8 @@ def _last(pattern: re.Pattern, texts: tuple) -> str | None:
     found = None
     for text in texts:
         if isinstance(text, str):
-            for match in pattern.finditer(text):
+            # CR before LF (CRLF trailers) would skip $ in MULTILINE; normalise first.
+            for match in pattern.finditer(text.replace("\r\n", "\n")):
                 found = match.group(1).lower()
     return found
 
@@ -82,8 +83,11 @@ def reviewers(order, author: str | None) -> list[str]:
 
 
 def valid_order(order: object) -> bool:
-    return (isinstance(order, list) and bool(order) and len(order) == len(set(order))
-            and all(isinstance(p, str) and PROVIDER.fullmatch(p) for p in order))
+    # Per-element string check first; set() on non-hashables would raise before the
+    # string check could reject the value through the expected policy-invalid branch.
+    return (isinstance(order, list) and bool(order)
+            and all(isinstance(p, str) and PROVIDER.fullmatch(p) for p in order)
+            and len(order) == len(set(order)))
 
 
 def hold(order, *texts: object) -> dict | None:
