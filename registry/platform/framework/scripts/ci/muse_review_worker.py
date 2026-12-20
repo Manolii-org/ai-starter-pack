@@ -103,7 +103,7 @@ def _api(method: str, path: str, token: str, body: dict | None = None, accept: s
         data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "Accept": accept,
                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "muse-review-worker"})
-    with urllib.request.urlopen(request, timeout=30) as response:  # fixed https API host
+    with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- _api only requests https://api.github.com (hardcoded module constant) plus server-constructed paths (PR numbers, review ids, run/diff endpoints) read from $GITHUB_REPOSITORY
         data = response.read(MAX_DIFF_BYTES + 1)
     return data if accept.endswith(".diff") else json.loads(data or b"null")
 
