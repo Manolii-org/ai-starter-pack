@@ -70,8 +70,8 @@ on:
       max_annotations:
         type: number
         required: false
-        default: 50
-        description: Cap on `::warning::` annotations (hard maximum 50). The job summary lists up to 100 findings.
+        default: 10
+        description: Cap on `::warning::` annotations (hard maximum 10, GitHub's per-step limit). The job summary lists up to 100 findings.
       pack_ref:
         type: string
         required: false
@@ -80,9 +80,11 @@ on:
     outputs:
       activation:
         description: >-
-          active when the changed files were measured; inert when the event is
-          not a pull_request, lizard is missing or the merge base cannot be
-          found. Empty if the job stopped before deciding.
+          active when the measurement ran (files over 512 KiB are skipped, so
+          findings can be 0); inert when the event is not a pull_request, the
+          script was not checked out at the pinned revision, lizard is missing
+          or the merge base cannot be found. Empty if the job stopped before
+          deciding.
         value: ${{ jobs.advisory.outputs.activation }}
       findings:
         description: Number of functions reported (0 when inert).
@@ -99,7 +101,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      activation: ${{ steps.measure.outputs.activation || steps.gate.outputs.activation }}
+      activation: ${{ steps.measure.outputs.activation || steps.inert.outputs.activation || steps.gate.outputs.activation }}
       findings: ${{ steps.measure.outputs.findings || '0' }}
     steps:
       - name: Event gate
@@ -150,6 +152,7 @@ jobs:
           submodules: false
 
       - name: Checkout advisory script (this workflow's own revision)
+        id: pack_checkout
         if: steps.gate.outputs.run == 'true' && steps.pack.outputs.ref != ''
         continue-on-error: true
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -163,6 +166,17 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      # The pull request head is in the workspace and may carry its own
+      # `.complexity-advisory-pack/`; nothing is installed or run from that
+      # path unless the checkout at the pinned revision above succeeded.
+      - name: Report inert when the pack checkout did not succeed
+        id: inert
+        if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome != 'success'
+        shell: bash
+        run: |
+          echo "activation=inert" >> "$GITHUB_OUTPUT"
+          echo "::warning::complexity-advisory INERT: the advisory script was not checked out at the pinned revision; nothing was measured"
+
       - name: Setup Python
         if: steps.gate.outputs.run == 'true'
         continue-on-error: true
@@ -171,7 +185,7 @@ jobs:
           python-version: ${{ inputs.python_version }}
 
       - name: Install Lizard (hash-pinned)
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome == 'success'
         shell: bash
         run: |
           # Lizard 1.26.1 and its two pure-Python dependencies, by hash. A failed
@@ -183,7 +197,7 @@ jobs:
             || echo "::warning::complexity-advisory: could not install lizard==1.26.1"
 
       - name: Measure complexity
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome == 'success'
         id: measure
         shell: bash
         env:

@@ -38,8 +38,9 @@ EXTREME_BAND = 50
 MAX_FILES = 300
 MAX_FILE_BYTES = 512 * 1024
 MAX_TABLE_ROWS = 100
-DEFAULT_MAX_ANNOTATIONS = 50
-HARD_MAX_ANNOTATIONS = 50
+# GitHub renders at most ten warning annotations per step.
+DEFAULT_MAX_ANNOTATIONS = 10
+HARD_MAX_ANNOTATIONS = 10
 GIT_TIMEOUT = 60
 SKIP_MODES = {"120000", "160000"}  # symlinks and submodules carry no source
 
@@ -245,13 +246,15 @@ def _group(functions: list[Fn], key: str) -> dict[str, list[Fn]]:
 
 
 def _renamed_signature(head_group: list[Fn], base_short: dict[str, list[Fn]],
-                       head_long: set[str]) -> list[Fn]:
+                       head_short: dict[str, list[Fn]], head_long: set[str]) -> list[Fn]:
     """Baseline for a function whose parameter list changed.
 
     Only when the short name is unique on both sides and the old signature is
     gone from the head, so overloads are never guessed at."""
-    candidates = base_short.get(head_group[0].name, [])
-    if len(head_group) == 1 and len(candidates) == 1 and candidates[0].long_name not in head_long:
+    name = head_group[0].name
+    candidates = base_short.get(name, [])
+    unique_head = len(head_short.get(name, [])) == 1
+    if unique_head and len(candidates) == 1 and candidates[0].long_name not in head_long:
         return candidates
     return []
 
@@ -283,10 +286,11 @@ def compare_functions(path: str, head: list[Fn], base: list[Fn], threshold: int)
     base_long = _group(base, "long_name")
     base_short = _group(base, "name")
     head_groups = _group(head, "long_name")
+    head_short = _group(head, "name")
     head_long = set(head_groups)
     findings: list[Finding] = []
     for long_name, group in head_groups.items():
-        baseline = base_long.get(long_name) or _renamed_signature(group, base_short, head_long)
+        baseline = base_long.get(long_name) or _renamed_signature(group, base_short, head_short, head_long)
         for rank, fn in enumerate(group):
             found = judge(path, fn, _prior(baseline, rank), threshold)
             if found:

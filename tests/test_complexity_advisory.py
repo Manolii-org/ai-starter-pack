@@ -94,6 +94,9 @@ def test_extensions_and_globs_parse_leniently() -> None:
     ("tests/deep/a.py", ["tests/*"], False),
     ("src/a.test.ts", ["*/*.test.ts"], False),
     ("a.test.ts", ["*/*.test.ts"], True),
+    # `*` also matches `/`, so the documented `*.test.ts` covers root and nested files.
+    ("a.test.ts", ["*.test.ts"], False),
+    ("src/deep/a.test.ts", ["*.test.ts"], False),
     ("SRC/A.PY", [], True),
 ])
 def test_is_selected(path: str, ignore: list[str], selected: bool) -> None:
@@ -111,7 +114,9 @@ def test_threshold_falls_back_with_a_note(text: str, value: int, warns: bool) ->
 
 
 def test_annotation_cap_is_clamped() -> None:
-    assert ca.clamp_annotations(500) == 50 and ca.clamp_annotations(-3) == 0
+    # GitHub renders at most ten warning annotations per step.
+    assert ca.clamp_annotations(500) == 10 and ca.clamp_annotations(-3) == 0
+    assert ca.DEFAULT_MAX_ANNOTATIONS == ca.HARD_MAX_ANNOTATIONS == 10
 
 
 # ── CCN rules ─────────────────────────────────────────────────────────────────
@@ -172,6 +177,14 @@ def test_changed_signature_keeps_its_baseline_when_the_short_name_is_unique() ->
     new = [fn("work", 12, long_name="work( a )"), fn("work", 5, long_name="work( a, b )"),
            fn("work", 12, long_name="work( a, b, c )")]
     assert [f.before for f in compare(new, keep)] == [None]
+
+
+def test_overloads_replacing_one_signature_do_not_share_its_baseline() -> None:
+    # f(a) became f(b) and f(c): the short name is no longer unique on the head,
+    # so neither overload may borrow f(a)'s baseline.
+    base = [fn("f", 12, long_name="f( a )")]
+    head = [fn("f", 12, long_name="f( b )"), fn("f", 12, long_name="f( c )")]
+    assert [f.before for f in compare(head, base)] == [None, None]
 
 
 def test_findings_are_sorted_worst_first() -> None:
@@ -411,7 +424,7 @@ def test_workflow_inputs_have_the_documented_defaults() -> None:
     assert inputs["python_version"]["default"] == "3.12"
     assert inputs["extensions"]["default"] == "py,ts,tsx,js,jsx"
     assert inputs["ccn_threshold"] == {**inputs["ccn_threshold"], "type": "number", "default": 10}
-    assert inputs["max_annotations"]["default"] == 50
+    assert inputs["max_annotations"]["default"] == 10
     assert inputs["paths_ignore"]["default"] == "" and inputs["pack_ref"]["default"] == ""
     outputs = (spec().get("on") or spec()[True])["workflow_call"]["outputs"]
     assert outputs["activation"]["value"] == "${{ jobs.advisory.outputs.activation }}"
@@ -498,5 +511,25 @@ def test_measure_step_passes_literal_arguments_and_never_fails_the_job(tmp_path:
 
 def test_job_outputs_fall_back_to_the_gate_when_nothing_was_measured() -> None:
     outputs = spec()["jobs"]["advisory"]["outputs"]
-    assert outputs["activation"] == "${{ steps.measure.outputs.activation || steps.gate.outputs.activation }}"
+    assert outputs["activation"] == (
+        "${{ steps.measure.outputs.activation || steps.inert.outputs.activation"
+        " || steps.gate.outputs.activation }}")
     assert outputs["findings"] == "${{ steps.measure.outputs.findings || '0' }}"
+
+
+def test_pull_request_tree_is_never_run_as_the_advisory_script() -> None:
+    # The PR head is checked out into the workspace, so it can contain its own
+    # `.complexity-advisory-pack/`. Nothing may install or run from that path
+    # unless the pack checkout at the pinned revision succeeded.
+    checkout = step("Checkout advisory script (this workflow's own revision)")
+    assert checkout["id"] == "pack_checkout"
+    ok = "steps.pack_checkout.outcome == 'success'"
+    for name in ("Install Lizard (hash-pinned)", "Measure complexity"):
+        assert ok in step(name)["if"], name
+    assert "steps.pack_checkout.outcome != 'success'" in step(
+        "Report inert when the pack checkout did not succeed")["if"]
+
+
+def test_failed_pack_checkout_reports_inert(tmp_path: Path) -> None:
+    proc, outputs, _ = run_step(tmp_path, "Report inert when the pack checkout did not succeed", {})
+    assert proc.returncode == 0 and outputs == {"activation": "inert"} and "INERT" in proc.stdout
