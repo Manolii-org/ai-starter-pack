@@ -10,7 +10,11 @@ consumer's model changes.
 `scripts/muse_code_subscription_worker.py` build the same command line, parse the same
 durable v1 event envelope and treat only a completed terminal with a non-empty answer
 as success. `scripts/muse-executor-parity.py` proves the parsing and the tier resolution
-over the recorded streams in `tests/fixtures/muse`:
+over the recorded streams in `tests/fixtures/muse`. One known divergence is not in
+those fixtures: the Pack also accepts a single `run.model.configured` event as served-model
+evidence (labelled `configured`) when a CLI emits no `run.usage`, and master's worker does
+not; the cutover below removes that divergence. The configured path is covered by
+`tests/test_muse_executor_tiers.py`:
 
 ```bash
 python3 scripts/muse-executor-parity.py --master-root /path/to/master [--require-master]
