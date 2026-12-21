@@ -217,6 +217,51 @@ def test_output_schema_requires_a_probe(tmp_path, monkeypatch):
         main(tmp_path, monkeypatch, "--output-schema", str(schema))
 
 
+@pytest.mark.parametrize("model", [7, None, ["muse-test-a-1.0"], {"m": 1}])
+def test_profile_loader_refuses_non_string_models(tmp_path, model):
+    data = {"profiles_by_tier": {"light": {"model": model, "reasoning_effort": "high"}}}
+    with pytest.raises(ValueError):
+        muse.load_tier_profiles(profile_file(tmp_path, data))
+    with pytest.raises(ValueError):
+        muse.load_tier_profiles(profile_file(tmp_path, {"allowed_models": [model]}, name="allowed.json"))
+
+
+def test_identical_request_reuses_the_completed_result(tmp_path, monkeypatch):
+    options = ("--task-tier", "light", "--tier-profiles", str(profile_file(tmp_path)))
+    assert main(tmp_path, monkeypatch, *options) == 0
+    first = receipt(tmp_path)
+    assert muse.run(*_parsed(tmp_path, monkeypatch, *options)) == 0
+    assert receipt(tmp_path) == first
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ((), ("--status-contract", "master")),
+    (("--status-contract", "master"), ()),
+])
+def test_completed_result_is_not_reused_across_status_contracts(tmp_path, monkeypatch, first, second):
+    assert main(tmp_path, monkeypatch, *first) == 0
+    with pytest.raises(ValueError, match="reconciliation"):
+        muse.run(*_parsed(tmp_path, monkeypatch, *second))
+
+
+def test_completed_probe_is_not_reused_for_another_schema_or_a_plain_run(tmp_path, monkeypatch):
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"type": "object"}))
+    assert main(tmp_path, monkeypatch, "--probe", "--output-schema", str(schema), fixture="probe_served.jsonl") == 0
+    assert receipt(tmp_path)["output_schema_sha256"]
+    schema.write_text(json.dumps({"type": "object", "required": ["x"]}))
+    with pytest.raises(ValueError, match="reconciliation"):
+        muse.run(*_parsed(tmp_path, monkeypatch, "--probe", "--output-schema", str(schema)))
+    with pytest.raises(ValueError, match="reconciliation"):
+        muse.run(*_parsed(tmp_path, monkeypatch))
+
+
+def test_completed_plain_run_is_not_reused_for_a_probe(tmp_path, monkeypatch):
+    assert main(tmp_path, monkeypatch) == 0
+    with pytest.raises(ValueError, match="reconciliation"):
+        muse.run(*_parsed(tmp_path, monkeypatch, "--probe"))
+
+
 # --- master status contract --------------------------------------------------
 
 def test_default_contract_never_reports_blocked_quota(tmp_path, monkeypatch):
@@ -230,6 +275,13 @@ def test_quota_exhaustion_is_blocked_quota_with_the_provider_exit_code(tmp_path,
     saved = receipt(tmp_path)
     assert (code, saved["status"], saved["exit_code"]) == (3, "blocked_quota", 3)
     assert saved["error"] == "subscription quota exhausted"
+
+
+def test_quota_text_with_a_zero_provider_exit_is_not_blocked_quota(tmp_path, monkeypatch):
+    code = main(tmp_path, monkeypatch, "--status-contract", "master", fixture="partial_output.jsonl",
+                stderr=(FIXTURES / "quota_exhausted.stderr.txt").read_text(), code=0)
+    saved = receipt(tmp_path)
+    assert (code, saved["status"], saved["exit_code"]) == (2, "failed", 2)
 
 
 def test_other_provider_failures_stay_failed_under_the_master_contract(tmp_path, monkeypatch):
@@ -371,5 +423,6 @@ def test_oversized_usage_line_is_not_parsed_as_a_record(tmp_path):
 
 def test_this_module_is_executable_as_a_script_with_help():
     import subprocess
-    done = subprocess.run([sys.executable, str(support.SCRIPT), "--help"], capture_output=True, text=True, check=False)
+    done = subprocess.run([sys.executable, str(support.SCRIPT), "--help"], capture_output=True, text=True, check=False,
+        timeout=60)
     assert done.returncode == 0 and "--task-tier" in done.stdout and "--status-contract" in done.stdout

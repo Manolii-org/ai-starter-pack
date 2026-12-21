@@ -101,7 +101,9 @@ change process; this helper only applies the file.
 runs one tool-less turn (`--preset empty`, no shell, no write, no session log, one
 step) and succeeds only if the CLI reports exactly one completed call, under the
 terminal's command, served by the requested model. The receipt then carries
-`served_model`; otherwise `output_parse_error=served_model_missing_mismatched_or_ambiguous`.
+`served_model`. A probe that otherwise completed but lacks that single verified served model
+fails with `output_parse_error=served_model_missing_mismatched_or_ambiguous`; a probe that
+fails earlier keeps that earlier failure's error.
 
 **Status contract.** `--status-contract master` reports the status vocabulary and
 exit codes of Manolii's managed workflows, so a workflow that keys on them can use

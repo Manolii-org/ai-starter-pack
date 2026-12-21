@@ -194,7 +194,7 @@ def load_tier_profiles(path: Path) -> dict:
     if unknown:
         raise ValueError(f"unknown tier profile keys: {', '.join(sorted(unknown))}")
     fallback = data.get("model", MODEL)
-    tiers, models = {}, {MODEL, fallback}
+    tiers, candidates = {}, [MODEL, fallback]
     profiles = data.get("profiles_by_tier", {})
     if not isinstance(profiles, dict) or set(profiles) - set(TIERS):
         raise ValueError(f"profiles_by_tier must map only {', '.join(TIERS)}")
@@ -204,15 +204,17 @@ def load_tier_profiles(path: Path) -> dict:
         if profile["reasoning_effort"] not in EFFORTS:
             raise ValueError(f"tier {tier} reasoning_effort must be one of {', '.join(EFFORTS)}")
         tiers[tier] = (profile["model"], profile["reasoning_effort"])
-        models.add(profile["model"])
+        candidates.append(profile["model"])
     extra = data.get("allowed_models", [])
     if not isinstance(extra, list):
         raise ValueError("allowed_models must be a list")
-    models.update(extra)
-    for model in models:
+    candidates.extend(extra)
+    # Check every id before hashing it: a list or object here must be a usage
+    # error, not a TypeError traceback from set insertion.
+    for model in candidates:
         if not isinstance(model, str) or not MODEL_ID_RE.fullmatch(model) or CONTRIBUTOR_RE.search(model):
             raise ValueError("tier profile model ids must be standard Muse model ids")
-    return {"model": fallback, "tiers": tiers, "allowed_models": frozenset(models)}
+    return {"model": fallback, "tiers": tiers, "allowed_models": frozenset(candidates)}
 
 
 def select_profile(profiles: dict, tier: str) -> tuple[str, str]:
@@ -385,12 +387,15 @@ def master_contract_fields(receipt: dict, *, stopped: str | None, trace: Path, e
     ``blocked_quota``. Returns the process exit code. See the compatibility
     table in docs/muse-subscription.md.
     """
-    code = receipt["exit_code"] or (0 if receipt["status"] == "completed" else 2)
+    provider_code = receipt["exit_code"]
+    code = provider_code or (0 if receipt["status"] == "completed" else 2)
     receipt["exit_code"] = code
     if stopped:
         receipt["stop_reason"] = stopped
         receipt["status"] = "failed"
-    quota = (stopped not in ("timed_out", "startup_failed") and code != 0
+    # Only a nonzero exit from the provider itself can mean blocked_quota; the
+    # normalized fallback code (2) for a zero exit without a terminal stays failed.
+    quota = (stopped not in ("timed_out", "startup_failed") and bool(provider_code)
              and quota_exhausted(read_tail(errors)))
     if quota:
         receipt["status"] = "blocked_quota"
@@ -416,10 +421,17 @@ def reusable_result(output: Path, identity: dict) -> dict | None:
         if not isinstance(receipt, dict):
             raise ValueError("Existing receipt is invalid; reconciliation required")
         final = final_path.read_text(encoding="utf-8")
-        if (all(receipt.get(k) == v for k, v in identity.items()) and receipt.get("status") == "completed"
+        optional_match = all(receipt.get(k) == identity.get(k) for k in OPTIONAL_IDENTITY_KEYS)
+        if (optional_match and all(receipt.get(k) == v for k, v in identity.items())
+                and receipt.get("status") == "completed"
                 and final.strip() and receipt.get("final_sha256") == digest(final)):
             return receipt
     raise ValueError("Existing operation needs reconciliation; paid inference was not repeated")
+
+
+# Optional reuse-identity controls. Absent means the default, so a request and
+# a stored receipt must agree on each of them (both absent, or equal).
+OPTIONAL_IDENTITY_KEYS = ("task_tier", "probe", "output_schema_sha256", "status_contract")
 
 
 def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
@@ -429,7 +441,11 @@ def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
                 "timeout_seconds": args.timeout_seconds}
     # Optional controls enter the reuse identity only when used, so a plain
     # invocation keeps the exact receipt it always had.
-    for name, value in (("task_tier", getattr(args, "task_tier", None)), ("probe", getattr(args, "probe", False))):
+    schema = getattr(args, "output_schema", None)
+    contract = getattr(args, "status_contract", "pack")
+    for name, value in (("task_tier", getattr(args, "task_tier", None)), ("probe", getattr(args, "probe", False)),
+                        ("output_schema_sha256", digest(schema.read_text(encoding="utf-8")) if schema else None),
+                        ("status_contract", contract if contract != "pack" else None)):
         if value:
             identity[name] = value
     return identity

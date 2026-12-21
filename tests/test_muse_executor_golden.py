@@ -163,7 +163,7 @@ def test_cli_default_arguments_match_the_pre_tier_contract(tmp_path):
     repo.mkdir()
     done = subprocess.run([sys.executable, str(SCRIPT), "--operation-id", "op", "--prompt-file", str(prompt),
                            "--output-dir", str(tmp_path / "out"), "--workdir", str(repo)],
-                          env=env, capture_output=True, text=True, check=False)
+                          env=env, capture_output=True, text=True, check=False, timeout=60)
     assert done.returncode == 0, done.stderr
     argv = json.loads((tmp_path / "seen.json").read_text())["argv"]
     assert argv[argv.index("--model") + 1] == "muse-spark-1.3"

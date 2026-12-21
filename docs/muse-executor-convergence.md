@@ -20,9 +20,12 @@ Exit 0 identical, 1 mismatch, 3 master absent with `--require-master` (without i
 check reports `skipped` and exits 0). It runs master's worker in a subprocess, exports
 master's `profiles_by_tier` registry block, loads it through the Pack's own
 `load_tier_profiles`, and compares every tier's model and effort, the no-tier default and
-the allow-list. Run it from master CI with the Pack checked out. The Pack's own tests do
-not depend on master (`tests/test_muse_executor_parity.py` skips when it is absent and
-otherwise also exercises drift detection with a stand-in).
+the Pack's derived allow-list. The allow-list is derived from the same profiles, so a model
+master adds to its registry surfaces as a tier or default mismatch; the check cannot see a
+model master permits by some other route. Run it from master CI with the Pack checked out. The Pack's own tests do
+not depend on master (`tests/test_muse_executor_parity.py` skips only its real-master
+comparison when master is absent; its drift-detection tests run every time against a
+stand-in).
 
 The fixtures are built from the documented envelope, not captured from a live CLI run
 (none was available). Replace or extend them with real captures when one is.
