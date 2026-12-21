@@ -104,7 +104,7 @@ The fixtures are built from the documented envelope, not captured from a live CL
 An older executor does not know the probe, schema, tier or status-contract
 markers in a receipt. It could reuse an opt-in run's directory as an ordinary
 result. Before rolling back to a release without them, move every output
-directory written with `--probe`, `--output-schema`, `--task-tier` or
+directory written with `--probe`, `--no-shell`, `--output-schema`, `--task-tier` or
 `--status-contract master` out of the executor's output path. Keep them, because
 an incomplete paid run's receipt and trace are its reconciliation evidence;
 delete one only after it has been reconciled. Use new operation IDs for any re-run.
