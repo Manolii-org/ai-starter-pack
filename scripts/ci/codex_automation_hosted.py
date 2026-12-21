@@ -324,9 +324,20 @@ def _recheck(assignment: dict, repository: str, role: str, *, backup=False) -> N
 
 
 def account_selection() -> dict:
-    if "backup" not in _state.get("policy", {}) or _state.get("account_slot") is None:
+    """The selected account's consent hash (already committed in the consumer
+    policy; never a credential) plus, with a backup, the slot that ran."""
+    policy = _state.get("policy") or {}
+    slot = _state.get("account_slot")
+    if slot is None:
         return {}
-    selection = {"slot": _state["account_slot"]}
+    source = (policy.get("backup") or {}) if slot == "backup" else policy
+    consent = source.get("consent") if isinstance(source, dict) else None
+    selection = {}
+    if isinstance(consent, dict) and profiles.valid(profiles.HASH, consent.get("account_sha256")):
+        selection["account_sha256"] = consent["account_sha256"]
+    if "backup" not in policy:
+        return selection
+    selection["slot"] = slot
     if _state.get("primary_reason"):
         selection["primary_reason"] = _state["primary_reason"]
     if _state.get("backup_unavailable"):

@@ -141,19 +141,51 @@ def test_judge_pass_runs_unchanged_decision_logic_and_captures_publication(sandb
         "source": "systems-consistency", "first_party": False,
         "findings": [{"file": "policy.py", "line": 3, "severity": "ERROR",
                       "message": "Origin 'null' is accepted.", "fix": "Reject `null` in `policy.py:3`."}]})
+    sibling = module._policy_module.bind_review_candidate({
+        "source": "scope-adherence", "first_party": False, "findings": []})
     inbox = guest.CANDIDATES_IN
     inbox.mkdir()
     (inbox / "systems-consistency.json").write_text(json.dumps(candidate))
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
+
+    finding_id = "131ce1cb9465"  # sha256("systems-consistency|policy.py|3|Origin 'null' is accepted.")[:12]
+    evidence = "715280b5f20385d3"  # sha256("policy.py|3")[:16]
+    valid_disposition = {"text": json.dumps({
+        "version": 2, "investigations": [],
+        "decisions": [{"finding_id": finding_id, "decision": "keep", "gate": "passed",
+                       "reason": "Source-grounded explanation.", "evidence_ids": [evidence]}]})}
     calls = []
 
     def respond(system, user, **kwargs):
         calls.append(kwargs["role"])
-        return {"text": json.dumps({"decisions": [], "investigations": []})}
+        return valid_disposition
     monkeypatch.setattr(adapter.transport, "invoke", respond)
     result = guest.judge(guest._context(), module=module)
     assert result["pass"] == "judge" and result["publication"], result
     assert all(item["action"] in {"review", "advisory", "dismiss"} for item in result["publication"])
     assert set(calls) <= {"judge"}
+    assert result["coverage"]["binding"]["base_sha"] == value["base_sha"]
+    assert result["coverage"]["completed_roles"] == ["scope-adherence", "systems-consistency"]
+    assert result["coverage"]["adjudicated"] is True
+
+    sibling["_assessment"]["head"] = "f" * 40
+    candidate["_assessment"]["head"] = "f" * 40
+    (inbox / "systems-consistency.json").write_text(json.dumps(candidate))
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
+    stale = guest.judge(guest._context(), module=module)
+    assert stale["coverage"]["completed_roles"] == []
+    assert stale["coverage"]["adjudicated"] is False
+
+    sibling["_assessment"]["head"] = value["head_sha"]
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
+    candidate["_assessment"]["head"] = value["head_sha"]
+    (inbox / "systems-consistency.json").write_text(json.dumps({
+        "source": "systems-consistency", "first_party": False, "findings": [],
+        "skipped": "no proxy credential",
+        "_assessment": candidate["_assessment"]}))
+    skipped = guest.judge(guest._context(), module=module)
+    assert skipped["coverage"]["completed_roles"] == ["scope-adherence"]
+    assert skipped["coverage"]["adjudicated"] is False
 
 
 def test_stages_share_one_bounded_time_budget(sandbox, monkeypatch):

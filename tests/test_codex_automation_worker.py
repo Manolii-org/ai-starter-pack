@@ -854,3 +854,173 @@ def test_a_held_claim_is_not_recorded(harness, monkeypatch):
     monkeypatch.setattr(worker.custody, "claim", hold)
     result, _ = run()
     assert result["state"] == "held" and worker._claimed() == []
+
+
+def _commit_message(monkeypatch, message):
+    calls = []
+
+    def json_(self, route, *args, **kwargs):
+        calls.append(route)
+        assert route == f"/commits/{TARGET['head_sha']}"
+        return {"commit": {"message": message}}
+
+    monkeypatch.setattr(FakeGitHub, "json", json_, raising=False)
+    return calls
+
+
+def test_independence_holds_a_codex_authored_change_before_consent(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Originating-Agent: codex")
+    result, rows = run(pr_meta={"title": "t", "body": "plain"})
+    assert result == {"state": "held", "reason": "review_independence_wait", "authoring_provider": "codex"}
+    assert events == [] and rows == []
+
+
+def test_independence_reviews_another_providers_change(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Authoring-Provider: muse_code")
+    result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: managed-cli"})
+    assert result["state"] == "completed"
+
+
+def test_independence_is_off_by_default(harness, monkeypatch):
+    run, _, _, _ = harness
+    monkeypatch.delenv("REVIEW_PROVIDER_FAILOVER_ENABLED", raising=False)
+    calls = _commit_message(monkeypatch, "X-Originating-Agent: codex")
+    result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: codex"})
+    assert result["state"] == "completed" and calls == []
+
+
+def test_independence_rejects_an_invalid_provider_order_after_admission(monkeypatch):
+    class Commit:
+        def json(self, route):
+            return {"commit": {"message": "X-Originating-Agent: codex"}}
+
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.independence_hold(Commit(), TARGET, {"review_providers": ["codex", "codex"]}, {"body": ""})
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.independence_hold(Commit(), TARGET, {"review_providers": []}, {"body": ""})
+
+
+def test_independence_hold_failure_persists_a_failed_result(harness, monkeypatch):
+    """Incomplete raised inside independence_hold (rate limit, 5xx, oversized,
+    or invalid policy) must still reach the existing result.json path so the
+    release step fences the head and the next attempt is free to retry."""
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+
+    def explode(github, target, config, pr_meta):
+        raise worker.Incomplete("github_rate_limited")
+    monkeypatch.setattr(worker, "independence_hold", explode)
+    result, rows = run(pr_meta={"title": "t", "body": "X-Originating-Agent: codex"})
+    assert result == {"state": "failed", "reason": "github_rate_limited"} and rows == []
+    assert events == []
+
+
+@pytest.mark.parametrize("bad", [["codex", "codex"], [], [{}], [["codex"]], [None]])
+def test_invalid_provider_order_is_a_failed_result_at_runtime(harness, monkeypatch, bad):
+    """An invalid review_providers order reaches execute() as a failed result,
+    including non-hashable elements that would crash set() in valid_order."""
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "X-Originating-Agent: codex")
+    original = worker.independence_hold
+    monkeypatch.setattr(worker, "independence_hold",
+                        lambda g, t, c, m: original(g, t, {**c, "review_providers": bad}, m))
+    result, rows = run(pr_meta=None)
+    assert result == {"state": "failed", "reason": "controller_policy_invalid"} and rows == []
+    assert events == []
+
+
+def test_revision_coverage_replays_all_outcomes(harness):
+    run, _, outputs, _ = harness
+    binding = {k: TARGET[k] for k in ("repository", "pull_request", "base_sha", "head_sha")}
+    binding.update(controller_run_id=31, controller_run_attempt=1)
+    proof = {"binding": binding, "completed_roles": ["scope-adherence"], "adjudicated": True}
+    outputs["judge"]["coverage"] = proof
+
+    result, _ = run()
+
+    def observe():
+        return worker.revision_coverage(TARGET, result, 31, 1)
+
+    coverage = observe()
+    assert coverage["status"] == "complete" and coverage["missing_roles"] == []
+    assert all(coverage[k] == v for k, v in binding.items())
+    for key, wrong in (("head_sha", "f" * 40), ("base_sha", "e" * 40), ("pull_request", 9),
+                       ("repository", "other/repo"), ("controller_run_id", 32), ("controller_run_attempt", 2)):
+        proof["binding"] = {**binding, key: wrong}
+        assert observe()["reason"] == "revision_or_attempt_mismatch"
+    proof["binding"] = binding
+    proof["completed_roles"] = []
+    assert observe()["missing_roles"] == ["scope-adherence"]
+    proof["completed_roles"] = ["scope-adherence"]
+    proof["adjudicated"] = False
+    assert observe()["reason"] == "no_verified_review"
+    del outputs["judge"]["coverage"]
+    assert observe()["reason"] == "coverage_evidence_unavailable"
+
+
+@pytest.mark.parametrize(("source", "reason"), [("classifier_manifest_invalid", "assessment_input_or_classifier_failed"),
+                                               ("subscription_quota_exhausted", "subscription_quota_exhausted")])
+def test_revision_coverage_refused_runs(harness, source, reason):
+    run, _, outputs, terminal = harness
+    if source == "classifier_manifest_invalid":
+        outputs["assessment"] = {"status": "held", "reason": source}
+    else:
+        terminal["value"] = source
+    result, _ = run()
+    quota = worker.revision_coverage(TARGET, result, 31, 1)
+    assert quota["status"] == "incomplete" and quota["reason"] == reason
+    assert quota["selected_roles"] is None
+
+
+def test_run_entry_retains_interrupted_revision_before_execution(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "GitHub", lambda *_: FakeGitHub())
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", TARGET["repository"])
+    monkeypatch.setenv("GITHUB_RUN_ID", "31")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_WORKFLOW_SHA", "c" * 40)
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(worker.hosted, "enabled", lambda: False)
+    state = worker._state_dir()
+    (state / "target.json").write_text(json.dumps(TARGET))
+    path = state / "result/review-coverage.json"
+
+    def interrupted(*args, **kwargs):
+        assert json.loads(path.read_text())["reason"] == "interrupted"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker, "execute", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        worker.main(["worker", "run"])
+    assert json.loads(path.read_text())["head_sha"] == TARGET["head_sha"]
+    monkeypatch.setattr(worker, "execute", lambda *args, **kw: ({"state": "blocked_credentials"}, []))
+    assert worker.main(["worker", "run"]) == 0
+    assert json.loads(path.read_text())["status"] == "incomplete"
+    assert TARGET["base_sha"] in summary.read_text() and TARGET["head_sha"] in summary.read_text()
+
+
+def test_admitted_request_leaves_coverage_before_worker_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "GitHub", lambda *_: FakeGitHub())
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_RUN_ID", "41")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    event = tmp_path / "event"
+    event.write_text("{}")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setattr(worker, "prepare", lambda *_: TARGET)
+    assert worker.main(["worker", "prepare"]) == 0
+    coverage = json.loads((worker._state_dir() / "result/review-coverage.json").read_text())
+    assert coverage["status"] == "incomplete" and coverage["controller_run_id"] == 41
+    assert TARGET["head_sha"] in (tmp_path / "outputs").read_text()
+    for filename in ("codex-automation-worker.yml", "codex-automation-worker-reusable.yml"):
+        steps = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]["execute"]["steps"]
+        upload = next(s for s in steps if s.get("name") == "Retain result and inference receipts")
+        assert "steps.prepare.outputs.artifact" in upload["if"] and "always()" in upload["if"]
