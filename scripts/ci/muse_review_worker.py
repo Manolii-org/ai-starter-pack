@@ -626,8 +626,13 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     policy = repository_policy(repo, token)
     # allowed_bases is the hosted Codex worker's admission list. A caller that
     # admits PRs itself (an inline Codex review) passes base_scope=caller, so
-    # Muse covers exactly the bases its Codex caller reviews; holds still apply.
+    # Muse trusts that caller's admission; holds still apply. Without an
+    # admitted base commit, a retarget after the caller's admission would
+    # receive a Muse review against a different head-base comparison, so
+    # caller scope demands one.
     scope = getattr(args, "base_scope", BASE_SCOPE_POLICY)
+    if scope == BASE_SCOPE_CALLER and not base:
+        raise ValueError("--base-scope caller requires an admitted --base commit")
     holds = hold_labels(policy)
     bases = allowed_bases(policy) if scope == BASE_SCOPE_POLICY else None
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)

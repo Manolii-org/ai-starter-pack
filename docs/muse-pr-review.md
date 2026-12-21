@@ -53,8 +53,11 @@ Codex review.
    to obey in the standard file too. `allowed_bases` is the hosted worker's
    admission list, so a caller that admits PRs itself, such as an inline Codex
    review that also covers stacked PRs, passes `base_scope: caller`: Muse then
-   covers the same bases as its Codex caller, and hold labels, the live head
-   and the admitted base commit are still checked. When the caller handed
+   trusts that caller's base admission and skips the policy's `allowed_bases`
+   check (hold labels, the live head, and the admitted base commit are still
+   checked, and `caller` requires a non-empty `base_sha` so the comparison
+   the diff is fetched against is the one the caller admitted — a retarget
+   to another branch at the same commit still passes). When the caller handed
    off the base commit Codex admitted (`base_sha`), the PR's live base must
    still be that commit: a PR retargeted since admission is skipped, not
    reviewed against the old comparison.
