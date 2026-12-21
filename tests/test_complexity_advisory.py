@@ -1,4 +1,4 @@
-"""complexity-advisory-reusable is warn-only, fork-safe and never fails a job.
+"""complexity-advisory-reusable is warn-only and fork-safe; only runner or one-liner faults fail it.
 
 Covers the measuring script (scripts/ci/complexity_advisory.py) and the shipped
 workflow's gate and measure steps. Lizard-backed cases skip when Lizard is not

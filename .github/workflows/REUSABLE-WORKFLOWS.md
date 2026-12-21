@@ -1090,8 +1090,9 @@ hash. The script comes from the pack commit pinned in your `uses:` line
 
 **Check name.** The called job id is `advisory` with no `name:`, so the check is
 `<caller job name> / advisory` (`complexity / advisory` below). Do not bind it
-as a required check: it is warn-only and can only fail through a runner
-failure.
+as a required check: it is warn-only, and it fails only on a runner failure
+or a timeout or shell error in the `Event gate` or `Resolve pack revision`
+step.
 
 ```yaml
 jobs:
