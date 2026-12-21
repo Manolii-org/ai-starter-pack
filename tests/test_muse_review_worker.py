@@ -279,11 +279,17 @@ def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
 
 
+REUSABLE = "muse-fallback-review-reusable.yml"
+
+
 def test_there_is_one_review_function_and_no_separate_muse_lane():
     for name in ("muse-pr-review.yml", "muse-review-worker.yml"):
         assert not (ROOT / ".github/workflows" / name).exists()
-    texts = [path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml")]
-    assert sum("muse_review_worker.py" in text for text in texts) == 1
+    runners = [path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+               if "muse_review_worker.py" in path.read_text()]
+    # Every caller, the trusted worker and repositories' own Codex reviews,
+    # goes through the one reusable fallback.
+    assert runners == [REUSABLE]
 
 
 def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
@@ -294,15 +300,188 @@ def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
     assert "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
     assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
-    checkout, install, review = job["steps"]
-    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    assert checkout["with"]["persist-credentials"] is False
-    assert "env" not in install and "install-muse-cli.sh" in install["run"]
-    assert review["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
-    assert review["env"]["HEAD_SHA"] == "${{ needs.execute.outputs.head_sha }}"
-    assert review["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"')
-    # The Muse key reaches only the Muse step; the Codex job never sees it.
+    assert job["uses"] == f"./.github/workflows/{REUSABLE}"
+    assert job["with"]["codex_unavailable"] == "true"
+    assert job["with"]["head_sha"] == "${{ needs.execute.outputs.head_sha }}"
+    # Runs from this trusted revision of this repository, as before.
+    assert job["with"]["pack_repository"] == "${{ github.repository }}"
+    assert job["with"]["pack_ref"] == "${{ github.workflow_sha }}"
+    assert job["secrets"] == {"MUSE_CODE_SUBSCRIPTION_KEY": "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"}
+    # The Muse key reaches only the Muse job; the Codex job never sees it.
     assert "MUSE_CODE_SUBSCRIPTION_KEY" not in str(execute)
+
+
+def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pinned_pack():
+    data = workflow(REUSABLE)
+    assert data["permissions"] == {}
+    call = data[True]["workflow_call"]  # PyYAML reads the `on` key as True.
+    assert set(call["secrets"]) == {"MUSE_CODE_SUBSCRIPTION_KEY", "MUSE_KEY_DOPPLER_TOKEN"}
+    assert not any(secret.get("required") for secret in call["secrets"].values())
+    decide, review = data["jobs"]["decide"], data["jobs"]["review"]
+    assert decide["permissions"] == {"contents": "read"}
+    # No credential of any kind in the decide job.
+    assert "secrets." not in str(decide) and "github.token" not in str(decide)
+    resolve, checkout, fetch, classify = decide["steps"]
+    assert resolve["env"]["PACK_REF"] == "${{ inputs.pack_ref || job.workflow_sha }}"
+    assert "^[0-9a-f]{40}$" in resolve["run"] and "exit 1" in resolve["run"]
+    assert checkout["with"]["ref"] == "${{ steps.pack.outputs.ref }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert fetch["continue-on-error"] is True and "inputs.codex_unavailable != 'true'" in fetch["if"]
+    assert "muse_review_worker.py classify" in classify["run"]
+    assert review["needs"] == "decide" and review["if"] == "needs.decide.outputs.fallback == 'true'"
+    assert review["permissions"] == {"contents": "read", "pull-requests": "write"}
+    pack, install, run = review["steps"]
+    assert pack["with"]["ref"] == "${{ needs.decide.outputs.pack_ref }}"
+    assert pack["with"]["persist-credentials"] is False
+    # The CLI is installed before any credential is present; the key reaches only the review step.
+    assert "env" not in install and "install-muse-cli.sh" in install["run"]
+    assert run["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
+    assert run["env"]["MUSE_KEY_DOPPLER_TOKEN"] == "${{ secrets.MUSE_KEY_DOPPLER_TOKEN }}"
+    assert run["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
+    assert run["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"')
+    assert "secrets." not in str(pack) + str(install)
+
+
+def _codex_output(tmp_path, text):
+    path = tmp_path / "codex-review-out.txt"
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("rc,text,expected", [
+    ("1", "ERROR: You've hit your usage limit. Upgrade to Pro", "quota"),
+    ("1", "stream error: exceeded retry limit, last status: 429 rate_limit_exceeded", "quota"),
+    ("2", "Quota exceeded for this plan", "quota"),
+    ("1", "unexpected status 401 Unauthorized: token expired", "auth"),
+    ("1", "Authentication failed; sign in again", "auth"),
+    ("0", "usage limit", ""),               # a clean run has its own review
+    ("124", "usage limit", ""),             # a timeout is a Codex failure, not unavailability
+    ("1", "thread panicked at index out of bounds", ""),
+    ("", "usage limit", ""),                 # Codex never ran (skipped step)
+    ("1\n", "usage limit", ""),
+    ("-1", "usage limit", ""),
+    ("1; rm", "usage limit", ""),
+])
+def test_codex_unavailable_reads_only_a_failed_runs_quota_or_sign_in_error(tmp_path, rc, text, expected):
+    assert worker.codex_unavailable(rc, _codex_output(tmp_path, text)) == expected
+
+
+def test_codex_unavailable_reads_only_the_error_tail(tmp_path):
+    # A review of rate-limiting code early in the output is not the run's error.
+    text = "reviewing the rate limit middleware\n" + "x" * worker.CODEX_TAIL_BYTES + "\nsegfault\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+
+
+def test_codex_unavailable_without_output_is_not_unavailability(tmp_path):
+    assert worker.codex_unavailable("1", tmp_path / "missing.txt") == ""
+    assert worker.codex_unavailable("1", None) == ""
+
+
+@pytest.mark.parametrize("argv,expected", [
+    (["--handoff", "true"], "fallback=true\nreason=codex_worker\n"),
+    (["--rc", "1", "--output", "{out}"], "fallback=true\nreason=codex_quota\n"),
+    (["--rc", "0", "--output", "{out}"], "fallback=false\nreason=\n"),
+    (["--handoff", "false", "--rc", "124", "--output", "{out}"], "fallback=false\nreason=\n"),
+    (["--rc", "1"], "fallback=false\nreason=\n"),
+])
+def test_classify_writes_the_fallback_decision(tmp_path, monkeypatch, argv, expected):
+    out = _codex_output(tmp_path, "Error: usage limit reached")
+    github_output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
+    assert worker.main(["classify", *(arg.format(out=out) for arg in argv)]) == 0
+    assert github_output.read_text() == expected
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def urllib_error(code):
+    return worker.urllib.error.HTTPError(worker.DOPPLER_SECRET_URL, code, "refused", {}, None)
+
+
+def _doppler(monkeypatch, body=None, error=None):
+    seen = []
+
+    class Opener:
+        def open(self, request, timeout):
+            seen.append(request)
+            if error:
+                raise error
+            return _Response(body)
+
+    monkeypatch.setattr(worker.urllib.request, "build_opener", lambda *handlers: seen.append(handlers) or Opener())
+    return seen
+
+
+def test_doppler_key_reads_one_named_secret_without_following_redirects(monkeypatch):
+    seen = _doppler(monkeypatch, json.dumps({"value": {"raw": " k ", "computed": "key"}}).encode())
+    assert worker.doppler_key("tok", "master", "codexrev") == "key"
+    handlers, request = seen
+    assert handlers == (worker._NoRedirect,)
+    assert request.full_url == (worker.DOPPLER_SECRET_URL
+                                + "?project=master&config=codexrev&name=MUSE_CODE_SUBSCRIPTION_KEY")
+    assert request.get_header("Authorization") == "Bearer tok"
+
+
+@pytest.mark.parametrize("project,config", [
+    ("", "codexrev"), ("master", ""), ("master", "a&name=OTHER"), ("../x", "prd"), ("Master", "prd"),
+])
+def test_doppler_key_rejects_anything_but_doppler_names(monkeypatch, project, config):
+    _doppler(monkeypatch, error=AssertionError("contacted Doppler"))
+    with pytest.raises(ValueError):
+        worker.doppler_key("tok", project, config)
+
+
+@pytest.mark.parametrize("body,error", [
+    (json.dumps({"value": {"raw": ""}}).encode(), None),
+    (json.dumps({"value": "flat"}).encode(), None),
+    (b"x" * (worker.MAX_KEY_RESPONSE + 1), None),
+    (None, urllib_error(403)),
+    (None, urllib_error(302)),
+])
+def test_doppler_key_fails_closed(monkeypatch, body, error):
+    _doppler(monkeypatch, body, error)
+    with pytest.raises(RuntimeError):
+        worker.doppler_key("tok", "master", "codexrev")
+
+
+def _key_env(monkeypatch, **env):
+    for name in ("MUSE_CODE_SUBSCRIPTION_KEY", "MUSE_KEY_DOPPLER_TOKEN", "MUSE_KEY_DOPPLER_PROJECT",
+                 "MUSE_KEY_DOPPLER_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_key_prefers_the_github_secret_and_still_drops_the_doppler_token(monkeypatch):
+    _key_env(monkeypatch, MUSE_CODE_SUBSCRIPTION_KEY="k", MUSE_KEY_DOPPLER_TOKEN="tok")
+    monkeypatch.setattr(worker, "doppler_key", lambda *a: pytest.fail("read Doppler"))
+    assert worker._key() == "k"
+    assert "MUSE_KEY_DOPPLER_TOKEN" not in os.environ
+
+
+def test_key_reads_doppler_when_only_a_token_is_given(monkeypatch):
+    _key_env(monkeypatch, MUSE_KEY_DOPPLER_TOKEN="tok", MUSE_KEY_DOPPLER_PROJECT="master",
+             MUSE_KEY_DOPPLER_CONFIG="codexrev")
+    monkeypatch.setattr(worker, "doppler_key", lambda *a: "|".join(a))
+    assert worker._key() == "tok|master|codexrev"
+    assert "MUSE_KEY_DOPPLER_TOKEN" not in os.environ
+
+
+def test_config_reads_no_key_when_disabled_or_without_a_github_token(monkeypatch):
+    _key_env(monkeypatch, MUSE_KEY_DOPPLER_TOKEN="tok")
+    monkeypatch.setattr(worker, "doppler_key", lambda *a: pytest.fail("read Doppler"))
+    monkeypatch.delenv("MUSE_FALLBACK_ENABLED", raising=False)
+    assert "disabled" in worker._config()
+    monkeypatch.setenv("MUSE_FALLBACK_ENABLED", "true")
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_REVIEW_MODEL", raising=False)
+    assert "needs GH_TOKEN" in worker._config()
 
 
 def test_installer_drops_credentials_before_download():

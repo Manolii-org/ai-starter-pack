@@ -26,7 +26,8 @@ Codex review.
    A busy session, missing credentials, a scan failure or the security lane
    never hand off. The trusted Codex step publishes the hand-off as job outputs
    (`muse_fallback`, `pr_number`, `head_sha`; `codex_review_worker.result_outputs`).
-4. The separate `muse_fallback` job then:
+4. The separate `muse_fallback` job calls the one Muse fallback,
+   `.github/workflows/muse-fallback-review-reusable.yml`, which:
    - checks out the trusted `workflow_sha`;
    - installs the official Muse CLI before any credential is present, through
      the framework's one installer, `scripts/ci/install-muse-cli.sh` (see
@@ -85,6 +86,57 @@ example, is Codex-only (`required_provider: codex` in master's
 consumes the pack, such as Manolii and CPDcheck, the same workflow,
 installer and verdict leg arrive through `copier update`. Only the variable
 and the tenant's own secret differ.
+
+## Calling it from a repository's own Codex review
+
+Some repositories run their Codex review inline in their own
+`codex-pr-review.yml` rather than through the trusted worker. They call the
+same fallback, pinned by full commit SHA, from a job that runs after the
+Codex job:
+
+```yaml
+  review:
+    outputs:
+      codex_rc: ${{ steps.scan.outputs.rc }}   # the Codex CLI exit code
+    # ... the existing Codex review, which uploads its redacted output
+
+  muse_fallback:
+    needs: review
+    # A clean or skipped Codex run starts no runner here at all.
+    if: >-
+      always() && needs.review.outputs.codex_rc != '' &&
+      needs.review.outputs.codex_rc != '0' && vars.MUSE_FALLBACK_ENABLED != 'false'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: Manolii-org/ai-starter-pack/.github/workflows/muse-fallback-review-reusable.yml@<sha> # vX.Y.Z
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      codex_rc: ${{ needs.review.outputs.codex_rc }}
+      codex_output_artifact: codex-pr-review-${{ github.run_id }}
+      key_doppler_project: <project>
+      key_doppler_config: <config>
+    secrets:
+      MUSE_KEY_DOPPLER_TOKEN: ${{ secrets.<read-only token for that config> }}
+```
+
+- **Decide.** A credential-free job reads only the last 16 KB of the caller's
+  already-redacted Codex output (`muse_review_worker.py classify`). Muse stands
+  in only for a non-zero, non-timeout Codex exit whose error names a usage,
+  plan or rate limit (`codex_quota`) or a refused sign-in (`codex_auth`). A
+  crash, a timeout, a withheld or missing output, or a clean run never hands
+  off.
+- **Review.** The same review as the worker's: pinned installer before any
+  credential, one formal head-bound review, counted by `muse_review_leg.py`.
+- **Key.** Pass `MUSE_CODE_SUBSCRIPTION_KEY` as a secret, or a read-only
+  Doppler service token with `key_doppler_project`/`key_doppler_config`. The
+  worker reads that one secret from the fixed Doppler API host, refuses
+  redirects and drops the token from its environment before running Muse.
+- **Switch.** Adding the calling job is the opt-in; the example keeps
+  `MUSE_FALLBACK_ENABLED=false` as a kill switch. The trusted worker keeps its
+  own opt-in (`MUSE_FALLBACK_ENABLED=true`). An organisation pinned to Codex
+  only, such as Buro Built, adds no calling job.
 
 ## Installer
 

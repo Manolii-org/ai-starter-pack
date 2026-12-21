@@ -1,0 +1,177 @@
+name: Muse Code fallback review (reusable)
+
+# The one Muse Code fallback of the Codex review function. Codex reviews first.
+# Only when Codex could not review a head (its subscription is out of quota, or
+# its sign-in was refused) does Muse Code review the same head. It posts ONE
+# formal review that the auto-merge gate counts as a Muse review, never as a
+# Codex one (scripts/ci/muse_review_leg.py). The review itself is
+# scripts/ci/muse_review_worker.py; see docs/muse-pr-review.md.
+#
+# Two kinds of caller, one implementation:
+# - the Codex Trusted Review Worker (codex-review-worker.yml) has already
+#   decided. It passes codex_unavailable: 'true' and runs this file from its
+#   own trusted revision (pack_repository: github.repository);
+# - a repository's own inline Codex PR review passes its Codex CLI exit code and
+#   the name of the artifact holding its redacted Codex output. The decide job
+#   reads only the error tail of that output (`muse_review_worker.py classify`).
+#   Gate the calling job on a non-zero exit code so a clean Codex run starts
+#   no runner here at all.
+#
+# Cross-repository callers pin this file by full commit SHA and grant
+# `pull-requests: write`:
+#   uses: Manolii-org/ai-starter-pack/.github/workflows/muse-fallback-review-reusable.yml@<sha> # vX.Y.Z
+# The Muse key reaches only the review step, in a job that never holds the
+# Codex credentials and never checks out or runs pull-request code.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number whose head Muse may review.
+        type: string
+        required: true
+      head_sha:
+        description: The exact head commit the Codex review ran on (40 hex characters).
+        type: string
+        required: true
+      codex_unavailable:
+        description: "'true' when the caller has already decided that Codex could not review this head (trusted worker only)."
+        type: string
+        default: ""
+      codex_rc:
+        description: The caller's Codex CLI exit code. Muse stands in only for a non-zero, non-timeout exit whose error names a quota or sign-in problem.
+        type: string
+        default: ""
+      codex_output_artifact:
+        description: Name of the artifact in this run that holds the caller's redacted Codex output.
+        type: string
+        default: ""
+      codex_output_file:
+        description: File name of the Codex output inside that artifact.
+        type: string
+        default: codex-review-out.txt
+      key_doppler_project:
+        description: Doppler project to read MUSE_CODE_SUBSCRIPTION_KEY from when the key is not passed as a secret.
+        type: string
+        default: ""
+      key_doppler_config:
+        description: Doppler config to read MUSE_CODE_SUBSCRIPTION_KEY from when the key is not passed as a secret.
+        type: string
+        default: ""
+      model:
+        description: Muse model; empty means the worker default (muse-spark-1.3).
+        type: string
+        default: ""
+      runs_on:
+        description: JSON runner label for both jobs.
+        type: string
+        default: '"ubuntu-24.04"'
+      pack_repository:
+        description: Repository that provides the Muse scripts. Cross-repository callers keep the default.
+        type: string
+        default: Manolii-org/ai-starter-pack
+      pack_ref:
+        description: Commit of pack_repository providing the scripts. Default is this reusable workflow's own pinned commit (job.workflow_sha).
+        type: string
+        default: ""
+    secrets:
+      MUSE_CODE_SUBSCRIPTION_KEY:
+        description: Tenant-owned Muse Code subscription key. Takes precedence over the Doppler read.
+        required: false
+      MUSE_KEY_DOPPLER_TOKEN:
+        description: Read-only Doppler service token for key_doppler_project/key_doppler_config.
+        required: false
+    outputs:
+      fallback:
+        description: "'true' when Muse stood in for Codex on this head."
+        value: ${{ jobs.decide.outputs.fallback }}
+      reason:
+        description: Why Muse stood in (codex_worker, codex_quota or codex_auth); empty otherwise.
+        value: ${{ jobs.decide.outputs.reason }}
+
+permissions: {}
+
+jobs:
+  decide:
+    name: Decide whether Muse stands in
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      fallback: ${{ steps.decide.outputs.fallback }}
+      reason: ${{ steps.decide.outputs.reason }}
+      pack_ref: ${{ steps.pack.outputs.ref }}
+    steps:
+      - name: Resolve pack revision
+        # job.workflow_sha is the commit of the workflow file that defines this
+        # job: for a cross-repository call, the caller's pinned pack commit. If
+        # it ever resolved empty, checkout would fall back to the default branch
+        # (mutable code with the caller's token), so fail loudly instead.
+        id: pack
+        env:
+          PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
+        run: |
+          if ! [[ "$PACK_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve this workflow's own pack commit; pass pack_ref: <40-char commit SHA>"
+            exit 1
+          fi
+          echo "ref=$PACK_REF" >> "$GITHUB_OUTPUT"
+      - name: Check out the pack's Muse scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ inputs.pack_repository }}
+          ref: ${{ steps.pack.outputs.ref }}
+          path: pack
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Fetch the caller's redacted Codex output
+        if: inputs.codex_unavailable != 'true' && inputs.codex_output_artifact != ''
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.codex_output_artifact }}
+          path: ${{ runner.temp }}/codex-output
+      - name: Decide
+        id: decide
+        env:
+          HANDOFF: ${{ inputs.codex_unavailable }}
+          CODEX_RC: ${{ inputs.codex_rc }}
+          CODEX_OUTPUT: ${{ runner.temp }}/codex-output/${{ inputs.codex_output_file }}
+        run: >-
+          python3 -I pack/scripts/ci/muse_review_worker.py classify
+          --handoff "$HANDOFF" --rc "$CODEX_RC" --output "$CODEX_OUTPUT"
+
+  review:
+    name: Muse Code fallback review (Codex unavailable)
+    needs: decide
+    if: needs.decide.outputs.fallback == 'true'
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the pack's Muse scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ inputs.pack_repository }}
+          ref: ${{ needs.decide.outputs.pack_ref }}
+          path: pack
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Install Muse CLI before any credential is present
+        run: bash pack/scripts/ci/install-muse-cli.sh
+      - name: Review the exact head and publish one formal Muse review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Being called is the opt-in; callers gate their calling job.
+          MUSE_FALLBACK_ENABLED: "true"
+          MUSE_REVIEW_MODEL: ${{ inputs.model }}
+          MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
+          MUSE_KEY_DOPPLER_TOKEN: ${{ secrets.MUSE_KEY_DOPPLER_TOKEN }}
+          MUSE_KEY_DOPPLER_PROJECT: ${{ inputs.key_doppler_project }}
+          MUSE_KEY_DOPPLER_CONFIG: ${{ inputs.key_doppler_config }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: python3 -I pack/scripts/ci/muse_review_worker.py fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"
