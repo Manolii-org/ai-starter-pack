@@ -1037,6 +1037,30 @@ def receipt_for(target, state, reason, image, *, output="", successful_turns=0, 
     }
 
 
+# Codex review is the primary reviewer. When the subscription account is low
+# (a usage window at the admission ceiling, a reached spend control or rate
+# limit, or quota exhausted mid-run), the same worker hands the code review of
+# this exact head to the Muse Code fallback job. A busy session, missing
+# credentials or any other failure is not "low" and never pivots.
+LOW_CAPACITY_REASONS = frozenset({"profile_capacity_exhausted", "subscription_quota_exhausted",
+                                  "blocked_quota"})
+
+
+def muse_fallback_needed(target, receipt):
+    return (target.get("lane") == "code" and receipt.get("state") == "blocked_quota"
+            and receipt.get("reason") in LOW_CAPACITY_REASONS
+            and bool(SHA.match(str(target.get("head_sha") or ""))))
+
+
+def result_outputs(target, receipt):
+    """GITHUB_OUTPUT lines for a created receipt, including the Muse hand-off."""
+    lines = f"artifact=codex-trusted-{target['pull_request']}-{target['lane']}-{target['head_sha']}\n"
+    if muse_fallback_needed(target, receipt):
+        lines += (f"muse_fallback=true\npr_number={int(target['pull_request'])}\n"
+                  f"head_sha={target['head_sha']}\n")
+    return lines
+
+
 def publish(github, target, receipt, output):
     if not fresh(github, target):
         return
@@ -1377,9 +1401,7 @@ def main():
             json.dumps(receipt, sort_keys=True) + "\n"
         )
         with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-            stream.write(
-                f"artifact=codex-trusted-{target['pull_request']}-{target['lane']}-{target['head_sha']}\n"
-            )
+            stream.write(result_outputs(target, receipt))
         if receipt["state"] == "completed":
             (destination / "review.txt").write_text(output, encoding="utf-8")
     print("Trusted review execution: " + receipt["state"])

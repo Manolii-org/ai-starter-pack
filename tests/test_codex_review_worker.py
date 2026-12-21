@@ -540,6 +540,18 @@ def test_workflow_secrets_and_controller_revision_contract():
     )
 
 
+def test_worker_grants_permissions_per_job_only():
+    # Least privilege per job: nothing at workflow level, so the Muse fallback
+    # job never inherits the Codex job's OIDC or Actions write grants.
+    data = yaml.safe_load((ROOT / worker.WORKFLOW).read_text())
+    assert data["permissions"] == {}
+    assert data["jobs"]["execute"]["permissions"] == {
+        "contents": "read", "pull-requests": "write", "issues": "read",
+        "actions": "write", "id-token": "write",
+    }
+    assert all("permissions" in job for job in data["jobs"].values())
+
+
 def test_completed_receipt_requires_full_output_and_host_provider_evidence(metadata):
     value = receipt()
     value["successful_provider_turns"] = 0
@@ -800,3 +812,28 @@ def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch):
     with pytest.raises(worker.Incomplete, match="operator_disabled"):
         worker.main()
     assert not output.exists() and not (tmp_path / "codex-trusted-attempt").exists()
+
+
+# One review function: a low-capacity Codex code lane hands the same head to Muse.
+@pytest.mark.parametrize("lane,state,reason,handoff", [
+    ("code", "blocked_quota", "profile_capacity_exhausted", True),
+    ("code", "blocked_quota", "subscription_quota_exhausted", True),
+    ("code", "blocked_quota", "blocked_quota", True),
+    ("code", "blocked_quota", "profile_session_busy", False),
+    ("code", "blocked_credentials", "profile_capacity_exhausted", False),
+    ("code", "failed_scan", "failed_scan", False),
+    ("code", "completed", "verdict_produced", False),
+    ("security", "blocked_quota", "profile_capacity_exhausted", False),
+])
+def test_only_a_low_capacity_code_lane_hands_off_to_muse(lane, state, reason, handoff):
+    target = {**TARGET, "lane": lane}
+    receipt = {"state": state, "reason": reason}
+    assert worker.muse_fallback_needed(target, receipt) is handoff
+    lines = worker.result_outputs(target, receipt)
+    assert lines.startswith(f"artifact=codex-trusted-1-{lane}-{HEAD}\n")
+    assert ("muse_fallback=true\npr_number=1\nhead_sha=" + HEAD + "\n" in lines) is handoff
+
+
+def test_handoff_requires_an_exact_head_commit():
+    receipt = {"state": "blocked_quota", "reason": "profile_capacity_exhausted"}
+    assert not worker.muse_fallback_needed({**TARGET, "head_sha": "abc"}, receipt)
