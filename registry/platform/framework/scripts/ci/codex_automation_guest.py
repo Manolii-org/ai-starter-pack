@@ -172,7 +172,8 @@ def _excluded_paths(value):
             excluded.append(raw)
     if (len(excluded) > MAX_EXCLUDED_PATHS
             or len(json.dumps([raw.decode("utf-8") for raw in excluded])) > MAX_EXCLUDED_REPORT_CHARS):
-        raise GuestHold("review_exclusions_over_budget")
+        # Too many exclusions to name safely: review the unfiltered diff.
+        return []
     return sorted(excluded)
 
 

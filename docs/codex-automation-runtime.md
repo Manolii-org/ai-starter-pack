@@ -457,11 +457,12 @@ and end it with `diff_too_large`.
   listing, the run can stop earlier for another reason (for example
   `blocked_credentials` when consent is missing). If it reaches the guest,
   the guest makes the same check on the admitted Git range, after consent and
-  possibly after custody was claimed, and holds with either
-  `review_excluded_all_paths` or `review_exclusions_over_budget`.
+  possibly after custody was claimed, and holds with
+  `review_excluded_all_paths`.
 - When execution reaches the guest's exclusion check, more than 1000 excluded
-  files, or a list longer than 256 KiB as escaped JSON, hold with
-  `review_exclusions_over_budget`.
+  files, or a list longer than 256 KiB as escaped JSON, are too many to name
+  safely, so nothing is excluded: the reviewers see the full diff and
+  `review_scope` is `full` (the request-size budget still applies).
 - Once the assessment pass completes, `review-coverage.json` lists every
   excluded path as `excluded_paths` and sets `review_scope` to `reduced`
   (`full` when nothing was excluded), so a `complete` status always states

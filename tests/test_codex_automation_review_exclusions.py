@@ -147,13 +147,18 @@ def test_a_rename_is_judged_by_each_side_separately(excluded_sandbox, monkeypatc
     assert "src/keep.py" in (guest.STATE / "work/pr.diff").read_text()
 
 
-def test_too_many_exclusions_hold_rather_than_build_an_unbounded_pathspec(excluded_sandbox, monkeypatch):
+def test_too_many_exclusions_review_the_full_diff_rather_than_build_an_unbounded_pathspec(
+        excluded_sandbox, monkeypatch):
     files = {f"gen/f{i}.txt": "1\n" for i in range(5)}
     value = excluded_sandbox({**files, "src/a.py": "1\n"},
                              {**{k: "2\n" for k in files}, "src/a.py": "2\n"}, ["gen/**"])
     monkeypatch.setattr(guest, "MAX_EXCLUDED_PATHS", 4)
-    with pytest.raises(guest.GuestHold, match="^review_exclusions_over_budget$"):
-        guest.assessment(value)
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    result = guest.assessment(value)
+    assert result["excluded_paths"] == []
+    diff = (guest.STATE / "work/pr.diff").read_text()
+    assert all(name in diff for name in files) and "src/a.py" in diff
 
 
 def test_a_file_replaced_by_a_directory_never_hides_a_protected_descendant(excluded_sandbox, monkeypatch):
@@ -187,8 +192,24 @@ def test_the_reported_size_of_exclusions_is_bounded(excluded_sandbox, monkeypatc
     value = excluded_sandbox({**files, "src/a.py": "1\n"},
                              {**{k: "2\n" for k in files}, "src/a.py": "2\n"}, ["gen/**"])
     monkeypatch.setattr(guest, "MAX_EXCLUDED_REPORT_CHARS", 4 * 6 * 40)
-    with pytest.raises(guest.GuestHold, match="^review_exclusions_over_budget$"):
-        guest.assessment(value)
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    assert guest.assessment(value)["excluded_paths"] == []
+    diff = (guest.STATE / "work/pr.diff").read_text()
+    assert all(f"{i}.txt" in diff for i in range(4)) and "src/a.py" in diff
+
+
+@pytest.mark.parametrize("sep, wrap", [("/", str), (b"/", lambda v: v.encode())])
+def test_changed_ancestors_returns_only_changed_parents(sep, wrap):
+    names = [wrap(n) for n in ["gen/out.json", "gen/out.json/AGENTS.md", "gen/outer.txt",
+                               "a/b/c/d/e/f.txt", "a/b", "docs", "docs.txt", "docs-x/y"]]
+    assert context_module.changed_ancestors(names, sep) == {wrap("gen/out.json"), wrap("a/b")}
+
+
+def test_changed_ancestors_never_builds_intermediate_prefixes():
+    deep = "/".join(f"d{i}" for i in range(2000)) + "/leaf.txt"
+    assert context_module.changed_ancestors([deep, "d0/d1"]) == {"d0/d1"}
+    assert context_module.changed_ancestors([deep]) == set()
 
 
 @pytest.mark.parametrize("bad", ["docs/**", [1], [""], ["a\nb"], ["x" * 201], ["d/**", "d/**"], ["d"] * 33],

@@ -1,5 +1,6 @@
 """Bounded inert guest metadata; never host authentication or execution proof."""
 
+import bisect
 import json
 import os
 from pathlib import Path
@@ -89,15 +90,22 @@ def review_protected(path):
 
 
 def changed_ancestors(names, sep="/"):
-    """Every strict ancestor of a changed name (``str`` or raw ``bytes``).
+    """Changed names (``str`` or raw ``bytes``) that are a parent of another one.
 
     A changed path that is also the parent of another changed path (a file in
     one revision, a directory in the other) is never excluded: Git's exclusion
-    pathspec would also drop its descendants, protected ones included."""
+    pathspec would also drop its descendants, protected ones included.
+
+    Only changed names are returned (callers test changed names against the
+    result), so no intermediate prefix is ever built: sorted order puts a
+    name's descendants directly after ``name + sep``."""
+    ordered = sorted(set(names))
     found = set()
-    for name in names:
-        parts = name.split(sep)
-        found.update(sep.join(parts[:i]) for i in range(1, len(parts)))
+    for name in ordered:
+        probe = name + sep
+        i = bisect.bisect_left(ordered, probe)
+        if i < len(ordered) and ordered[i].startswith(probe):
+            found.add(name)
     return found
 
 
