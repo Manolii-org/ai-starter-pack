@@ -8,9 +8,10 @@ name: Muse Code fallback review (reusable)
 # scripts/ci/muse_review_worker.py; see docs/muse-pr-review.md.
 #
 # Two kinds of caller, one implementation:
-# - the Codex Trusted Review Worker (codex-review-worker.yml) has already
-#   decided. It passes codex_unavailable: 'true' and runs this file from its
-#   own trusted revision (pack_repository: github.repository);
+# - a caller that has already decided passes codex_unavailable: 'true': the
+#   Codex Trusted Review Worker (codex-review-worker.yml), which runs this file
+#   from its own trusted revision (pack_repository: github.repository), and
+#   the hosted Codex automation (its muse_fallback output);
 # - a repository's own inline Codex PR review passes its Codex CLI exit code and
 #   the name of the artifact holding its redacted Codex output. The decide job
 #   reads only the error tail of that output (`muse_review_worker.py classify`).
@@ -35,7 +36,7 @@ on:
         type: string
         required: true
       codex_unavailable:
-        description: "'true' when the caller has already decided that Codex could not review this head (trusted worker only)."
+        description: "'true' when the caller has already decided that Codex could not review this head (the trusted worker, the hosted automation, or an inline review that classifies its own Codex events)."
         type: string
         default: ""
       codex_rc:
