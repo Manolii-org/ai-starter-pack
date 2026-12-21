@@ -1039,8 +1039,10 @@ and the step fails without `GH_PAT`.
 Warn-only advisory for pull requests: measures the cyclomatic complexity
 (Lizard CCN) of every function in the files a PR adds or modifies, on the head
 version **and** the merge-base version, and reports what the change made
-worse. There is no enforce mode: findings and handled errors never fail the
-job (only the runner itself can, for example at the 10-minute job timeout).
+worse. There is no enforce mode: findings, handled errors and slow steps never
+fail the job. Each step has its own timeout and continues on error, and the
+steps' limits sum to less than the 25-minute job timeout, so a slow step ends
+the run `inert`; only a runner failure can turn the check red.
 
 Reported (per function, matched by Lizard's long name, so the parameter list is
 part of the identity):
@@ -1068,8 +1070,8 @@ escaped before they reach a workflow command or Markdown.
 
 **Activation.** `activation` is `active` when the measurement ran and `inert`
 when nothing could be (the event is not a `pull_request`, the script was not
-checked out at the pinned revision, Lizard is missing, or there is no merge
-base with the base branch: use a full-history checkout). `active` does not
+checked out at the pinned revision, Lizard is missing, a step timed out, or
+there is no merge base with the base branch: use a full-history checkout). `active` does not
 promise that a file was measured: selected files over 512 KiB are skipped with
 a note, so a run can be `active` with `findings=0`. Every inert run emits `::warning::complexity-advisory INERT: ...`
 and still passes (`docs/workflow-outcome-convention.md`). `findings` is the
@@ -1087,8 +1089,8 @@ hash. The script comes from the pack commit pinned in your `uses:` line
 
 **Check name.** The called job id is `advisory` with no `name:`, so the check is
 `<caller job name> / advisory` (`complexity / advisory` below). Do not bind it
-as a required check: it is warn-only and can only fail through the runner
-itself (for example the job timeout).
+as a required check: it is warn-only and can only fail through a runner
+failure.
 
 ```yaml
 jobs:

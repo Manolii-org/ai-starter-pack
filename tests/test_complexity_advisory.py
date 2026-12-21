@@ -513,7 +513,7 @@ def test_job_outputs_fall_back_to_the_gate_when_nothing_was_measured() -> None:
     outputs = spec()["jobs"]["advisory"]["outputs"]
     assert outputs["activation"] == (
         "${{ steps.measure.outputs.activation || steps.inert.outputs.activation"
-        " || steps.gate.outputs.activation }}")
+        " || steps.unfinished.outputs.activation || steps.gate.outputs.activation }}")
     assert outputs["findings"] == "${{ steps.measure.outputs.findings || '0' }}"
 
 
@@ -532,4 +532,27 @@ def test_pull_request_tree_is_never_run_as_the_advisory_script() -> None:
 
 def test_failed_pack_checkout_reports_inert(tmp_path: Path) -> None:
     proc, outputs, _ = run_step(tmp_path, "Report inert when the pack checkout did not succeed", {})
+    assert proc.returncode == 0 and outputs == {"activation": "inert"} and "INERT" in proc.stdout
+
+
+def test_step_timeouts_fit_inside_the_job_so_a_slow_step_cannot_turn_it_red() -> None:
+    job = spec()["jobs"]["advisory"]
+    steps = [s for s in job["steps"] if "uses" in s or s.get("id") in ("measure",) or "pip install" in s.get("run", "")]
+    for s in steps:
+        assert s.get("timeout-minutes"), s["name"]
+        assert s.get("continue-on-error") is True, s["name"]
+    total = sum(s.get("timeout-minutes", 0) for s in job["steps"])
+    assert total < job["timeout-minutes"]
+    # The analysis budget (default 300 s) ends before the measure step's own limit.
+    assert 300 < step("Measure complexity")["timeout-minutes"] * 60
+
+
+def test_fractional_max_annotations_is_accepted_not_inert() -> None:
+    args = ca.build_parser().parse_args(["--base-ref=origin/main", "--max-annotations=2.5"])
+    assert args.max_annotations == 2
+
+
+def test_unfinished_measurement_reports_inert(tmp_path: Path) -> None:
+    assert "steps.measure.outcome != 'success'" in step("Report inert when the measurement did not finish")["if"]
+    proc, outputs, _ = run_step(tmp_path, "Report inert when the measurement did not finish", {})
     assert proc.returncode == 0 and outputs == {"activation": "inert"} and "INERT" in proc.stdout

@@ -97,11 +97,11 @@ jobs:
   # No `name:` — a caller binding `jobs.complexity` reports `complexity / advisory`.
   advisory:
     runs-on: ${{ inputs.runs_on }}
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       contents: read
     outputs:
-      activation: ${{ steps.measure.outputs.activation || steps.inert.outputs.activation || steps.gate.outputs.activation }}
+      activation: ${{ steps.measure.outputs.activation || steps.inert.outputs.activation || steps.unfinished.outputs.activation || steps.gate.outputs.activation }}
       findings: ${{ steps.measure.outputs.findings || '0' }}
     steps:
       - name: Event gate
@@ -143,6 +143,7 @@ jobs:
 
       - name: Checkout pull request (full history for the merge base)
         if: steps.gate.outputs.run == 'true'
+        timeout-minutes: 5
         continue-on-error: true
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -154,6 +155,7 @@ jobs:
       - name: Checkout advisory script (this workflow's own revision)
         id: pack_checkout
         if: steps.gate.outputs.run == 'true' && steps.pack.outputs.ref != ''
+        timeout-minutes: 2
         continue-on-error: true
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -179,6 +181,7 @@ jobs:
 
       - name: Setup Python
         if: steps.gate.outputs.run == 'true'
+        timeout-minutes: 3
         continue-on-error: true
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
@@ -186,6 +189,8 @@ jobs:
 
       - name: Install Lizard (hash-pinned)
         if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome == 'success'
+        timeout-minutes: 3
+        continue-on-error: true
         shell: bash
         run: |
           # Lizard 1.26.1 and its two pure-Python dependencies, by hash. A failed
@@ -198,6 +203,8 @@ jobs:
 
       - name: Measure complexity
         if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome == 'success'
+        timeout-minutes: 6
+        continue-on-error: true
         id: measure
         shell: bash
         env:
@@ -223,3 +230,12 @@ jobs:
             echo "::warning::complexity-advisory INERT: the advisory script could not run (exit $rc); nothing was measured"
           fi
           exit 0
+
+      - name: Report inert when the measurement did not finish
+        id: unfinished
+        if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome == 'success' && steps.measure.outcome != 'success'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          echo "activation=inert" >> "$GITHUB_OUTPUT"
+          echo "::warning::complexity-advisory INERT: the measurement did not finish (step timeout or cancellation); nothing was reported"

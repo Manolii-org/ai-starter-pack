@@ -406,6 +406,11 @@ def analyse(changes: list[Change], threshold: int, deadline: float) -> tuple[lis
     return sort_findings(findings), stats, notes
 
 
+def _whole_number(text: str) -> int:
+    """Accept `2` and `2.5` alike: workflow `number` inputs may arrive as floats."""
+    return int(float(text))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base-ref", default="", help="base branch ref, e.g. origin/main")
@@ -414,7 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--extensions", default=DEFAULT_EXTENSIONS)
     parser.add_argument("--paths-ignore", default="")
     parser.add_argument("--ccn-threshold", default=str(DEFAULT_THRESHOLD))
-    parser.add_argument("--max-annotations", type=int, default=DEFAULT_MAX_ANNOTATIONS)
+    parser.add_argument("--max-annotations", type=_whole_number, default=DEFAULT_MAX_ANNOTATIONS)
     parser.add_argument("--time-budget", type=float, default=300.0)
     return parser
 
