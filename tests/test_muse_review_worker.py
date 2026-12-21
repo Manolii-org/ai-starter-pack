@@ -354,17 +354,20 @@ def _codex_output(tmp_path, text):
 
 @pytest.mark.parametrize("rc,text,expected", [
     ("1", "ERROR: You've hit your usage limit. Upgrade to Pro", "quota"),
-    ("1", "stream error: exceeded retry limit, last status: 429 rate_limit_exceeded", "quota"),
-    ("2", "Quota exceeded for this plan", "quota"),
-    ("1", "unexpected status 401 Unauthorized: token expired", "auth"),
-    ("1", "Authentication failed; sign in again", "auth"),
-    ("0", "usage limit", ""),               # a clean run has its own review
-    ("124", "usage limit", ""),             # a timeout is a Codex failure, not unavailability
+    ("1", "ERROR: stream error: exceeded retry limit, last status: 429 rate_limit_exceeded", "quota"),
+    ("1", "[2026-12-21T12:00:00] ERROR: Quota exceeded for this plan", "quota"),
+    ("2", "\x1b[31mError:\x1b[0m Quota exceeded for this plan", "quota"),
+    ("1", "error: unexpected status 401 Unauthorized: token expired", "auth"),
+    ("1", "ERROR: Authentication failed; sign in again", "auth"),
+    ("1", "Quota exceeded for this plan", ""),  # not the CLI's error diagnostic
+    ("0", "ERROR: usage limit", ""),           # a clean run has its own review
+    ("124", "ERROR: usage limit", ""),         # a timeout is a Codex failure, not unavailability
     ("1", "thread panicked at index out of bounds", ""),
-    ("", "usage limit", ""),                 # Codex never ran (skipped step)
-    ("1\n", "usage limit", ""),
-    ("-1", "usage limit", ""),
-    ("1; rm", "usage limit", ""),
+    ("1", "ERROR: thread panicked at index out of bounds", ""),
+    ("", "ERROR: usage limit", ""),            # Codex never ran (skipped step)
+    ("1\n", "ERROR: usage limit", ""),
+    ("-1", "ERROR: usage limit", ""),
+    ("1; rm", "ERROR: usage limit", ""),
 ])
 def test_codex_unavailable_reads_only_a_failed_runs_quota_or_sign_in_error(tmp_path, rc, text, expected):
     assert worker.codex_unavailable(rc, _codex_output(tmp_path, text)) == expected
@@ -374,6 +377,24 @@ def test_codex_unavailable_reads_only_the_error_tail(tmp_path):
     # A review of rate-limiting code early in the output is not the run's error.
     text = "reviewing the rate limit middleware\n" + "x" * worker.CODEX_TAIL_BYTES + "\nsegfault\n"
     assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+
+
+@pytest.mark.parametrize("text", [
+    # Review text that discusses auth or quotas, then a crash: a Codex failure.
+    "Reviewing authentication middleware\nthread panicked at index out of bounds\n",
+    "The usage limit check looks wrong.\n401 handling is missing.\nsegmentation fault\n",
+    # An error-looking line inside the review, followed by more output, is not terminal.
+    "ERROR: rate limit handling is wrong in api.ts\n" + "finding\n" * worker.CODEX_LAST_LINES,
+])
+def test_codex_unavailable_ignores_review_text_and_classifies_only_the_terminal_error(tmp_path, text):
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+
+
+def test_codex_unavailable_uses_the_last_error_line(tmp_path):
+    text = "ERROR: usage limit reached\nretrying\nERROR: thread panicked\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+    text = "ERROR: transient stream error\nERROR: You've hit your usage limit\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == "quota"
 
 
 def test_codex_unavailable_without_output_is_not_unavailability(tmp_path):

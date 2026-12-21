@@ -69,6 +69,11 @@ CODEX_TAIL_BYTES = 16_384
 # its sign-in was refused. Matched only on the error tail of a failed Codex run.
 CODEX_QUOTA = re.compile(r"quota|rate[\s_-]*limit|usage[\s_-]*limit|plan[\s_-]*limit|out of credits", re.IGNORECASE)
 CODEX_AUTH = re.compile(r"\b401\b|unauthori[sz]ed|invalid[\s_-]*(api[\s_-]*)?key|authentication", re.IGNORECASE)
+# The Codex CLI's own error diagnostic: `ERROR: ...`, `error: ...` or
+# `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
+CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+CODEX_LAST_LINES = 5
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -365,9 +370,10 @@ def codex_unavailable(rc: str, output: Path | None) -> str:
     """Why a caller's Codex review could not review the head, or '' when Muse must not stand in.
 
     'quota' when the Codex CLI exited with an error that names a usage, plan or
-    rate limit; 'auth' when it names a refused sign-in. Only the error tail of
-    the caller's already-redacted Codex output is read, and only to match these
-    closed patterns. A clean exit, a timeout (124), a missing output or any
+    rate limit; 'auth' when it names a refused sign-in. Only the CLI's own
+    terminal error diagnostic (an `ERROR:` line among the last lines of the
+    caller's already-redacted output) is matched against these closed
+    patterns; review text never is. A clean exit, a timeout (124), a missing output or any
     other failure is a Codex failure, never a reason for a substitute review.
     """
     if not re.fullmatch(r"[0-9]{1,3}", rc or "") or int(rc) in (0, 124) or output is None:
@@ -379,10 +385,26 @@ def codex_unavailable(rc: str, output: Path | None) -> str:
             tail = stream.read().decode("utf-8", "replace")
     except OSError:
         return ""
-    if CODEX_QUOTA.search(tail):
+    error = _terminal_error(tail)
+    if CODEX_QUOTA.search(error):
         return "quota"
-    if CODEX_AUTH.search(tail):
+    if CODEX_AUTH.search(error):
         return "auth"
+    return ""
+
+
+def _terminal_error(tail: str) -> str:
+    """The CLI's last error diagnostic, only if it is among the final lines of output.
+
+    A failed run ends with the CLI's own error. Review text earlier in the
+    output that merely discusses authentication or quotas is never classified,
+    so a crash after such text is a Codex failure, not unavailability.
+    """
+    lines = [line.strip() for line in ANSI.sub("", tail).splitlines() if line.strip()]
+    for line in reversed(lines[-CODEX_LAST_LINES:]):
+        match = CODEX_ERROR_LINE.match(line)
+        if match:
+            return match.group(1)
     return ""
 
 

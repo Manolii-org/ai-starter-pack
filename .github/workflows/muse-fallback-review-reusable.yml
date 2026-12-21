@@ -14,7 +14,8 @@ name: Muse Code fallback review (reusable)
 #   the hosted Codex automation (its muse_fallback output);
 # - a repository's own inline Codex PR review passes its Codex CLI exit code and
 #   the name of the artifact holding its redacted Codex output. The decide job
-#   reads only the error tail of that output (`muse_review_worker.py classify`).
+#   reads only the CLI's terminal `ERROR:` diagnostic at the end of that output
+#   (`muse_review_worker.py classify`); review text never counts.
 #   Gate the calling job on a non-zero exit code so a clean Codex run starts
 #   no runner here at all.
 #

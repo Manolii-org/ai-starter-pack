@@ -122,8 +122,10 @@ Codex job:
 ```
 
 - **Decide.** A credential-free job reads only the last 16 KB of the caller's
-  already-redacted Codex output (`muse_review_worker.py classify`). Muse stands
-  in only for a non-zero, non-timeout Codex exit whose error names a usage,
+  already-redacted Codex output (`muse_review_worker.py classify`), and of that
+  only the CLI's own terminal error diagnostic (an `ERROR:` line among the last
+  five lines). Review text that discusses authentication or quotas never
+  counts. Muse stands in only for a non-zero, non-timeout Codex exit whose error names a usage,
   plan or rate limit (`codex_quota`) or a refused sign-in (`codex_auth`). A
   crash, a timeout, a withheld or missing output, or a clean run never hands
   off.
