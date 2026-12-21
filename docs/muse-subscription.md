@@ -97,6 +97,8 @@ recorded as `task_tier` in the receipt and bound into completed-result reuse.
 Which models a tier maps to is a model-routing decision for the caller's own
 change process; this helper only applies the file.
 
+**No shell.** `--no-shell` keeps the workspace write tools and disables the shell tool, for bounded editing such as a repair leg whose diff a separate publisher validates. It is refused with `--read-only` or `--probe`, and enters the reuse identity only when used.
+
 **Probe.** `--probe` (with an explicit `--workdir`, optionally `--output-schema`)
 runs one tool-less turn (`--preset empty`, no shell, no write, no session log, one
 step) and succeeds only if the requested model is verified under the terminal's
