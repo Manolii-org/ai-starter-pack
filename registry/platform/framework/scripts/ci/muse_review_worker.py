@@ -232,7 +232,7 @@ def hold_labels(policy) -> frozenset[str]:
     if (not isinstance(held, list) or len(held) > MAX_HOLD_LABELS
             or not all(isinstance(name, str) and name.strip() for name in held)):
         raise ValueError(f"{POLICY_PATH} hold_labels must be a list of at most {MAX_HOLD_LABELS} label names")
-    return frozenset({REVIEW_OPT_OUT, *held})
+    return frozenset({REVIEW_OPT_OUT, *(name.casefold() for name in held)})
 
 
 def repository_holds(repo: str, token: str) -> frozenset[str]:
@@ -248,16 +248,22 @@ def repository_holds(repo: str, token: str) -> frozenset[str]:
 
 
 def held_by(pr: dict, holds: frozenset[str] = frozenset({REVIEW_OPT_OUT})) -> str:
-    """The first hold label the live PR carries, or '' when none."""
+    """The first hold label the live PR carries, or '' when none.
+
+    GitHub label names are case-insensitive, so both sides are case-folded
+    (as the Codex lane does); the label is reported as the PR spells it.
+    """
+    folded = {hold.casefold() for hold in holds}
     for label in pr.get("labels") or []:
-        if isinstance(label, dict) and label.get("name") in holds:
-            return label["name"]
+        name = label.get("name") if isinstance(label, dict) else None
+        if isinstance(name, str) and name.casefold() in folded:
+            return name
     return ""
 
 
 def opted_out(pr: dict) -> bool:
     """True when the live PR carries the AI-review opt-out label."""
-    return held_by(pr) == REVIEW_OPT_OUT
+    return held_by(pr).casefold() == REVIEW_OPT_OUT
 
 
 def already_reviewed(reviews: list, head: str, base: str) -> bool:

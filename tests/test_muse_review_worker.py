@@ -419,6 +419,16 @@ def test_repository_hold_added_during_the_review_publishes_nothing(monkeypatch):
     assert not _posts(fake)
 
 
+@pytest.mark.parametrize("label,policy", [("Human-Merge", HOLD_POLICY), ("SKIP-AI-REVIEW", None),
+                                          ("human-merge", {"hold_labels": ["Human-Merge"]})])
+def test_hold_labels_match_case_insensitively(monkeypatch, label, policy):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(label,)], policy=policy)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
 def test_labels_outside_the_policy_do_not_hold(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], labels=[("human-merge",)])  # No policy file: opt-out only.
     assert _review_with(monkeypatch, fake) == 0
