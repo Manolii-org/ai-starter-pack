@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add the GitHub Actions secrets contract as a platform standard: `docs/gha-secrets-contract.md`, the per-repo `config/gha-secrets.yaml` manifest (`schemas/gha-secrets.schema.json`, starter in `templates/gha-secrets/`), an offline and `--doppler` online checker (`scripts/check_gha_secret_contract.py`, including the `GET /v3/integrations` one-repo-level-sync check), and a separate PreToolUse guard (`scripts/gha_secrets_guard.py`, its own hook entry) that blocks Doppler sync and secret writes and `gh secret` writes until the contract check has been acked or an audited override recorded.
 - Codex subscription automation can hold a review whose reviewer would be the PR's own authoring provider (`review_independence` input, off by default; reason `review_independence_wait`). The authoring provider comes from an `X-Authoring-Provider` trailer, or else from `X-Originating-Agent`. Hosted results also carry the selected slot's committed consent `account_sha256`.
 - Codex review: add the dark, report-only `Codex Review Requeue Plan` that lists pre-start quota refusals safe to rearm on an unchanged head (`REVIEW_REQUEUE_ENABLED`); it never re-requests a review.
 - Add `pr-ownership-sweep-reusable.yml`: a label-only sweep keyed on the `follow-through-owner:v1` declaration (`needs-owner` after a grace period, `parked` for idle drafts, close candidates listed for a human). Report mode by default; never closes or comments.

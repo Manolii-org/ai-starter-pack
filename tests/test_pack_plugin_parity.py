@@ -113,3 +113,26 @@ def test_exact_release_subject_and_contract_are_present_in_each_distribution():
         assert 'SCHEMA = "agent-release-subject/v1"' in runtime.read_text()
         assert '"execution_authorized": False' in runtime.read_text()
         assert "Shipping the helper alone is preparation" in contract.read_text()
+
+
+def test_plugin_ships_the_gha_secrets_guard_as_its_own_pre_tool_hook() -> None:
+    """The contract guard is a separate hook entry and module, bundled with its checker."""
+    hooks = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
+    entries = [
+        g for g in hooks
+        if any("scripts/gha_secrets_guard.py" in h["command"] for h in g["hooks"])
+    ]
+    assert len(entries) == 1 and entries[0]["matcher"] == "Bash|mcp__.*"
+    # The existing routing/path guard entry is untouched and still runs the original hook.
+    assert any("scripts/pre-tool-use.py" in h["command"] for g in hooks for h in g["hooks"])
+    for name in ("gha_secrets_guard.py", "check_gha_secret_contract.py"):
+        assert (PLUGIN_ROOT / "scripts" / name).read_text() == (ROOT / "scripts" / name).read_text()
+    assert (PLUGIN_ROOT / "schemas" / "gha-secrets.schema.json").is_file()
+
+
+def test_gha_secrets_guard_is_wired_without_touching_the_existing_pre_tool_hook() -> None:
+    """Canonical settings template: its own entry, the original hook command unchanged."""
+    jinja = (ROOT / ".claude" / "settings.json.jinja").read_text()
+    assert "python3 scripts/gha_secrets_guard.py" in jinja
+    assert "python3 scripts/pre-tool-use.py" in jinja
+    assert "gha_secrets_guard" not in (ROOT / "scripts" / "pre-tool-use.py").read_text()

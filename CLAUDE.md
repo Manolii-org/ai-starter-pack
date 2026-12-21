@@ -218,6 +218,7 @@ src/
 - **Bootstrap:** {how a session loads secrets — hook, script, or `doppler run`}
 - **Exceptions:** {secrets NOT in Doppler, e.g. `DATABASE_URL` via a platform integration}
 - If this repo belongs to a larger ecosystem, its orchestrator repo documents the full secrets topology — link it here.
+- **GitHub Actions secrets:** if `config/gha-secrets.yaml` exists, read `docs/gha-secrets-contract.md` before changing a Doppler sync, a Doppler secret or a GitHub Actions secret, and run `python3 scripts/check_gha_secret_contract.py --ack <owner/repo>` first (the change-time guard blocks the write otherwise).
 
 ## Quality Gate
 
