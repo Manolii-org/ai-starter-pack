@@ -54,6 +54,8 @@ SESSION_WAIT_SECONDS = 1250
 MIN_GUEST_SECONDS = 120
 MD_UNSAFE = re.compile(r"([\\`*_\[\]()<>#|~!])")
 STATES = frozenset({"completed", "held", "blocked_credentials", "blocked_quota", "failed"})
+# blocked_quota reasons that mean the subscription is low, so Muse may stand in.
+MUSE_LOW_CAPACITY = frozenset({"subscription_quota_exhausted", "profile_capacity_exhausted"})
 MAX_PR_TITLE_BYTES = 1024
 MAX_PR_BODY_BYTES = 64 * 1024
 # Demand shaping (opt-in `skip_paths`): fixed reason, never PR-derived text.
@@ -114,6 +116,21 @@ def enabled():
 def _output(**values):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         stream.writelines(f"{key}={value}\n" for key, value in values.items())
+
+
+def muse_handoff(target, result):
+    """Step outputs that hand this head to the Muse Code fallback, or none.
+
+    Only when the subscription is low on capacity: its quota is exhausted or
+    every eligible profile is at its usage ceiling. A busy session, missing
+    credentials, a hold or a failure never hand off. The caller's Muse job runs
+    muse-fallback-review-reusable.yml with these values (docs/muse-pr-review.md).
+    """
+    if (result.get("state") != "blocked_quota" or result.get("reason") not in MUSE_LOW_CAPACITY
+            or not re.fullmatch(r"[0-9a-f]{40}", str(target.get("head_sha") or ""))):
+        return {}
+    return {"muse_fallback": "true", "muse_pr_number": str(int(target["pull_request"])),
+            "muse_head_sha": target["head_sha"]}
 
 
 def _state_dir():
@@ -921,7 +938,7 @@ def main(argv):
                       f"`{target['base_sha']}...{target['head_sha']}`: **{coverage['status']}** "
                       f"(`{coverage['reason']}`). Missing roles: "
                       + ("selection unavailable" if missing is None else ", ".join(missing) or "none"), file=stream)
-        _output(state=result["state"])
+        _output(state=result["state"], **muse_handoff(target, result))
         if (state / "packet").is_dir():
             _output(packet=f"codex-automation-packet-{target['pull_request']}-{target['head_sha']}",
                     pr_number=str(int(target["pull_request"])), expected_head=target["head_sha"],

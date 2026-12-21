@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Muse Code fallback reviewer for the Codex review function.
 
-Codex is the primary reviewer. The default-branch `Codex Trusted Review Worker`
-runs this file (from its trusted revision, in a separate job) only when its own
+Codex is the primary reviewer. `muse-fallback-review-reusable.yml` is the only
+workflow that runs this file. A repository's own inline Codex review calls it
+after a failed Codex run, and `classify` decides from the error tail of that
+run's redacted output whether Codex was out of quota or refused sign-in.
+The default-branch `Codex Trusted Review Worker` calls it
+(from its trusted revision, in a separate job) only when its own
 trusted Codex run reported the code lane for an admitted head blocked because
 the Codex subscription is low on capacity (`codex_review_worker.result_outputs`).
 Muse inherits that admission: the same request workflow, enable switches,
@@ -56,6 +60,15 @@ MIN_CLI = (1, 4, 9)
 MAX_FINDINGS = 20
 BLOCKING_SEVERITIES = ("P0", "P1")
 API = "https://api.github.com"
+DOPPLER_SECRET_URL = "https://api.doppler.com/v3/configs/config/secret"
+DOPPLER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+KEY_NAME = "MUSE_CODE_SUBSCRIPTION_KEY"
+MAX_KEY_RESPONSE = 65_536
+CODEX_TAIL_BYTES = 16_384
+# Closed patterns for "Codex could not review": the account is out of quota, or
+# its sign-in was refused. Matched only on the error tail of a failed Codex run.
+CODEX_QUOTA = re.compile(r"quota|rate[\s_-]*limit|usage[\s_-]*limit|plan[\s_-]*limit|out of credits", re.IGNORECASE)
+CODEX_AUTH = re.compile(r"\b401\b|unauthori[sz]ed|invalid[\s_-]*(api[\s_-]*)?key|authentication", re.IGNORECASE)
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -282,17 +295,109 @@ def _run_muse(runtime, text: str, model: str, key: str, timeout: int) -> str:
     return final
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would re-send the Authorization header elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def doppler_key(token: str, project: str, config: str) -> str:
+    """The Muse key from one Doppler config, read with a read-only service token.
+
+    For callers whose Muse key lives in a secrets manager rather than a GitHub
+    secret. Only the fixed Doppler API host is contacted, redirects are refused
+    and the value is never logged.
+    """
+    if not (DOPPLER_NAME.fullmatch(project or "") and DOPPLER_NAME.fullmatch(config or "")):
+        raise ValueError("MUSE_KEY_DOPPLER_PROJECT and MUSE_KEY_DOPPLER_CONFIG must be Doppler names")
+    query = urllib.parse.urlencode({"project": project, "config": config, "name": KEY_NAME})
+    request = urllib.request.Request(f"{DOPPLER_SECRET_URL}?{query}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "muse-review-worker"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=30) as response:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- fixed https Doppler API host
+            data = response.read(MAX_KEY_RESPONSE + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Doppler refused the Muse key read for {project}/{config} (HTTP {exc.code})") from None
+    if len(data) > MAX_KEY_RESPONSE:
+        raise RuntimeError("Doppler Muse key response is unexpectedly large")
+    raw = _doppler_value(json.loads(data or b"null"))
+    if not raw:
+        raise RuntimeError(f"Doppler config {project}/{config} has no {KEY_NAME}")
+    return raw
+
+
+def _doppler_value(body) -> str:
+    """The secret's computed (else raw) value from a Doppler response, or ''."""
+    value = body.get("value") if isinstance(body, dict) else None
+    if not isinstance(value, dict):
+        return ""
+    raw = value.get("computed") or value.get("raw")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _key() -> str:
+    """The Muse key: the GitHub secret, else read from Doppler when a token is given."""
+    # Taken out of the environment at once, so no later child process inherits it.
+    token = os.environ.pop("MUSE_KEY_DOPPLER_TOKEN", "").strip()
+    key = os.environ.get(KEY_NAME, "").strip()
+    if key or not token:
+        return key
+    return doppler_key(token, os.environ.get("MUSE_KEY_DOPPLER_PROJECT", ""),
+                       os.environ.get("MUSE_KEY_DOPPLER_CONFIG", ""))
+
+
 def _config() -> tuple[str, str, str] | str:
     """(GitHub token, subscription key, model), or a skip reason."""
     if os.environ.get("MUSE_FALLBACK_ENABLED") != "true":
         return "Muse fallback is disabled (vars.MUSE_FALLBACK_ENABLED != 'true')"
-    token, key = os.environ.get("GH_TOKEN", ""), os.environ.get("MUSE_CODE_SUBSCRIPTION_KEY", "").strip()
-    if not token or not key:
-        return "Muse fallback needs GH_TOKEN and the MUSE_CODE_SUBSCRIPTION_KEY secret"
     model = os.environ.get("MUSE_REVIEW_MODEL") or DEFAULT_MODEL
     if model not in MODELS:
         raise ValueError(f"MUSE_REVIEW_MODEL must be one of {', '.join(MODELS)}")
+    token = os.environ.get("GH_TOKEN", "")
+    key = _key() if token else ""
+    if not token or not key:
+        return "Muse fallback needs GH_TOKEN and the MUSE_CODE_SUBSCRIPTION_KEY secret"
     return token, key, model
+
+
+def codex_unavailable(rc: str, output: Path | None) -> str:
+    """Why a caller's Codex review could not review the head, or '' when Muse must not stand in.
+
+    'quota' when the Codex CLI exited with an error that names a usage, plan or
+    rate limit; 'auth' when it names a refused sign-in. Only the error tail of
+    the caller's already-redacted Codex output is read, and only to match these
+    closed patterns. A clean exit, a timeout (124), a missing output or any
+    other failure is a Codex failure, never a reason for a substitute review.
+    """
+    if not re.fullmatch(r"[0-9]{1,3}", rc or "") or int(rc) in (0, 124) or output is None:
+        return ""
+    try:
+        with output.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - CODEX_TAIL_BYTES))
+            tail = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    if CODEX_QUOTA.search(tail):
+        return "quota"
+    if CODEX_AUTH.search(tail):
+        return "auth"
+    return ""
+
+
+def classify(args) -> int:
+    """Write `fallback` and `reason` step outputs for the reusable workflow."""
+    if args.handoff == "true":
+        reason = "codex_worker"  # The trusted Codex worker has already decided.
+    else:
+        cause = codex_unavailable(args.rc, Path(args.output) if args.output else None)
+        reason = f"codex_{cause}" if cause else ""
+    lines = f"fallback={'true' if reason else 'false'}\nreason={reason}\n"
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        stream.write(lines)
+    print(lines.strip().replace("\n", " "))
+    return 0
 
 
 def run(args) -> int:
@@ -350,13 +455,18 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("fallback",))
-    parser.add_argument("--pr", required=True, help="PR number handed off by the Codex worker")
-    parser.add_argument("--head", required=True, help="head commit handed off by the Codex worker")
-    parser.add_argument("--timeout", type=int, default=900)
+    commands = parser.add_subparsers(dest="command", required=True)
+    fallback = commands.add_parser("fallback", help="review the handed-off head with Muse Code")
+    fallback.add_argument("--pr", required=True, help="PR number handed off by the Codex review")
+    fallback.add_argument("--head", required=True, help="head commit handed off by the Codex review")
+    fallback.add_argument("--timeout", type=int, default=900)
+    decide = commands.add_parser("classify", help="decide whether Muse stands in for a Codex run")
+    decide.add_argument("--handoff", default="", help="'true' when the trusted Codex worker already decided")
+    decide.add_argument("--rc", default="", help="the caller's Codex CLI exit code")
+    decide.add_argument("--output", default="", help="the caller's redacted Codex output file")
     args = parser.parse_args(argv)
     try:
-        return run(args)
+        return classify(args) if args.command == "classify" else run(args)
     except (OSError, ValueError, RuntimeError, urllib.error.URLError, KeyError) as exc:
         print(f"::error::Muse review failed safely: {type(exc).__name__}: {exc}")
         return 2
