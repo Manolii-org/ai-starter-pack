@@ -362,8 +362,15 @@ def build_command(executable: str, model: str, args, prompt_snapshot: Path, work
                 "--prompt-file", str(prompt_snapshot)]
     if probe:
         command += ["--preset", "empty", "--disable-shell", "--disable-write", "--no-session-log"]
-        if getattr(args, "output_schema", None):
-            command += ["--output-schema", str(args.output_schema.resolve())]
+        schema = getattr(args, "output_schema", None)
+        if schema is not None:
+            # Refuse an invocation that would split evidence from execution:
+            # restoring the previous receipt would otherwise reuse a result
+            # produced against a different schema than the one it recorded.
+            snapshot = getattr(args, "output_schema_bytes", None)
+            if snapshot is not None and schema.read_bytes() != snapshot:
+                raise ValueError("output schema changed after the digest was recorded")
+            command += ["--output-schema", str(schema.resolve())]
         command += ["--workspace", str(workdir)]
     elif args.read_only:
         command.extend(["--disable-write", "--disable-shell"])
@@ -443,8 +450,15 @@ def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
     # invocation keeps the exact receipt it always had.
     schema = getattr(args, "output_schema", None)
     contract = getattr(args, "status_contract", "pack")
+    schema_digest = None
+    if schema is not None:
+        # Read once into a protected snapshot so the digest and the provider
+        # invocation cannot disagree because a caller mutated the file
+        # between them.
+        args.output_schema_bytes = schema.read_bytes()
+        schema_digest = digest(args.output_schema_bytes.decode("utf-8"))
     for name, value in (("task_tier", getattr(args, "task_tier", None)), ("probe", getattr(args, "probe", False)),
-                        ("output_schema_sha256", digest(schema.read_text(encoding="utf-8")) if schema else None),
+                        ("output_schema_sha256", schema_digest),
                         ("status_contract", contract if contract != "pack" else None)):
         if value:
             identity[name] = value
@@ -453,14 +467,22 @@ def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
 
 def preflight_cli(executable: str, clean: dict, receipt: dict) -> None:
     """Attest version and sandbox default before any credential is injected."""
-    version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
-                             text=True, timeout=15, check=False)
+    try:
+        version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
+                                 text=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        # An unresponsive CLI cannot be attested; treat it as a refusal so the
+        # master status contract still writes a blocked_auth receipt.
+        raise SetupBlocked("Muse CLI --version did not answer within 15 seconds") from exc
     version_text = (version.stdout + version.stderr).strip()
     match = re.search(r"\bmuse(?:\s+code)?\s+(\d+)\.(\d+)\.(\d+)\b", version_text, re.IGNORECASE)
     if version.returncode or not match or tuple(map(int, match.groups())) < (1, 4, 9):
         raise SetupBlocked("Muse CLI 1.4.9 or newer is required before credential injection")
-    help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
-                                 text=True, timeout=15, check=False)
+    try:
+        help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
+                                     text=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise SetupBlocked("Muse CLI exec --help did not answer within 15 seconds") from exc
     help_text = help_result.stdout + help_result.stderr
     if help_result.returncode or "sandbox are ON by default" not in help_text:
         raise SetupBlocked("Installed CLI does not attest the expected sandbox default")
