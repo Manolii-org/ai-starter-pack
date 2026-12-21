@@ -1,0 +1,34 @@
+# Report-only planner for pre-start quota refusals. Dark unless the repository
+# variable REVIEW_REQUEUE_ENABLED is 'true'. It never re-runs a model, re-runs a
+# workflow or edits a pull request; it lists lanes that a new review request
+# could safely rearm (see docs/codex-review-coverage.md).
+name: Codex Review Requeue Plan
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+concurrency:
+  group: codex-review-requeue
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: vars.REVIEW_REQUEUE_ENABLED == 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+    - name: Check out trusted planner
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        ref: ${{ github.workflow_sha }}
+        path: trusted
+        persist-credentials: false
+        sparse-checkout: scripts/ci
+    - name: Report requeue-eligible lanes
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REVIEW_REQUEUE_ENABLED: ${{ vars.REVIEW_REQUEUE_ENABLED }}
+      run: python3 -I trusted/scripts/ci/codex_review_requeue.py report
+'on':
+  workflow_dispatch: {}
+  schedule:
+  - cron: '23 */6 * * *'
