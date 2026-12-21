@@ -11,12 +11,9 @@ on:
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Codex PR Review (advisory)", "Codex Security Diff Scan (advisory)"]
     types: [completed]
-permissions:
-  contents: read
-  pull-requests: write
-  issues: read
-  actions: write
-  id-token: write
+# Each job declares only what it needs: the Muse fallback job never receives
+# the Codex job's OIDC or Actions write grants.
+permissions: {}
 concurrency:
   group: codex-trusted-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
@@ -28,6 +25,12 @@ jobs:
     runs-on: ${{ fromJSON(vars.CODEX_TRUSTED_REVIEW_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 60
     continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      id-token: write
     outputs:
       muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
       pr_number: ${{ steps.worker.outputs.pr_number }}

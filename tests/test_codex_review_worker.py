@@ -540,6 +540,18 @@ def test_workflow_secrets_and_controller_revision_contract():
     )
 
 
+def test_worker_grants_permissions_per_job_only():
+    # Least privilege per job: nothing at workflow level, so the Muse fallback
+    # job never inherits the Codex job's OIDC or Actions write grants.
+    data = yaml.safe_load((ROOT / worker.WORKFLOW).read_text())
+    assert data["permissions"] == {}
+    assert data["jobs"]["execute"]["permissions"] == {
+        "contents": "read", "pull-requests": "write", "issues": "read",
+        "actions": "write", "id-token": "write",
+    }
+    assert all("permissions" in job for job in data["jobs"].values())
+
+
 def test_completed_receipt_requires_full_output_and_host_provider_evidence(metadata):
     value = receipt()
     value["successful_provider_turns"] = 0
