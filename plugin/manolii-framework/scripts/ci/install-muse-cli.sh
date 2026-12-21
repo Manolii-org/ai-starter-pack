@@ -56,4 +56,13 @@ rm -f "$download"
   echo "MUSE_NO_AUTO_UPDATE=1"
 } >> "$GITHUB_ENV"
 echo "$MUSE_INSTALL_DIR" >> "$GITHUB_PATH"
-timeout 30 "$MUSE_INSTALL_DIR/muse" --version
+# Version probe: the binary's first run gets a scrubbed environment and a
+# throwaway home. It cannot reach the Actions command files (GITHUB_ENV,
+# GITHUB_OUTPUT, GITHUB_PATH) or leave state in the home that the later,
+# credential-bearing run uses.
+probe_home="$RUNNER_TEMP/muse-probe-home"
+rm -rf "$probe_home"
+install -d -m 700 "$probe_home"
+trap 'rm -rf "$probe_home"' EXIT
+env -i PATH="$PATH" HOME="$probe_home" MUSE_NO_AUTO_UPDATE=1 MUSE_NO_MODIFY_PATH=1 \
+  timeout 30 "$MUSE_INSTALL_DIR/muse" --version

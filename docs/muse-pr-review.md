@@ -99,7 +99,11 @@ framework. It:
   Muse, such as the `actions-runner-fleet` Codex review fallback, so every
   organisation runs one reviewed Muse version;
 - sets `MUSE_NO_AUTO_UPDATE=1`, which the worker passes through to `muse`, so
-  the binary is not replaced during the run.
+  the binary is not replaced during the run;
+- runs its `muse --version` check with a scrubbed environment (`env -i`) and a
+  throwaway home that it then deletes. That first run cannot reach the
+  Actions command files or leave state in the home used by the later,
+  credential-bearing run.
 
 A download that does not match fails closed, with `does not match its pinned
 sha256`, and installs nothing. To move to a new release, take the version and
