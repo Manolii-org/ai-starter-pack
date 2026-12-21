@@ -42,7 +42,7 @@ The fixtures are built from the documented envelope, not captured from a live CL
 | Tier profiles, model allow-list | Added to the Pack as opt-in `--task-tier`, `--tier-profiles`, `--model`. No profiles ship in the Pack. |
 | `blocked_auth` / `blocked_quota` receipts, master exit codes, usage frames | Added behind `--status-contract master`; default Pack output is unchanged. |
 | Read-only probe with served-model check | Added as `--probe` (the Pack's `--read-only` keeps its meaning). |
-| Receipt fields and `transport` | Left as the Pack's (`transport=native_cli`); master's ledger reads `runtime_provider`, `status`, `completed_at`/`started_at` (always present) and `provider_usage` (present only when the run emitted a valid usage frame; absent means unavailable, not zero). |
+| Receipt fields and `transport` | Left as the Pack's (`transport=native_cli`); master's ledger reads `runtime_provider`, `status`, `completed_at`/`started_at` and, when a valid usage frame was exposed during the run, `provider_usage` (otherwise the field is omitted — receipt consumers must not depend on it being unconditionally present). |
 | Tier escalation from a packet's `allowed_paths` (`--packet`) | Stays with master: it resolves the effective tier before invoking the Pack executor. |
 | Env filter (allow-list vs deny-list), home directory | Pack's stricter allow-list and temporary home are kept. |
 | Oversized event record | Identical: terminal `output_limit_exceeded`, partial deltas kept as final (checked by the parity script). |
@@ -55,12 +55,22 @@ The fixtures are built from the documented envelope, not captured from a live CL
 2. Make `scripts/muse_code_subscription_worker.py` a thin adapter that resolves the
    effective tier (`codex_model_profile.resolve`, `--packet`), resolves the key with
    `resolve_muse_subscription_key` (fallback fetch) into the child environment, then runs the
-   Pack executor with `--task-tier T --tier-profiles FILE --status-contract master`
-   (`--read-only` becomes `--probe`, `--output-schema` passes through), keeping its own
-   CLI so no workflow changes. `--model` and `--task-tier` are mutually exclusive: a caller
-   that names an explicit model takes the override path instead, passing `--model` with
-   `--reasoning-effort` (plus `--tier-profiles` when the model is not the standard model)
-   and omitting `--task-tier`.
+   Pack executor.
+
+   Two invocation paths, since `--task-tier` and `--model` are mutually exclusive:
+
+   - **Tier path** — when the caller did not request a specific model: pass
+     `--task-tier T --tier-profiles FILE --status-contract master`
+     (`--read-only` becomes `--probe`; `--output-schema` passes through).
+   - **Override path** — when the caller requests a specific model: pass
+     `--model M` with `--reasoning-effort E` (omit `--task-tier`, which would
+     collide with `--model` in the parser's mutually exclusive group). Include
+     `--tier-profiles` only when the model is not the standard model and the
+     adapter needs the file's allow-list to authorize it. `--output-schema`
+     passes through; `--read-only` still becomes `--probe` when the request is
+     a probe.
+
+   The adapter keeps its own CLI so no workflow changes.
 3. Vendor or pin the Pack script (SHA-pinned like other Pack components) and its fixtures;
    run `muse-executor-parity.py --require-master` in master CI.
 4. Check receipt consumers: the canary asserts `served_model`, `billing_mode`,
