@@ -38,6 +38,8 @@ RUNTIME_ENV = {
     "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
     "RUNNER_TRACKING_ID",
+    # Keeps the pinned binary (scripts/ci/install-muse-cli.sh) from updating itself mid-run.
+    "MUSE_NO_AUTO_UPDATE",
 }
 
 

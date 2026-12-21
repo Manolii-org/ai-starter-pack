@@ -1,4 +1,8 @@
 name: Codex Trusted Review Worker
+# The auto-merge follow-up binds this completion (and any Muse fallback review it
+# published) to its PR through this title, so it must stay
+# `Codex Trusted Review [pr=N sha=<40-hex>]`.
+run-name: Codex Trusted Review [pr=${{ github.event.workflow_run.pull_requests[0].number }} sha=${{ github.event.workflow_run.head_sha }}]
 # Only GitHub's default-branch workflow_run implementation can obtain OIDC auth.
 # PR request workflows carry no subscription or Doppler credentials.
 on:
@@ -7,12 +11,9 @@ on:
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Codex PR Review (advisory)", "Codex Security Diff Scan (advisory)"]
     types: [completed]
-permissions:
-  contents: read
-  pull-requests: write
-  issues: read
-  actions: write
-  id-token: write
+# Each job declares only what it needs: the Muse fallback job never receives
+# the Codex job's OIDC or Actions write grants.
+permissions: {}
 concurrency:
   group: codex-trusted-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
@@ -24,6 +25,16 @@ jobs:
     runs-on: ${{ fromJSON(vars.CODEX_TRUSTED_REVIEW_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 60
     continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      actions: write
+      id-token: write
+    outputs:
+      muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
+      pr_number: ${{ steps.worker.outputs.pr_number }}
+      head_sha: ${{ steps.worker.outputs.head_sha }}
     steps:
       - name: Check out trusted controller revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -72,3 +83,38 @@ jobs:
           CODEX_REVIEW_ENABLED: ${{ vars.CODEX_REVIEW_ENABLED }}
           CODEX_SECURITY_ENABLED: ${{ vars.CODEX_SECURITY_ENABLED }}
         run: python3 -I trusted/scripts/ci/codex_review_worker.py publish
+
+  muse_fallback:
+    name: Muse Code fallback review (Codex subscription low)
+    # One review function: Codex reviews first. Only when the trusted Codex run
+    # above reports this head's code lane blocked because the Codex account is
+    # low on capacity does Muse Code review the same admitted head. A separate
+    # job, so the Muse key never shares a job with the Codex credentials.
+    needs: execute
+    if: >-
+      needs.execute.outputs.muse_fallback == 'true' &&
+      vars.MUSE_FALLBACK_ENABLED == 'true'
+    runs-on: ${{ fromJSON(vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out trusted controller revision
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Install Muse CLI before any credential is present
+        run: bash trusted/scripts/ci/install-muse-cli.sh
+      - name: Review the exact head and publish one formal Muse review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MUSE_FALLBACK_ENABLED: ${{ vars.MUSE_FALLBACK_ENABLED }}
+          MUSE_REVIEW_MODEL: ${{ vars.MUSE_REVIEW_MODEL }}
+          MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
+          PR_NUMBER: ${{ needs.execute.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.execute.outputs.head_sha }}
+        run: python3 -I trusted/scripts/ci/muse_review_worker.py fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"
