@@ -94,6 +94,9 @@ comparison_line = leg.comparison_line
 # `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
 CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# The CLI's usage footer: `tokens used` then the count, or both on one line.
+TOKEN_COUNT = re.compile(r"[0-9][0-9,]{0,19}")
+USAGE_FOOTER = re.compile(r"tokens used(?:\s*:?\s*[0-9][0-9,]{0,19})?", re.IGNORECASE)
 CODEX_ERROR_EXIT = "1"
 SCHEMA = {
     "type": "object",
@@ -235,16 +238,37 @@ def hold_labels(policy) -> frozenset[str]:
     return frozenset({REVIEW_OPT_OUT, *(name.casefold() for name in held)})
 
 
-def repository_holds(repo: str, token: str) -> frozenset[str]:
-    """Hold labels from the repository's policy on its default branch (never the PR's copy)."""
+def allowed_bases(policy) -> frozenset[str] | None:
+    """The base branches the Codex lane may review, or None when the policy sets none.
+
+    No policy file, or a policy without `allowed_bases`, leaves the base
+    unrestricted (the hold labels still apply). An `allowed_bases` that is not
+    a short, non-empty list of branch names is refused, never read as "any base".
+    """
+    if not isinstance(policy, dict) or "allowed_bases" not in policy:
+        return None
+    bases = policy["allowed_bases"]
+    if (not isinstance(bases, list) or not bases or len(bases) > MAX_HOLD_LABELS
+            or not all(isinstance(name, str) and name.strip() for name in bases)):
+        raise ValueError(f"{POLICY_PATH} allowed_bases must be a non-empty list of at most "
+                         f"{MAX_HOLD_LABELS} branch names")
+    return frozenset(bases)
+
+
+def repository_policy(repo: str, token: str):
+    """The repository's review policy on its default branch (never the PR's copy), or None."""
     try:
-        policy = _api("GET", f"/repos/{repo}/contents/{POLICY_PATH}", token,
-                      accept="application/vnd.github.raw+json")
+        return _api("GET", f"/repos/{repo}/contents/{POLICY_PATH}", token,
+                    accept="application/vnd.github.raw+json")
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
             raise
-        policy = None
-    return hold_labels(policy)
+        return None
+
+
+def repository_holds(repo: str, token: str) -> frozenset[str]:
+    """Hold labels from the repository's policy on its default branch (never the PR's copy)."""
+    return hold_labels(repository_policy(repo, token))
 
 
 def held_by(pr: dict, holds: frozenset[str] = frozenset({REVIEW_OPT_OUT})) -> str:
@@ -494,9 +518,23 @@ def _terminal_error(tail: str) -> str:
     never classified: a crash or any other output after it is a Codex failure,
     not unavailability.
     """
-    lines = [line.strip() for line in ANSI.sub("", tail).splitlines() if line.strip()]
+    lines = _without_usage_footer(
+        [line.strip() for line in ANSI.sub("", tail).splitlines() if line.strip()])
     match = CODEX_ERROR_LINE.match(lines[-1]) if lines else None
     return match.group(1) if match else ""
+
+
+def _without_usage_footer(lines: list[str]) -> list[str]:
+    """The output lines without the CLI's trailing usage footer, if it has one.
+
+    The CLI appends `tokens used` and a count after its error when the turn had
+    already reported usage; only that exact footer is removed, nothing else.
+    """
+    if len(lines) >= 2 and lines[-2].casefold() == "tokens used" and TOKEN_COUNT.fullmatch(lines[-1]):
+        return lines[:-2]
+    if lines and USAGE_FOOTER.fullmatch(lines[-1]):
+        return lines[:-1]
+    return lines
 
 
 def _step_output(**values: str) -> None:
@@ -565,21 +603,27 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
 
 
 def _live_refusal(pr: dict, repo: str, head: str, admitted: str,
-                  holds: frozenset[str] = frozenset({REVIEW_OPT_OUT})) -> str:
+                  holds: frozenset[str] = frozenset({REVIEW_OPT_OUT}),
+                  bases: frozenset[str] | None = None) -> str:
     """Why the live PR no longer admits this Muse review, or '' when it still does."""
     if live_head(pr, repo) != head:
         return "the PR is closed, a draft, from a fork, or has a newer head"
     if (label := held_by(pr, holds)):
         return f"the PR carries the hold label `{label}`"
+    # The base commit alone cannot show a retarget to another branch at the
+    # same commit, so the live base branch is checked against the policy too.
+    if bases is not None and (pr.get("base") or {}).get("ref") not in bases:
+        return "the PR's base branch is outside the repository's allowed bases"
     if comparison_moved(pr, admitted):
         return "the PR's base moved since Codex admitted this comparison"
     return ""
 
 
 def review(args, repo: str, number: int, head: str, token: str, key: str, model: str, base: str = "") -> int:
-    holds = repository_holds(repo, token)
+    policy = repository_policy(repo, token)
+    holds, bases = hold_labels(policy), allowed_bases(policy)
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    if (skip := _live_refusal(pr, repo, head, base, holds)):
+    if (skip := _live_refusal(pr, repo, head, base, holds, bases)):
         print(f"Skipped: {skip}.")
         return 0
     compared = comparison_base(pr, base)
@@ -597,7 +641,8 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
     event, body = render(result, head, model, compared)
-    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo, head, base, holds)):
+    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token),
+                              repo, head, base, holds, bases)):
         print(f"Skipped publish: {skip}.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,

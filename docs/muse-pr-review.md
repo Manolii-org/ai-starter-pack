@@ -44,7 +44,10 @@ Codex review.
    `human-merge`, `security-remediation`), the same holds the Codex lane obeys.
    With no policy file only `skip-ai-review` holds; a policy the worker cannot
    read, or whose `hold_labels` is not a short list of label names, stops the
-   run before the diff is fetched. When the caller handed
+   run before the diff is fetched. When that policy sets `allowed_bases`, the
+   PR's live base branch must be one of them, so a retarget to another branch
+   at the same commit is skipped too; a malformed `allowed_bases` stops the
+   run, and a policy without it leaves the base unrestricted. When the caller handed
    off the base commit Codex admitted (`base_sha`), the PR's live base must
    still be that commit: a PR retargeted since admission is skipped, not
    reviewed against the old comparison.
@@ -70,7 +73,7 @@ Codex review.
 8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
 9. Before publishing, the fallback re-checks the live PR the same way: head,
-   hold labels and admitted base. Any change publishes nothing.
+   hold labels, allowed base branch and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
     - `COMMENT` when clean;
     - `REQUEST_CHANGES` when blocking.
@@ -142,7 +145,9 @@ Codex job:
 - **Decide.** A credential-free job reads only the last 16 KB of the caller's
   already-redacted Codex output (`muse_review_worker.py classify`), and of that
   only the CLI's own terminal error diagnostic (an `ERROR:` line that is the
-  last non-empty line). Review text that discusses authentication or quotas
+  last non-empty line, after removing the CLI's own `tokens used` usage footer,
+  which it prints after the error when the turn had already reported usage).
+  Review text that discusses authentication or quotas
   never counts, nor does an `ERROR:`-looking line followed by any other output.
   Muse stands in only for the Codex CLI's own error exit (code 1, which writes
   the CLI's `Error:` diagnostic last) whose error names a usage, plan or rate
