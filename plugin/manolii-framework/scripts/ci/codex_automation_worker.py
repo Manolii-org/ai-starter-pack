@@ -364,7 +364,9 @@ def independence_hold(github, target, config, pr_meta):
 
 
 def _valid_glob(glob):
-    return automation_context.valid_glob(glob)
+    # ``skip_paths`` keeps its original rule. The printable-ASCII rule in
+    # automation_context.valid_glob applies only to ``review_exclude_paths``.
+    return isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS and not any(c in glob for c in "\x00\n\r")
 
 
 def _demand_policy(value):

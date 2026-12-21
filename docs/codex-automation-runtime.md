@@ -450,25 +450,28 @@ and end it with `diff_too_large`.
   another changed path (a file in one revision, a directory in the other) is
   never excluded, because excluding it would also hide its descendants.
 - The size check runs on the reduced diff.
-- When no changed file would be left to review, the run ends `held` with
-  `review_excluded_all_paths`. It is never reported as reviewed. The host
-  decides this before consent, custody or model work only from a complete,
-  usable GitHub file listing for the admitted base and head (re-read after
-  paging). Without one, the guest makes the same check on the admitted Git
-  range, after consent and possibly after custody was claimed. Because the
-  host check comes first, a PR whose every changed file is excluded holds
-  with `review_excluded_all_paths` whatever its size.
+- A PR with no changed file left to review is never reported as reviewed.
+  With a complete, usable GitHub file listing for the admitted base and head
+  (re-read after paging), the host holds it with `review_excluded_all_paths`
+  before consent, custody or model work, whatever its size. Without that
+  listing, the run can stop earlier for another reason (for example
+  `blocked_credentials` when consent is missing). If it reaches the guest,
+  the guest makes the same check on the admitted Git range, after consent and
+  possibly after custody was claimed, and holds with either
+  `review_excluded_all_paths` or `review_exclusions_over_budget`.
 - When execution reaches the guest's exclusion check, more than 1000 excluded
   files, or a list longer than 256 KiB as escaped JSON, hold with
   `review_exclusions_over_budget`.
-- On a completed assessment, `review-coverage.json` lists every excluded path
-  as `excluded_paths` and sets `review_scope` to `reduced`, so a `complete`
-  status always states the scope the reviewers saw. A hold, including the
-  early `review_excluded_all_paths`, or a failed guest pass has no
-  assessment output: `excluded_paths` is then empty, `review_scope` is
-  `full` and the status is never `complete`, so neither reads as a reviewed
-  scope. The advisory comment gives only the count, because the names come
-  from the PR.
+- Once the assessment pass completes, `review-coverage.json` lists every
+  excluded path as `excluded_paths` and sets `review_scope` to `reduced`
+  (`full` when nothing was excluded), so a `complete` status always states
+  the scope the reviewers saw. These values are kept if a later pass, such
+  as the Judge, holds or fails; the status is then not `complete`. A run
+  that stops before the assessment pass completes, including the early
+  `review_excluded_all_paths` hold, has no assessment output:
+  `excluded_paths` is then empty, `review_scope` is `full` and the status is
+  never `complete`, so it does not read as a reviewed scope. The advisory
+  comment gives only the count, because the names come from the PR.
 
 Example: `"review_exclude_paths": ["docs/openapi.json", "**/*.lock"]`.
 

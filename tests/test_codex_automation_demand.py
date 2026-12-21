@@ -174,6 +174,16 @@ def test_policy_boundaries_are_accepted(monkeypatch, tmp_path):
         assert worker.policy()["skip_paths"] == good
 
 
+def test_skip_paths_keep_their_original_glob_rule(monkeypatch, tmp_path):
+    """The printable-ASCII rule is for review_exclude_paths only: non-ASCII,
+    quote and backslash globs that skip_paths always accepted stay valid."""
+    path = tmp_path / "policy.json"
+    good = ["donn\u00e9es/**", 'a"b', "a\\b"]
+    path.write_text(json.dumps({**json.loads(worker.CONFIG.read_text()), "skip_paths": good}))
+    monkeypatch.setattr(worker, "CONFIG", path)
+    assert worker.policy()["skip_paths"] == good
+
+
 def test_demand_check_is_not_part_of_pre_admission_policy_read():
     """policy() stays a pure local read: it never receives a GitHub client."""
     import inspect
