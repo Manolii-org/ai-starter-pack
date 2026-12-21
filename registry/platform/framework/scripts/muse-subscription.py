@@ -250,14 +250,43 @@ def iter_events(path: Path):
         return
 
 
-def probe_served_model(path: Path, allowed=None) -> str | None:
-    """Match the CLI's observed usage to a single-turn probe's terminal.
+EVIDENCE_LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
-    Returns the one model that served exactly one completed call under the
-    terminal's command, else None (missing, mismatched, ambiguous, or any tool
-    activity). A model outside ``allowed`` is also None.
-    """
-    usage = terminal = None
+
+def _usage_model(usage: dict, command: str) -> str | None:
+    """The one model a ``run.usage`` frame reports for exactly one completed call."""
+    if usage.get("command_id") != command:
+        return None
+    if any(type(usage.get(key)) is not int or usage[key] != 1 for key in ("calls", "completed_calls")):
+        return None
+    models = usage.get("models")
+    if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
+        return None
+    model = models[0].get("model")
+    if type(models[0].get("calls")) is not int or models[0]["calls"] != 1 or not isinstance(model, str):
+        return None
+    return model
+
+
+def _stream_id(payload: dict):
+    stream = payload.get("run_stream")
+    return stream.get("id") if isinstance(stream, dict) else None
+
+
+def _configured_model(configured: dict, terminal: dict, command: str) -> str | None:
+    """The model a ``run.model.configured`` event names under the terminal's command."""
+    if configured.get("command_id") != command or not isinstance(configured.get("kind"), str):
+        return None
+    ours, theirs = _stream_id(configured), _stream_id(terminal)
+    if ours is not None and theirs is not None and ours != theirs:
+        return None
+    model = configured.get("model_id")
+    return model if isinstance(model, str) and MODEL_ID_RE.fullmatch(model) else None
+
+
+def _probe_events(path: Path):
+    """The probe's usage, configured and terminal payloads, or None if any is ambiguous."""
+    usage = terminal = configured = None
     for event in iter_events(path):
         kind = event.get("payload_type")
         if event.get("_runner_output_limit") is True:
@@ -273,24 +302,60 @@ def probe_served_model(path: Path, allowed=None) -> str | None:
             if usage is not None or payload.get("kind") != "run_usage":
                 return None
             usage = payload
+        elif kind == "run.model.configured" and event.get("record_type") == "event":
+            if configured is not None:
+                return None
+            configured = payload
         elif kind.startswith("run.terminal.") and event.get("record_type") == "event":
             if terminal is not None or kind != "run.terminal.completed" or payload.get("kind") != "run_terminal":
                 return None
             terminal = payload
-    if usage is None or terminal is None or terminal.get("terminal") != "completed":
+    return usage, configured, terminal
+
+
+def served_model_evidence(path: Path, allowed=None) -> dict | None:
+    """Verify a single-turn probe's model against its completed terminal.
+
+    Prefers the CLI's ``run.usage`` frame: exactly one completed call by one
+    model under the terminal's command. CLIs that no longer emit it report one
+    ``run.model.configured`` event instead; that is accepted under the same
+    command and labelled ``configured``, because it names the model the run was
+    configured with rather than counting served calls. Returns
+    ``{"model", "evidence"[, "source"]}``, or None when evidence is missing,
+    duplicated, mismatched or ambiguous, when any tool ran, or when the model is
+    outside ``allowed``.
+    """
+    events = _probe_events(path)
+    if events is None:
+        return None
+    usage, configured, terminal = events
+    if terminal is None or terminal.get("terminal") != "completed":
         return None
     command = terminal.get("command_id")
-    if not isinstance(command, str) or not command or usage.get("command_id") != command:
+    if not isinstance(command, str) or not command:
         return None
-    if any(type(usage.get(key)) is not int or usage[key] != 1 for key in ("calls", "completed_calls")):
+    named = _configured_model(configured, terminal, command) if configured is not None else None
+    if configured is not None and named is None:
         return None
-    models = usage.get("models")
-    if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
+    if usage is not None:
+        model, evidence = _usage_model(usage, command), "usage"
+        if named is not None and named != model:
+            return None
+    else:
+        model, evidence = named, "configured"
+    if model is None or (allowed is not None and model not in allowed):
         return None
-    model = models[0].get("model")
-    if type(models[0].get("calls")) is not int or models[0]["calls"] != 1 or not isinstance(model, str):
-        return None
-    return model if allowed is None or model in allowed else None
+    result = {"model": model, "evidence": evidence}
+    source = configured.get("source") if configured is not None else None
+    if isinstance(source, str) and EVIDENCE_LABEL_RE.fullmatch(source):
+        result["source"] = source
+    return result
+
+
+def probe_served_model(path: Path, allowed=None) -> str | None:
+    """The verified model of a single-turn probe, or None (see served_model_evidence)."""
+    found = served_model_evidence(path, allowed)
+    return found["model"] if found else None
 
 
 def validated_subscription_usage(value: object) -> dict | None:
@@ -605,8 +670,12 @@ def run(args, env: dict[str, str]) -> int:
                        completed_at=datetime.now(UTC).isoformat())
         completed = exit_code == 0 and terminal == "completed" and bool(final.strip())
         if completed and getattr(args, "probe", False):
-            if probe_served_model(trace, allowed) == model:
+            found = served_model_evidence(trace, allowed)
+            if found and found["model"] == model:
                 receipt["served_model"] = model
+                receipt["served_model_evidence"] = found["evidence"]
+                if "source" in found:
+                    receipt["served_model_source"] = found["source"]
             else:
                 receipt["output_parse_error"] = PROBE_MISMATCH
                 completed = False

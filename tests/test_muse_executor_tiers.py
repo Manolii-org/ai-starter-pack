@@ -218,6 +218,77 @@ def test_probe_with_another_served_model_than_requested_fails(tmp_path, monkeypa
     assert receipt(tmp_path)["output_parse_error"] == muse.PROBE_MISMATCH
 
 
+def configured_stream(*, model=None, command="cmd-1", stream="run-1", source="request", usage=None,
+                      extra=()):
+    """A probe stream shaped like current Muse CLIs: run.model.configured, no run.usage."""
+    model = model or muse.MODEL
+    rows = [{"schema_version": 1, "record_type": "event", "payload_type": "run.model.configured",
+             "payload": {"kind": "run_model_configured", "command_id": command, "model_id": model,
+                         "provider_id": "muse", "profile_id": "default", "source": source,
+                         "display_label": "Muse", "run_stream": {"id": stream, "kind": "run"}}},
+            *extra]
+    if usage is not None:
+        rows.append({"schema_version": 1, "record_type": "status", "payload_type": "run.usage",
+                     "payload": {"kind": "run_usage", "command_id": "cmd-1", "calls": 1, "completed_calls": 1,
+                                 "models": [{"model": usage, "calls": 1}]}})
+    rows.append({"schema_version": 1, "record_type": "event", "payload_type": "run.terminal.completed",
+                 "payload": {"kind": "run_terminal", "command_id": "cmd-1", "terminal": "completed", "text": "42",
+                             "run_stream": {"id": "run-1", "kind": "run"}}})
+    return "".join(json.dumps(row) + "\n" for row in rows)
+
+
+def probe_stream(tmp_path, monkeypatch, text):
+    monkeypatch.setattr(os, "environ", support.fake_cli(tmp_path, None))
+    (tmp_path / "replay.jsonl").write_text(text)
+    return muse.main(cli_args(tmp_path, "--probe"))
+
+
+def evidence(tmp_path, text):
+    path = tmp_path / "stream.jsonl"
+    path.write_text(text)
+    return muse.served_model_evidence(path, {muse.MODEL, "muse-test-a-1.0"})
+
+
+def test_probe_accepts_the_configured_model_when_the_cli_emits_no_usage(tmp_path, monkeypatch):
+    assert probe_stream(tmp_path, monkeypatch, configured_stream()) == 0
+    saved = receipt(tmp_path)
+    assert saved["status"] == "completed" and saved["served_model"] == muse.MODEL
+    assert saved["served_model_evidence"] == "configured" and saved["served_model_source"] == "request"
+
+
+def test_probe_fails_when_the_configured_model_is_not_the_requested_one(tmp_path, monkeypatch):
+    assert probe_stream(tmp_path, monkeypatch, configured_stream(model="muse-test-a-1.0")) == 2
+    saved = receipt(tmp_path)
+    assert saved["output_parse_error"] == muse.PROBE_MISMATCH and "served_model" not in saved
+
+
+def test_usage_stays_the_preferred_evidence(tmp_path):
+    assert muse.served_model_evidence(FIXTURES / "probe_served.jsonl", {muse.MODEL}) == {
+        "model": muse.MODEL, "evidence": "usage"}
+    assert evidence(tmp_path, configured_stream(usage=muse.MODEL))["evidence"] == "usage"
+
+
+@pytest.mark.parametrize("text", [
+    configured_stream(command="cmd-2"),
+    configured_stream(stream="run-2"),
+    configured_stream(model="not-a-muse-model"),
+    configured_stream(model="muse-other-9.9"),
+    configured_stream(usage="muse-test-a-1.0"),
+    configured_stream(extra=[{"schema_version": 1, "record_type": "event", "payload_type": "run.model.configured",
+                              "payload": {"kind": "run_model_configured", "command_id": "cmd-1",
+                                          "model_id": muse.MODEL}}]),
+    configured_stream(extra=[{"schema_version": 1, "record_type": "event", "payload_type": "tool.call.started",
+                              "payload": {"kind": "tool"}}]),
+], ids=["other-command", "other-stream", "malformed-id", "not-allowed", "usage-disagrees", "duplicate", "tool-ran"])
+def test_configured_evidence_fails_closed(tmp_path, text):
+    assert evidence(tmp_path, text) is None
+
+
+def test_an_unsafe_source_label_is_left_out(tmp_path):
+    found = evidence(tmp_path, configured_stream(source="a b\nc"))
+    assert found == {"model": muse.MODEL, "evidence": "configured"}
+
+
 def test_probe_requires_an_explicit_workdir(tmp_path):
     with pytest.raises(SystemExit):
         muse.main(["--operation-id", "op", "--prompt-file", str(tmp_path / "p"), "--output-dir", str(tmp_path / "o"),
