@@ -37,9 +37,11 @@ can count that review as its qualifying review through
    - `COMMENT` when clean;
    - `REQUEST_CHANGES` when blocking.
 9. Only after that, and only while the same head is still live, it dismisses
-   its own earlier request-changes reviews on superseded heads. If a run fails
-   or skips (oversized diff, model error, moved head), the older veto stays in
-   place and the failed run shows red in the Actions tab.
+   its own earlier request-changes reviews on superseded heads. A run that
+   skips because this head already has a Muse review does the same cleanup. A
+   run that ends without a verdict for this head (oversized diff, model error,
+   moved head) leaves the older veto in place; a failed run shows red in the
+   Actions tab.
 
 ## Turning it on
 
