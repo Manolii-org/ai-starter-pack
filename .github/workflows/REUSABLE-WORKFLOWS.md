@@ -190,6 +190,7 @@ table.
 | **claude-md-contract-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `require_contract=false: boolean` | none | none |
 | **codex-automation-request-reusable** | none | none | none |
 | **codex-automation-worker-reusable** | `pack_sha` (req), `policy_path=.github/codex-automation.json`, `enabled: boolean` (req), `publish=false: boolean`, `review_independence=false: boolean` | `CODEX_AUTOMATION_DOPPLER_TOKEN` (req), `CODEX_AUTOMATION_PUBLISH_TOKEN` | none |
+| **complexity-advisory-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `extensions=py,ts,tsx,js,jsx`, `paths_ignore=''`, `ccn_threshold=10: number`, `max_annotations=10: number`, `pack_ref=''` | none | `activation`, `findings` |
 | **coverage-ratchet-reusable** | `runs_on=ubuntu-latest`, `node_version=''`, `python_version=''`, `setup_command=''`, `install_command=npm ci`, `coverage_command` (req), `metric_command` (req), `baseline_file=.ci/coverage-baseline.txt`, `mode=enforce`, `require_baseline=false: boolean`, `fail_on_inert=false: boolean`, `auto_commit_baseline=false: boolean`, `cache_path=''`, `cache_key=''`, `timeout_minutes=30: number`, `job_timeout_minutes=65: number` | `GH_PAT` | `activation` |
 | **e2e-playwright-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `workdir=.`, `install_command=npm ci`, `build_command=''`, `browsers=chromium`, `playwright_args_json=[]`, `test_env=''`, `artifact_name=''`, `artifact_paths=playwright-report/\ntest-results/\ne2e-artifacts/`, `retention_days=14: number`, `timeout_minutes=30: number`, `job_timeout_minutes=90: number`, `pack_ref=v1`, `classify_results=test-results/`, `fail_on_inert=false: boolean`, `journey_evidence_mode=off`, `expected_journeys=[]` | `E2E_TEST_USER_EMAIL`, `E2E_TEST_USER_PASSWORD`, `VERCEL_BYPASS_SECRET` | `journeys_verified`, `activation`, `test_failure_class`, `autofix_eligible`, `retryable` |
 | **email-quality-reusable** | `pack_ref` (req), `profile_path=config/email-quality.json`, `sender_path` (req) | `UNSPAM_API_TOKEN` (req), `SENDER_TOKEN` | none |
@@ -1031,6 +1032,88 @@ only permission that matters is a write-capable `GH_PAT` secret
 (`contents: write` on the repository): the reusable's `permissions: contents:
 read` caps `github.token`, a caller's `permissions:` block cannot raise it,
 and the step fails without `GH_PAT`.
+
+## complexity-advisory (unreleased)
+
+Warn-only advisory for pull requests: measures the cyclomatic complexity
+(Lizard CCN) of every function in the files a PR adds or modifies, on the head
+version **and** the merge-base version, and reports what the change made
+worse. There is no enforce mode: findings, handled errors and slow steps never
+fail the job. Every step has its own timeout, and the limits sum to less than
+the 25-minute job timeout. Every step after the event gate and the pack-revision
+lookup (two shell one-liners) also continues on error, so a slow checkout,
+install or measurement ends the run `inert`. A runner failure, or a timeout in
+one of those two one-liners, can still turn the check red.
+
+Reported (per function, matched by Lizard's long name, so the parameter list is
+part of the identity):
+
+- a **new** function with CCN >= `ccn_threshold` (default 10);
+- a function whose CCN **increased** and is now >= `ccn_threshold`;
+- any function that **crossed into** the >= 25 or >= 50 band, whatever the
+  threshold.
+
+A function that only kept or lowered its CCN is silent, so touching an
+already-complex function without making it worse costs nothing. Same-named
+duplicates are paired by rank and an extra copy is never called new while a
+twin exists (fewer warnings, never more). A function whose parameter list
+changed keeps its baseline when its short name is unique on both sides; an
+overload is never guessed at. Before `.ts`/`.tsx` are measured, an unspaced
+generic assignment (`x:Record<K,V>={...}`) is spaced out so Lizard does not
+merge the functions that follow it; no line moves.
+
+Findings go to the job summary (worst first, up to 100 rows) and to
+`::warning file=...,line=...::` annotations, capped by `max_annotations`
+(default and hard maximum 10, the most GitHub renders per step; a notice points
+to the summary when more were found). The summary lists at most 100 findings
+and states how many it omitted. Paths and function names are
+escaped before they reach a workflow command or Markdown.
+
+**Activation.** `activation` is `active` when the measurement ran and `inert`
+when nothing could be (the event is not a `pull_request`, the script was not
+checked out at the pinned revision, Lizard is missing, a step timed out, or
+there is no merge base with the base branch: use a full-history checkout). `active` does not
+promise that a file was measured: selected files over 512 KiB are skipped with
+a note, so a run can be `active` with `findings=0`. Every inert run emits `::warning::complexity-advisory INERT: ...`
+and still passes (`docs/workflow-outcome-convention.md`). `findings` is the
+number of functions reported.
+
+**Safety.** Needs no secrets and only `contents: read`. It runs on
+`pull_request` only (a `pull_request_target`, `push`, `schedule`,
+`workflow_dispatch` or `merge_group` event is inert), so a fork PR runs with a
+read-only token. Lizard parses the PR's source and never executes it, files over
+512 KiB and symlinks are skipped, and the tooling runs with `python3 -I` so the
+PR's working directory is never on `sys.path`. Lizard 1.26.1 and its two
+dependencies install from `config/complexity-advisory-requirements.txt` by
+hash. The script comes from the pack commit pinned in your `uses:` line
+(`pack_ref`, falling back to `job.workflow_sha`).
+
+**Check name.** The called job id is `advisory` with no `name:`, so the check is
+`<caller job name> / advisory` (`complexity / advisory` below). Do not bind it
+as a required check: it is warn-only, and it fails only on a runner failure
+or a timeout or shell error in the `Event gate` or `Resolve pack revision`
+step.
+
+```yaml
+jobs:
+  complexity:
+    if: github.event_name == 'pull_request'
+    uses: Manolii-org/ai-starter-pack/.github/workflows/complexity-advisory-reusable.yml@<sha> # vX.Y.Z
+    with:
+      pack_ref: <sha> # vX.Y.Z — same commit as the uses: pin
+      # Optional: extensions: 'py,ts,tsx', ccn_threshold: 12, python_version: '3.12'
+      paths_ignore: |
+        *.test.ts
+        tests/**
+```
+
+Inputs: `extensions` (default `py,ts,tsx,js,jsx`), `paths_ignore` (newline or
+comma separated globs; `*` also matches `/`, so `tests/**` skips the tree),
+`ccn_threshold`, `max_annotations`, `python_version` (default `3.12`),
+`runs_on` (`ubuntu-slim` is enough) and `pack_ref`. The measuring logic is
+`scripts/ci/complexity_advisory.py`; run it locally in a checkout with
+`pip install lizard==1.26.1` and
+`python3 scripts/ci/complexity_advisory.py --base-ref=origin/main --head=HEAD`.
 
 ## restore-drill (v1.19.0+)
 
