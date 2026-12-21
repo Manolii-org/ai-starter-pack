@@ -450,7 +450,10 @@ and end it with `diff_too_large`.
 - When no changed file would be left to review, the run ends `held` with
   `review_excluded_all_paths`, before consent, custody or model work. It is
   never reported as reviewed.
-- More than 1000 excluded files hold with `review_exclusions_over_budget`.
+- `review_exclusions_over_budget` (more than 1000 excluded files) is checked
+  only in the guest, after the host's `review_excluded_all_paths` hold has
+  passed. A 1001-file change under one matching owner glob therefore ends as
+  `review_excluded_all_paths`, not `review_exclusions_over_budget`.
 - `review-coverage.json` lists every excluded path as `excluded_paths`, so a
   `complete` status always states the scope the reviewers saw. The advisory
   comment gives only the count, because the names come from the PR.
