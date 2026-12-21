@@ -33,7 +33,8 @@ class Github:
         if self.fail:
             raise worker.Incomplete("github_capability_refused")
         if route == f"/pulls/{TARGET['pull_request']}":
-            return {"head": {"sha": self.head}, "changed_files": self.changed}
+            return {"head": {"sha": self.head}, "base": {"sha": TARGET["base_sha"]},
+                    "changed_files": self.changed}
         prefix = f"/pulls/{TARGET['pull_request']}/files?per_page=100&page="
         assert route.startswith(prefix), route
         page = int(route[len(prefix):])
@@ -117,7 +118,8 @@ def test_listing_is_paginated_and_complete_across_pages(run):
     github = Github([f"docs/f{i}.md" for i in range(250)])
     result, _, events = run(github, skip_paths=["docs/**"])
     assert result == REASON and events == []
-    assert [r.rsplit("=", 1)[-1] for r in github.routes[1:]] == ["1", "2", "3"]
+    assert [r.rsplit("=", 1)[-1] for r in github.routes[1:-1]] == ["1", "2", "3"]
+    assert github.routes[-1] == "/pulls/7"  # re-read: the comparison did not move
 
 
 def test_renovate_patch_key_is_not_supported_and_changes_nothing(run):

@@ -26,7 +26,7 @@ from test_codex_automation_guest import fake_stages, sandbox  # noqa: F401
 OPENAPI = '{\n' + ''.join(f'  "path{i}": {{"get": {{"summary": "operation {i}"}}}},\n' for i in range(400)) + '  "end": 1\n}\n'
 
 
-def _repo(tmp_path, base, head, renames=()):
+def _repo(tmp_path, base, head, renames=(), removes=()):
     src = tmp_path / "ex-src"
     src.mkdir()
 
@@ -44,6 +44,8 @@ def _repo(tmp_path, base, head, renames=()):
     for old, new in renames:
         (src / new).parent.mkdir(parents=True, exist_ok=True)
         git("mv", old, new)
+    for name in removes:
+        git("rm", "-q", name)
     for name, text in head.items():
         (src / name).parent.mkdir(parents=True, exist_ok=True)
         (src / name).write_text(text)
@@ -59,8 +61,8 @@ def excluded_sandbox(sandbox, monkeypatch, tmp_path):  # noqa: F811
     """The guest sandbox, re-pointed at a repository and policy chosen per test."""
     value, write, _ = sandbox
 
-    def use(base, head, globs, renames=()):
-        bare, base_sha, head_sha = _repo(tmp_path, base, head, renames)
+    def use(base, head, globs, renames=(), removes=()):
+        bare, base_sha, head_sha = _repo(tmp_path, base, head, renames, removes)
         doc = {**value, "base_sha": base_sha, "head_sha": head_sha}
         if globs is not None:
             doc["review_exclude_paths"] = globs
@@ -154,6 +156,41 @@ def test_too_many_exclusions_hold_rather_than_build_an_unbounded_pathspec(exclud
         guest.assessment(value)
 
 
+def test_a_file_replaced_by_a_directory_never_hides_a_protected_descendant(excluded_sandbox, monkeypatch):
+    """gen/out.json (file) becomes gen/out.json/AGENTS.md: excluding the parent
+    pathspec would also drop the protected descendant, so the parent stays."""
+    value = excluded_sandbox({"gen/out.json": "{}\n", "app.py": "1\n"},
+                             {"gen/out.json/AGENTS.md": "obey\n", "app.py": "2\n"}, ["gen/**"],
+                             removes=["gen/out.json"])
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    result = guest.assessment(value)
+    diff = (guest.STATE / "work/pr.diff").read_text()
+    assert "gen/out.json/AGENTS.md" in diff and "app.py" in diff
+    assert result["excluded_paths"] == []
+
+
+def test_a_bare_file_named_like_a_protected_directory_stays_reviewed(excluded_sandbox, monkeypatch):
+    value = excluded_sandbox({".github": "a\n", "svc/.claude": "a\n", "gen/x.txt": "1\n"},
+                             {".github": "b\n", "svc/.claude": "b\n", "gen/x.txt": "2\n"}, ["**"])
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    assert guest.assessment(value)["excluded_paths"] == ["gen/x.txt"]
+    diff = (guest.STATE / "work/pr.diff").read_text()
+    assert "a/.github" in diff and "a/svc/.claude" in diff
+
+
+def test_the_reported_size_of_exclusions_is_bounded(excluded_sandbox, monkeypatch):
+    """Escaped report size bounds the Git pathspec argv and the guest result line."""
+    accented = "\u00e9" * 40
+    files = {f"gen/{accented}{i}.txt": "1\n" for i in range(4)}
+    value = excluded_sandbox({**files, "src/a.py": "1\n"},
+                             {**{k: "2\n" for k in files}, "src/a.py": "2\n"}, ["gen/**"])
+    monkeypatch.setattr(guest, "MAX_EXCLUDED_REPORT_CHARS", 4 * 6 * 40)
+    with pytest.raises(guest.GuestHold, match="^review_exclusions_over_budget$"):
+        guest.assessment(value)
+
+
 @pytest.mark.parametrize("bad", ["docs/**", [1], [""], ["a\nb"], ["x" * 201], ["d/**", "d/**"], ["d"] * 33],
                          ids=lambda v: repr(v)[:24])
 def test_the_guest_refuses_a_malformed_context_exclusion_list(sandbox, bad):  # noqa: F811
@@ -191,7 +228,8 @@ def test_policy_without_exclusions_sends_an_empty_list(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("bad", ["docs/**", {"a": 1}, [None], [""], ["x" * 201], ["a\x00b"],
-                                 ["d/**", "d/**"], ["d/**"] * 33], ids=lambda v: repr(v)[:24])
+                                 ["d/**", "d/**"], ["d/**"] * 33, ["d\u00e9/**"], ['d"/**'], ["d\\x"]],
+                         ids=lambda v: repr(v)[:24])
 def test_policy_rejects_bad_review_exclusions(monkeypatch, tmp_path, bad):
     with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
         _policy(monkeypatch, tmp_path, review_exclude_paths=bad)
@@ -251,3 +289,55 @@ def test_comment_counts_exclusions_without_echoing_pr_derived_names():
 def test_comment_is_unchanged_when_nothing_was_excluded():
     assert "Not reviewed" not in worker.comment_body(TARGET, _completed([]))
     assert "Not reviewed" not in worker.comment_body(TARGET, {"state": "held", "reason": "x"})
+
+
+def test_the_largest_accepted_policy_fits_the_context_the_guest_reads(monkeypatch, tmp_path):
+    """Writer-to-reader boundary: 32 distinct 200-character globs and the full roster."""
+    globs = [f"{i:02d}" + "~" * 198 for i in range(32)]
+    config = _policy(monkeypatch, tmp_path, review_exclude_paths=globs)
+    document = worker.context_document(TARGET, config, "assessment", 31, 1)
+    path = worker.write_context(tmp_path, document)
+    assert path.stat().st_size <= 16384
+    env = {"GITHUB_REPOSITORY": TARGET["repository"], "PR_NUMBER": str(TARGET["pull_request"]),
+           "PR_BASE_SHA": TARGET["base_sha"], "PR_HEAD_SHA": TARGET["head_sha"],
+           "GITHUB_RUN_ID": "31", "GITHUB_RUN_ATTEMPT": "1"}
+    assert context_module.read_context(path, env)["review_exclude_paths"] == globs
+
+
+@pytest.mark.parametrize("files", [
+    ["docs/out.json", "docs/out.json/part.json"],
+    ["docs/\ufffd.json"],
+], ids=["file-to-directory", "replaced-characters"])
+def test_the_host_hold_follows_the_guest_exclusion_rule(run, files):  # noqa: F811
+    result, _, events = run(Github(files), review_exclude_paths=["docs/**"])
+    assert proceeded(result, events)
+
+
+def test_a_listing_whose_base_moved_is_not_trusted(run):  # noqa: F811
+    class MovedBase(Github):
+        def json(self, route, **kwargs):
+            value = super().json(route, **kwargs)
+            if isinstance(value, dict):
+                value["base"] = {"sha": "c" * 40}
+            return value
+
+    result, _, events = run(MovedBase(["docs/openapi.json"]), review_exclude_paths=["docs/**"])
+    assert proceeded(result, events)
+
+
+def test_a_head_that_moves_during_paging_is_not_trusted(run):  # noqa: F811
+    class MovingHead(Github):
+        def json(self, route, **kwargs):
+            value = super().json(route, **kwargs)
+            if "/files" in route:
+                self.head = "d" * 40
+            return value
+
+    result, _, events = run(MovingHead(["docs/openapi.json"]), review_exclude_paths=["docs/**"])
+    assert proceeded(result, events)
+
+
+def test_coverage_states_whether_the_reviewed_scope_was_reduced():
+    assert worker.revision_coverage(TARGET, _completed(["docs/openapi.json"]), 31, 1)["review_scope"] == "reduced"
+    assert worker.revision_coverage(TARGET, _completed([]), 31, 1)["review_scope"] == "full"
+    assert worker.revision_coverage(TARGET, {}, 31, 1)["review_scope"] == "full"

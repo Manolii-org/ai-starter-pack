@@ -438,22 +438,37 @@ that is already reviewed at its source, for example a regenerated
 and end it with `diff_too_large`.
 
 - The globs come only from the trusted default-branch policy. A PR cannot
-  change its own review scope.
+  change its own review scope. Globs are printable ASCII without `"` or `\`,
+  so the largest accepted policy always fits the guest's 16 KiB context.
 - Protected paths are always reviewed, at any directory level, whatever the
-  globs say: `.github/`, `.claude/`, `.ai/`, `.cursor/`, `.codex/`, `.agents/`,
-  and files named `AGENTS.md`, `CLAUDE.md`, `CODEOWNERS`, `.coderabbit.yaml`
-  or `.mcp.json`.
+  globs say: `.github/`, `.claude/`, `.ai/`, `.cursor/`, `.codex/`, `.agents/`
+  (a bare file or link with one of those names included), and files named
+  `AGENTS.md`, `CLAUDE.md`, `CODEOWNERS`, `.coderabbit.yaml` or `.mcp.json`.
 - Each side of a rename is judged separately, so moving a file into an
   excluded tree still shows its removal from the old path. A name that is
-  not valid UTF-8 is never excluded.
+  not valid UTF-8 is never excluded. A changed path that is also the parent of
+  another changed path (a file in one revision, a directory in the other) is
+  never excluded, because excluding it would also hide its descendants.
 - The size check runs on the reduced diff.
 - When no changed file would be left to review, the run ends `held` with
-  `review_excluded_all_paths`, before consent, custody or model work. It is
-  never reported as reviewed.
-- More than 1000 excluded files hold with `review_exclusions_over_budget`.
-- `review-coverage.json` lists every excluded path as `excluded_paths`, so a
-  `complete` status always states the scope the reviewers saw. The advisory
-  comment gives only the count, because the names come from the PR.
+  `review_excluded_all_paths`. It is never reported as reviewed. The host
+  decides this before consent, custody or model work only from a complete,
+  usable GitHub file listing for the admitted base and head (re-read after
+  paging). Without one, the guest makes the same check on the admitted Git
+  range, after consent and possibly after custody was claimed. Because the
+  host check comes first, a PR whose every changed file is excluded holds
+  with `review_excluded_all_paths` whatever its size.
+- When execution reaches the guest's exclusion check, more than 1000 excluded
+  files, or a list longer than 256 KiB as escaped JSON, hold with
+  `review_exclusions_over_budget`.
+- On a completed assessment, `review-coverage.json` lists every excluded path
+  as `excluded_paths` and sets `review_scope` to `reduced`, so a `complete`
+  status always states the scope the reviewers saw. A hold, including the
+  early `review_excluded_all_paths`, or a failed guest pass has no
+  assessment output: `excluded_paths` is then empty, `review_scope` is
+  `full` and the status is never `complete`, so neither reads as a reviewed
+  scope. The advisory comment gives only the count, because the names come
+  from the PR.
 
 Example: `"review_exclude_paths": ["docs/openapi.json", "**/*.lock"]`.
 

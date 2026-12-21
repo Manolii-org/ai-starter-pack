@@ -407,15 +407,18 @@ def _listed_names(rows):
 def _listable_count(pr, target):
     """The PR's ``changed_files`` when it is the admitted head and a complete
     listing is possible (below the 3000-file cap), else None."""
-    head = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
-    expected = pr.get("changed_files") if head == target["head_sha"] else None
+    if not isinstance(pr, dict):
+        return None
+    head, base = ((pr.get(side) or {}).get("sha") for side in ("head", "base"))
+    expected = pr.get("changed_files") if (head, base) == (target["head_sha"], target["base_sha"]) else None
     return expected if type(expected) is int and 0 < expected < MAX_LISTED_FILES else None
 
 
 def changed_paths(github, target):
     """Every path (rename sources included) of the admitted head, or None unless
-    the paginated listing is provably complete: head unchanged, count equals the
-    PR's ``changed_files`` and below the 3000-file listing cap."""
+    the paginated listing is provably complete: admitted base and head unchanged
+    before and after paging, count equals the PR's ``changed_files`` and below
+    the 3000-file listing cap."""
     number = int(target["pull_request"])
     expected = _listable_count(github.json(f"/pulls/{number}"), target)
     if expected is None:
@@ -429,7 +432,9 @@ def changed_paths(github, target):
         names += listed
         count += len(rows)
         if len(rows) < FILES_PAGE_SIZE:
-            return names if count == expected else None
+            # Re-read: the listing must describe the admitted comparison throughout.
+            unchanged = _listable_count(github.json(f"/pulls/{number}"), target) == expected
+            return names if count == expected and unchanged else None
     return None
 
 
@@ -456,7 +461,11 @@ def _path_hold_reason(paths, globs, excluded):
     if globs and all(any(glob_matches(g, p) for g in globs) for p in paths):
         return DEMAND_SKIPPED_PATHS
     # Nothing would be left for the reviewers: never report that as reviewed.
-    if all(automation_context.review_excluded(excluded, p) for p in paths):
+    # Same rule as the guest: a parent of another changed path, or a name the
+    # API had to replace characters in, stays reviewable.
+    parents = automation_context.changed_ancestors(paths)
+    if excluded and all(p not in parents and "\ufffd" not in p
+                        and automation_context.review_excluded(excluded, p) for p in paths):
         return REVIEW_EXCLUDED_ALL_PATHS
     return None
 
@@ -766,6 +775,7 @@ def revision_coverage(target, result, run_id, run_attempt):
     if excluded is None:
         coverage.update(status="incomplete", reason="excluded_paths_invalid")
     coverage["excluded_paths"] = excluded or []
+    coverage["review_scope"] = "reduced" if excluded else "full"
     return coverage
 
 

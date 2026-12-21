@@ -48,6 +48,9 @@ PROMPT_HEADROOM_CHARS = 12000
 # Owner-declared review exclusions: bounded so the pathspec argv stays small.
 MAX_EXCLUDED_PATHS = 1000
 MAX_EXCLUDED_PATH_CHARS = 1024
+# The reported list (ASCII-escaped JSON) bounds both the exclusion pathspecs
+# passed to Git and the guest's result line (the host reads at most 2 MiB).
+MAX_EXCLUDED_REPORT_CHARS = 256 * 1024
 STAGE_SECONDS = 900
 # Total guest budget; the host passes its own deadline minus a margin.
 DEADLINE = time.monotonic() + int(os.environ.get("CODEX_AUTOMATION_GUEST_SECONDS", "1400"))
@@ -155,15 +158,20 @@ def _excluded_paths(value):
         capture_output=True, timeout=60, check=False, env=GIT_ENV)
     if result.returncode:
         raise GuestHold("candidate_diff_unavailable")
+    context = _context_module()
+    raws = list(filter(None, result.stdout.split(b"\0")))
+    parents = context.changed_ancestors(raws, b"/")
     excluded = []
-    for raw in filter(None, result.stdout.split(b"\0")):
+    for raw in raws:
         try:
             name = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        if len(name) <= MAX_EXCLUDED_PATH_CHARS and _context_module().review_excluded(globs, name):
+        if (raw not in parents and len(name) <= MAX_EXCLUDED_PATH_CHARS
+                and context.review_excluded(globs, name)):
             excluded.append(raw)
-    if len(excluded) > MAX_EXCLUDED_PATHS:
+    if (len(excluded) > MAX_EXCLUDED_PATHS
+            or len(json.dumps([raw.decode("utf-8") for raw in excluded])) > MAX_EXCLUDED_REPORT_CHARS):
         raise GuestHold("review_exclusions_over_budget")
     return sorted(excluded)
 

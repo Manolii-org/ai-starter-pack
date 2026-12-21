@@ -21,15 +21,21 @@ MAX_GLOB_CHARS = 200
 # surfaces stay in front of the reviewers and the classifier's deployment floor.
 PROTECTED_PREFIXES = (".github/", ".claude/", ".ai/", ".cursor/", ".codex/", ".agents/")
 PROTECTED_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "CODEOWNERS", ".coderabbit.yaml", ".mcp.json"})
+PROTECTED_DIRS = frozenset(prefix.rstrip("/") for prefix in PROTECTED_PREFIXES)
 
 
 def valid_glob(glob):
-    return isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS and not any(c in glob for c in "\x00\n\r")
+    # Printable ASCII without JSON-escaped characters: 32 globs of 200
+    # characters always serialise into the 16 KiB context the guest accepts.
+    return (isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS
+            and not any(c < " " or c > "~" or c in "\"\\" for c in glob))
 
 
 def valid_globs(globs):
+    # Only reads the workflow-admission lint recognises (any/len/isinstance):
+    # this runs on the privileged prepare path.
     return (isinstance(globs, list) and len(globs) <= MAX_GLOBS
-            and all(valid_glob(g) for g in globs) and len(set(globs)) == len(globs))
+            and not any(not valid_glob(g) for g in globs) and len({*globs}) == len(globs))
 
 
 def _segment_match(pattern, text):
@@ -75,11 +81,24 @@ def glob_matches(glob, path):
 
 
 def review_protected(path):
-    """True for a path that must stay in the reviewed diff (any directory level)."""
+    """True for a path that must stay in the reviewed diff: a protected file
+    name, or a protected directory name at any level (a bare file or link named
+    like a protected directory included)."""
     parts = path.split("/")
-    if parts[-1] in PROTECTED_NAMES:
-        return True
-    return any("/".join(parts[i:]).startswith(PROTECTED_PREFIXES) for i in range(len(parts)))
+    return parts[-1] in PROTECTED_NAMES or any(part in PROTECTED_DIRS for part in parts)
+
+
+def changed_ancestors(names, sep="/"):
+    """Every strict ancestor of a changed name (``str`` or raw ``bytes``).
+
+    A changed path that is also the parent of another changed path (a file in
+    one revision, a directory in the other) is never excluded: Git's exclusion
+    pathspec would also drop its descendants, protected ones included."""
+    found = set()
+    for name in names:
+        parts = name.split(sep)
+        found.update(sep.join(parts[:i]) for i in range(1, len(parts)))
+    return found
 
 
 def review_excluded(globs, path):
