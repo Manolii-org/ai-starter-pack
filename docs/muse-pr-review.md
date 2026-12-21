@@ -208,7 +208,10 @@ same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
   successful Codex job's outputs, so the hand-off is reused without reopening
   Codex. A run interrupted before it emitted the hand-off leaves that head with
   no Muse review; the Codex claim still fences it, so the next pushed head is
-  the recovery path. The merge gate stays closed meanwhile (fail closed). A
+  the recovery path. That head stays unmergeable only where the repository's
+  merge gate requires a review leg (Codex or Muse) for the head, as master's
+  auto-merge gate does; check each calling repository's gate, because a
+  ruleset that requires no review check does not hold the head. A
   run skipped because the PR was retargeted or opted out is not retried; the
   next admitted head starts a fresh comparison.
 
