@@ -232,6 +232,15 @@ def _load_agent(agent_path: pathlib.Path) -> tuple[dict, str]:
     return frontmatter, system_prompt
 
 
+_REASON_CODE = re.compile(r"[a-z][a-z0-9_]{2,63}")
+
+
+def _hold_reason(exc: BaseException) -> str:
+    """A machine reason code only (e.g. unsafe_review_input), never payload text."""
+    code = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
+    return code if _REASON_CODE.fullmatch(code) else type(exc).__name__
+
+
 def _subscription_required() -> bool:
     # Lazy import preserves older standalone/default consumers. In required
     # mode a missing runtime is an error, never permission for an HTTP route.
@@ -1014,7 +1023,8 @@ def main() -> None:
         # schedules runners that may send the diff to the refused proxy.
         if os.environ.get("CLIENT_AI_POLICY") or subscription_required:
             print(
-                "[classifier] required classification failed — failing closed" if subscription_required else
+                f"[classifier] required classification failed (reason={_hold_reason(exc)}) — failing closed"
+                if subscription_required else
                 f"[classifier] Failed ({exc}) under CLIENT_AI_POLICY — failing closed",
                 file=sys.stderr,
             )

@@ -209,8 +209,12 @@ runtime image. Do not enable it by setting a flag on a legacy secret-bearing job
 The classifier, specialist, broad-agent and Judge integrations bypass legacy credential guards and HTTP resolution
 only inside the isolated guest. It sends complete supplied diff, path inventory
 and metadata, or holds when the bounded transport cannot accept them. A diff
-that alone exceeds the transport limit is held with
-`subscription_text_input_exhausted` before the classifier starts. Unknown
+that does not fit beside the classifier prompt and PR metadata (the transport
+limit minus a fixed 12,000-character headroom, `PROMPT_HEADROOM_CHARS`) is
+held with `diff_too_large` before the classifier starts. A request that the
+transport rejects after model work began still reports
+`subscription_text_input_exhausted`; the diff is never split by file group,
+which would raise quota use. Unknown
 outcomes, invalid manifests and unsupported policies do not become the legacy
 fallback manifest. Ordinary default consumers retain their existing transport
 and limits. Explicit direct/client-model policies and no-AI sensitivity remain
@@ -406,6 +410,34 @@ not cancel a worker run that has already started (that run keeps its own
 three of: `"autofix"` in `consent.roles`, top-level `"autofix": true` in
 `.github/codex-automation.json`, and `CODEX_AUTOMATION_PUBLISH=true`. Repair is
 skipped unless the top-level `"autofix"` is `true`.
+
+**Demand shaping (optional, off by default).**
+
+Fewer wasted assessments, and no model work for changes that cannot need one.
+Each key is read from the reviewed `.github/codex-automation.json` and is
+validated by the pure local policy read; the check that uses the network runs
+only after admission.
+
+| Key | Type | Effect |
+| --- | --- | --- |
+| `skip_paths` | list of at most 32 glob strings (1-200 characters, no NUL or newline) | When **every** changed file matches one of the globs the assessment is not run. The run ends `held` with the fixed reason `demand_skipped_paths`, before consent, custody or any model work. A `**` path segment matches zero or more directories (one or more when it ends the glob, so `docs/**` is the tree below `docs`); `*` and `?` stay within one path segment. Matching is iterative, never a backtracking regex, because file names are attacker-chosen. A rename counts both its old and new path. |
+
+The changed files are read with bounded, paginated GETs of `/pulls/{n}/files`
+through the existing trusted client (cap 3000 files). The listing must be
+provably complete: the PR is still at the admitted head, the count equals the
+PR's `changed_files` and is below 3000. A partial, capped, failed or empty
+listing never skips; the PR is assessed as usual. Absent or an empty list is
+off. Example: `"skip_paths": ["docs/**", "**/*.md"]`.
+
+Not implemented, with the reason:
+
+- `skip_renovate_patch`: the shared Renovate preset (`default.json`) neither
+  labels patch updates nor names their branches distinctly (Renovate's default
+  branch topic is the same for minor and patch without `separateMinorPatch`),
+  so no verifiable patch signal exists. The key is ignored.
+- `debounce_minutes`: assessment only admits non-draft PRs and the review gates
+  run on `ready_for_review`, so the head is already quiet.
+- `priority`: the worker handles one event per run; there is no queue to order.
 
 Hosted-mode limits (accepted):
 
