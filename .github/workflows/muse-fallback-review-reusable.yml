@@ -41,7 +41,7 @@ on:
         type: string
         default: ""
       base_scope:
-        description: "'policy' (default) refuses a PR whose base branch is outside .github/codex-automation.json allowed_bases, the hosted Codex worker's admission list. 'caller' is for a caller that admits PRs itself, such as an inline Codex review: Muse then covers the same bases as that caller. Hold labels apply either way."
+        description: "'policy' (default) refuses a PR whose base branch is outside .github/codex-automation.json allowed_bases, the hosted Codex worker's admission list. 'caller' is for a caller that admits PRs on every base itself, such as an inline Codex review: Muse then trusts that admission and skips allowed_bases. 'caller' requires base_sha, which pins the admitted base commit but not the branch name, so a caller that restricts branches must keep 'policy'. Hold labels and the live-head check apply either way."
         type: string
         default: policy
       codex_unavailable:
