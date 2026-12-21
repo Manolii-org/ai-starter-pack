@@ -311,6 +311,51 @@ def test_installer_drops_credentials_before_download():
     assert "MUSE_CODE_SUBSCRIPTION_KEY" in text.split("curl ")[0]
 
 
+def _installer_code():
+    text = (ROOT / "scripts/ci/install-muse-cli.sh").read_text()
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def test_installer_runs_only_the_pinned_launcher_and_never_auto_updates():
+    import re
+    code = _installer_code()
+    assert re.search(r'^MUSE_LAUNCHER_SHA256="[0-9a-f]{64}"$', code, re.MULTILINE)
+    assert 'MUSE_LAUNCHER_URL="https://api.meta.ai/muse-launcher.sh"' in code
+    # Meta's install.sh would run whatever launcher the server returns.
+    assert "install.sh" not in code
+    # The checksum gate sits between the download and the first execution.
+    assert code.index("curl ") < code.index('!= "$MUSE_LAUNCHER_SHA256"') < code.index("MUSE_LAUNCHER_INSTALL=1")
+    assert 'echo "MUSE_NO_AUTO_UPDATE=1"' in code and "export MUSE_NO_AUTO_UPDATE=1" in code
+    assert "MUSE_NO_AUTO_UPDATE" in worker._muse_runtime().RUNTIME_ENV
+
+
+def test_installer_fails_closed_on_an_unreviewed_launcher(tmp_path):
+    import subprocess
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    marker = tmp_path / "ran"
+    (fake / "curl").write_text(
+        "#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n"
+        f"printf '#!/bin/bash\\ntouch {marker}\\n' > \"$out\"\n")
+    (fake / "curl").chmod(0o755)
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    env = {"PATH": f"{fake}:/usr/bin:/bin", "RUNNER_TEMP": str(runner),
+           "GITHUB_ENV": str(tmp_path / "env"), "GITHUB_PATH": str(tmp_path / "path")}
+    result = subprocess.run(["bash", str(ROOT / "scripts/ci/install-muse-cli.sh")], env=env,
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "Muse launcher changed upstream" in result.stderr
+    assert not marker.exists() and not (runner / "muse-bin/muse").exists()
+    assert not (tmp_path / "env").exists()
+
+
+@pytest.mark.parametrize("copy", ["plugin/manolii-framework", "registry/platform/framework"])
+def test_installer_copies_are_identical(copy):
+    for rel in ("scripts/ci/install-muse-cli.sh", "scripts/muse-subscription.py"):
+        assert (ROOT / copy / rel).read_bytes() == (ROOT / rel).read_bytes()
+
+
 def test_review_body_is_parseable_by_stdin_cli():
     _, body = worker.render(CLEAN, HEAD, "m")
     stream = io.StringIO(json.dumps([{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED",

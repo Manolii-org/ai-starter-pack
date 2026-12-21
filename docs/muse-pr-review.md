@@ -28,7 +28,9 @@ Codex review.
    (`muse_fallback`, `pr_number`, `head_sha`; `codex_review_worker.result_outputs`).
 4. The separate `muse_fallback` job then:
    - checks out the trusted `workflow_sha`;
-   - installs the official Muse CLI before any credential is present;
+   - installs the official Muse CLI before any credential is present, through
+     the framework's one installer, `scripts/ci/install-muse-cli.sh` (see
+     [Installer](#installer));
    - runs `scripts/ci/muse_review_worker.py fallback --pr N --head SHA`.
 
    The Muse key is only in that job, never next to the Codex credentials.
@@ -73,6 +75,31 @@ head; the Muse review is what the auto-merge gate counts.
 The Codex review lane must already be enabled; the fallback only runs from the
 default branch, inside its worker. After merging the pack update, set the
 variable and secret.
+
+The fallback follows each organisation's subscription policy. An organisation
+pinned to one subscription leaves `MUSE_FALLBACK_ENABLED` unset. Buro Built, for
+example, is Codex-only (`required_provider: codex` in master's
+`config/managed-cli-providers.yaml`). In every other organisation that
+consumes the pack, such as Manolii and CPDcheck, the same workflow,
+installer and verdict leg arrive through `copier update`. Only the variable
+and the tenant's own secret differ.
+
+## Installer
+
+`scripts/ci/install-muse-cli.sh` is the only Muse CLI installer in the
+framework. It:
+
+- drops every credential before it downloads anything;
+- downloads Meta's launcher directly, never `install.sh`, and stops unless its
+  sha256 equals the reviewed `MUSE_LAUNCHER_SHA256`;
+- lets the pinned launcher fetch the `muse-stable` binary, which the launcher
+  checks against the sha256 in Meta's release manifest;
+- sets `MUSE_NO_AUTO_UPDATE=1`, which the worker passes through to `muse`, so
+  neither the launcher nor the binary is replaced during the run.
+
+When Meta publishes a new launcher, installs fail closed with `Muse launcher
+changed upstream`. Review the new launcher, then update `MUSE_LAUNCHER_SHA256`
+in the script and its synced copies in one release.
 
 ## Trust model
 
