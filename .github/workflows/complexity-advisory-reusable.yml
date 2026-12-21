@@ -106,6 +106,7 @@ jobs:
     steps:
       - name: Event gate
         id: gate
+        timeout-minutes: 1
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -126,6 +127,7 @@ jobs:
       - name: Resolve pack revision
         if: steps.gate.outputs.run == 'true'
         id: pack
+        timeout-minutes: 1
         shell: bash
         env:
           PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
@@ -174,6 +176,8 @@ jobs:
       - name: Report inert when the pack checkout did not succeed
         id: inert
         if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome != 'success'
+        timeout-minutes: 1
+        continue-on-error: true
         shell: bash
         run: |
           echo "activation=inert" >> "$GITHUB_OUTPUT"
@@ -235,6 +239,7 @@ jobs:
         id: unfinished
         if: steps.gate.outputs.run == 'true' && steps.pack_checkout.outcome == 'success' && steps.measure.outcome != 'success'
         timeout-minutes: 1
+        continue-on-error: true
         shell: bash
         run: |
           echo "activation=inert" >> "$GITHUB_OUTPUT"

@@ -34,10 +34,8 @@ jobs:
 
 Pass `pack_ref` explicitly: the scripts are checked out from that commit, so
 they match the workflow you pinned. If `pack_ref` is empty the workflow falls
-back to `job.workflow_sha`. If neither resolves to a 40-character commit SHA,
-or that checkout fails, the run is `inert` with a warning and nothing from the
-pull request's tree is executed — it never falls back to the pack's default
-branch.
+back to `job.workflow_sha`, and fails loudly if that cannot be resolved —
+it never falls back to the pack's default branch.
 
 Fails when any `uses:` in your workflows or composite actions is not pinned to a
 full commit SHA — composite actions under `.github/actions/` and every local
@@ -1041,9 +1039,11 @@ Warn-only advisory for pull requests: measures the cyclomatic complexity
 (Lizard CCN) of every function in the files a PR adds or modifies, on the head
 version **and** the merge-base version, and reports what the change made
 worse. There is no enforce mode: findings, handled errors and slow steps never
-fail the job. Each step has its own timeout and continues on error, and the
-steps' limits sum to less than the 25-minute job timeout, so a slow step ends
-the run `inert`; only a runner failure can turn the check red.
+fail the job. Every step has its own timeout, and the limits sum to less than
+the 25-minute job timeout. Every step after the event gate and the pack-revision
+lookup (two shell one-liners) also continues on error, so a slow checkout,
+install or measurement ends the run `inert`. A runner failure, or a timeout in
+one of those two one-liners, can still turn the check red.
 
 Reported (per function, matched by Lizard's long name, so the parameter list is
 part of the identity):

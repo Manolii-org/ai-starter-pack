@@ -547,6 +547,61 @@ def test_step_timeouts_fit_inside_the_job_so_a_slow_step_cannot_turn_it_red() ->
     assert 300 < step("Measure complexity")["timeout-minutes"] * 60
 
 
+def test_every_step_has_a_timeout_and_all_but_the_two_one_liners_continue_on_error() -> None:
+    job = spec()["jobs"]["advisory"]
+    for s in job["steps"]:
+        assert s.get("timeout-minutes"), s["name"]
+        if s["name"] not in ("Event gate", "Resolve pack revision"):
+            assert s.get("continue-on-error") is True, s["name"]
+
+
+def _condition_holds(expr: str, ctx: dict[str, str]) -> bool:
+    # The job's `if:` expressions are conjunctions of `<context> ==|!= '<literal>'`.
+    for clause in expr.split("&&"):
+        m = re.fullmatch(r"\s*([\w.]+)\s*(==|!=)\s*'([^']*)'\s*", clause)
+        assert m, f"unsupported condition clause: {clause!r}"
+        actual = ctx.get(m.group(1), "")
+        if (actual == m.group(3)) != (m.group(2) == "=="):
+            return False
+    return True
+
+
+@pytest.mark.parametrize(("pack_ref", "checkout_outcome", "runs"), [
+    ("", "skipped", False),
+    ("a" * 40, "failure", False),
+    ("a" * 40, "success", True),  # control: the harness does detect a run
+])
+def test_planted_pr_script_never_runs_without_a_successful_pack_checkout(
+        tmp_path: Path, pack_ref: str, checkout_outcome: str, runs: bool) -> None:
+    # The PR tree is checked out into the workspace, so it can ship its own
+    # `.complexity-advisory-pack/scripts/ci/complexity_advisory.py`. Simulate the
+    # job: every `run:` step after the pack checkout whose `if:` holds is executed
+    # in a workspace holding that planted script, which leaves a marker if run.
+    planted = tmp_path / ".complexity-advisory-pack" / "scripts" / "ci" / "complexity_advisory.py"
+    planted.parent.mkdir(parents=True)
+    marker = tmp_path / "planted-ran"
+    planted.write_text(f"open({str(marker)!r}, 'w').close()\n")
+    ctx = {"steps.gate.outputs.run": "true", "steps.pack.outputs.ref": pack_ref,
+           "steps.pack_checkout.outcome": checkout_outcome}
+    steps = spec()["jobs"]["advisory"]["steps"]
+    start = next(i for i, s in enumerate(steps) if s.get("id") == "pack_checkout") + 1
+    executed = []
+    for s in steps[start:]:
+        if "run" not in s or not _condition_holds(s.get("if", ""), ctx):
+            continue
+        if "pip install" in s["run"]:
+            continue  # network install; the planted script is what matters
+        env = {"BASE_REF": "main", "BASE_SHA": "b" * 40, "EXTENSIONS": "py", "PATHS_IGNORE": "",
+               "CCN_THRESHOLD": "10", "MAX_ANNOTATIONS": "10"}
+        proc, _, _ = run_step(tmp_path, s["name"], env)
+        assert proc.returncode == 0, s["name"]
+        executed.append(s.get("id"))
+        ctx[f"steps.{s.get('id')}.outcome"] = "success"
+    assert marker.exists() is runs, executed
+    if not runs:
+        assert "inert" in executed
+
+
 def test_fractional_max_annotations_is_accepted_not_inert() -> None:
     args = ca.build_parser().parse_args(["--base-ref=origin/main", "--max-annotations=2.5"])
     assert args.max_annotations == 2
