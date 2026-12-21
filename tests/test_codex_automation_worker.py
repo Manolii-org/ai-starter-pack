@@ -1091,6 +1091,6 @@ def test_automation_workflows_expose_the_muse_handoff():
     assert job["uses"] == "./.github/workflows/muse-fallback-review-reusable.yml"
     assert job["needs"] == "execute" and "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
-    assert job["with"]["codex_unavailable"] == "true"
+    assert job["with"]["codex_unavailable"] is True
     assert job["with"]["pack_ref"] == "${{ github.workflow_sha }}"
     assert "MUSE_CODE_SUBSCRIPTION_KEY" not in str(template["jobs"]["execute"])

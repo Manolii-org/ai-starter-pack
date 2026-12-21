@@ -301,7 +301,7 @@ def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
     assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
     assert job["uses"] == f"./.github/workflows/{REUSABLE}"
-    assert job["with"]["codex_unavailable"] == "true"
+    assert job["with"]["codex_unavailable"] is True
     assert job["with"]["head_sha"] == "${{ needs.execute.outputs.head_sha }}"
     # Runs from this trusted revision of this repository, as before.
     assert job["with"]["pack_repository"] == "${{ github.repository }}"
@@ -326,8 +326,12 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert "^[0-9a-f]{40}$" in resolve["run"] and "exit 1" in resolve["run"]
     assert checkout["with"]["ref"] == "${{ steps.pack.outputs.ref }}"
     assert checkout["with"]["persist-credentials"] is False
-    assert fetch["continue-on-error"] is True and "inputs.codex_unavailable != 'true'" in fetch["if"]
+    assert fetch["continue-on-error"] is True and "!inputs.codex_unavailable" in fetch["if"]
     assert "muse_review_worker.py classify" in classify["run"]
+    # A boolean input, so a caller's literal `true` type-checks; the CLI still gets 'true'/'false'.
+    assert call["inputs"]["codex_unavailable"]["type"] == "boolean"
+    assert call["inputs"]["codex_unavailable"]["default"] is False
+    assert classify["env"]["HANDOFF"] == "${{ inputs.codex_unavailable && 'true' || 'false' }}"
     assert review["needs"] == "decide" and review["if"] == "needs.decide.outputs.fallback == 'true'"
     assert review["permissions"] == {"contents": "read", "pull-requests": "write"}
     pack, install, run = review["steps"]

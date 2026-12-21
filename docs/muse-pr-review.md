@@ -158,7 +158,7 @@ fallback, pinned to the same pack commit as its worker:
     with:
       pr_number: ${{ needs.automation.outputs.muse_pr_number }}
       head_sha: ${{ needs.automation.outputs.muse_head_sha }}
-      codex_unavailable: "true"
+      codex_unavailable: true
     secrets:
       MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
 ```

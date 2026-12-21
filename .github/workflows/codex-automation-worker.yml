@@ -119,7 +119,7 @@ jobs:
     with:
       pr_number: ${{ needs.execute.outputs.muse_pr_number }}
       head_sha: ${{ needs.execute.outputs.muse_head_sha }}
-      codex_unavailable: "true"
+      codex_unavailable: true
       model: ${{ vars.MUSE_REVIEW_MODEL }}
       runs_on: ${{ vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"' }}
       pack_repository: ${{ github.repository }}
