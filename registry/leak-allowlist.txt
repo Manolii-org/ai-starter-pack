@@ -12,6 +12,7 @@ platform/framework/hooks/hooks.json#d0299a39
 platform/framework/hooks/hooks.json#e30aee3d
 platform/framework/hooks/hooks.json#e94f08b4
 platform/framework/hooks/hooks.json#f2aaf679
+platform/framework/hooks/hooks.json#f4d932ab
 platform/framework/hooks/hooks.json#f8c73cae
 platform/framework/schemas/automation-registry.schema.json#5440f2c5
 platform/framework/schemas/deployment-contract.schema.json#6408b098
