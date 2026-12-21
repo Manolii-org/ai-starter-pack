@@ -47,7 +47,10 @@ Codex review.
    run before the diff is fetched. When that policy sets `allowed_bases`, the
    PR's live base branch must be one of them, so a retarget to another branch
    at the same commit is skipped too; a malformed `allowed_bases` stops the
-   run, and a policy without it leaves the base unrestricted. When the caller handed
+   run, and a policy without it leaves the base unrestricted. Muse always reads
+   the standard `.github/codex-automation.json`: a repository whose hosted Codex
+   worker uses another `policy_path` must keep the holds and bases it wants Muse
+   to obey in the standard file too. When the caller handed
    off the base commit Codex admitted (`base_sha`), the PR's live base must
    still be that commit: a PR retargeted since admission is skipped, not
    reviewed against the old comparison.

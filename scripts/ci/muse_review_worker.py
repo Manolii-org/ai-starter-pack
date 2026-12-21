@@ -94,9 +94,9 @@ comparison_line = leg.comparison_line
 # `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
 CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-# The CLI's usage footer: `tokens used` then the count, or both on one line.
+# The CLI's usage footer: `tokens used` then its count, on the next line or the same one.
 TOKEN_COUNT = re.compile(r"[0-9][0-9,]{0,19}")
-USAGE_FOOTER = re.compile(r"tokens used(?:\s*:?\s*[0-9][0-9,]{0,19})?", re.IGNORECASE)
+USAGE_FOOTER = re.compile(r"tokens used\s*:?\s*[0-9][0-9,]{0,19}", re.IGNORECASE)
 CODEX_ERROR_EXIT = "1"
 SCHEMA = {
     "type": "object",
@@ -243,15 +243,15 @@ def allowed_bases(policy) -> frozenset[str] | None:
 
     No policy file, or a policy without `allowed_bases`, leaves the base
     unrestricted (the hold labels still apply). An `allowed_bases` that is not
-    a short, non-empty list of branch names is refused, never read as "any base".
+    a non-empty list of branch names is refused, never read as "any base".
     """
     if not isinstance(policy, dict) or "allowed_bases" not in policy:
         return None
     bases = policy["allowed_bases"]
-    if (not isinstance(bases, list) or not bases or len(bases) > MAX_HOLD_LABELS
+    # The shape the Codex lane accepts, so Muse never refuses a policy Codex admitted under.
+    if (not isinstance(bases, list) or not bases
             or not all(isinstance(name, str) and name.strip() for name in bases)):
-        raise ValueError(f"{POLICY_PATH} allowed_bases must be a non-empty list of at most "
-                         f"{MAX_HOLD_LABELS} branch names")
+        raise ValueError(f"{POLICY_PATH} allowed_bases must be a non-empty list of branch names")
     return frozenset(bases)
 
 

@@ -462,7 +462,7 @@ def test_malformed_policy_fails_closed(monkeypatch, policy):
     monkeypatch.setattr(worker, "_api", fake)
     with pytest.raises(ValueError):
         worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
-    assert not _posts(fake)
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
 
 
 BASE_POLICY = {**HOLD_POLICY, "allowed_bases": ["main"]}
@@ -496,14 +496,21 @@ def test_allowed_base_is_reviewed(monkeypatch):
     assert len(_posts(fake)) == 1
 
 
-@pytest.mark.parametrize("bases", [[], "main", [""], [7], ["x"] * (worker.MAX_HOLD_LABELS + 1)])
+@pytest.mark.parametrize("bases", [[], "main", [""], [7], ["main", None]])
 def test_malformed_allowed_bases_fail_closed(monkeypatch, bases):
     fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": bases})
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse with an unreadable base policy"))
     monkeypatch.setattr(worker, "_api", fake)
     with pytest.raises(ValueError):
         worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
-    assert not _posts(fake)
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_long_allowed_bases_list_is_accepted_as_the_codex_lane_does(monkeypatch):
+    bases = [f"release/{n}" for n in range(40)] + ["main"]
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": bases})
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
 
 
 def test_unreadable_policy_fails_closed(monkeypatch):
@@ -696,7 +703,8 @@ def test_codex_unavailable_uses_only_the_final_line(tmp_path):
     ("reviewing\nERROR: You've hit your usage limit\ntokens used\n12,345\n", "quota"),
     ("ERROR: You've hit your usage limit\n\x1b[2mtokens used\x1b[0m\n987\n\n", "quota"),
     ("ERROR: Authentication failed; sign in again\ntokens used: 4,021\n", "auth"),
-    ("ERROR: You've hit your usage limit\ntokens used\n", "quota"),
+    # A footer without its count is not the CLI's footer.
+    ("ERROR: You've hit your usage limit\ntokens used\n", ""),
     # Only the exact footer is removed: anything after it, or a crash before it, is a Codex failure.
     ("ERROR: You've hit your usage limit\ntokens used\n12,345\nsegfault\n", ""),
     ("ERROR: thread panicked\ntokens used\n12,345\n", ""),
