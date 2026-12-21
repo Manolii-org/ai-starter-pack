@@ -19,10 +19,12 @@ python3 scripts/muse-executor-parity.py --master-root /path/to/master [--require
 Exit 0 identical, 1 mismatch, 3 master absent with `--require-master` (without it the
 check reports `skipped` and exits 0). It runs master's worker in a subprocess, exports
 master's `profiles_by_tier` registry block, loads it through the Pack's own
-`load_tier_profiles`, and compares every tier's model and effort, the no-tier default and
-the Pack's derived allow-list. The allow-list is derived from the same profiles, so a model
-master adds to its registry surfaces as a tier or default mismatch; the check cannot see a
-model master permits by some other route. Run it from master CI with the Pack checked out. The Pack's own tests do
+`load_tier_profiles`, and compares every tier's resolved model and effort and the no-tier
+default. It detects differences in how the two executors resolve tiers and the default; it
+does not detect registry additions themselves. Both sides read master's exported
+`SUBSCRIPTION_MODELS`, so a model master adds is invisible here unless the two executors
+resolve some tier or the default to different models. Run it from master CI with the Pack
+checked out. The Pack's own tests do
 not depend on master (`tests/test_muse_executor_parity.py` skips only its real-master
 comparison when master is absent; its drift-detection tests run every time against a
 stand-in).
