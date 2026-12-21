@@ -1,0 +1,3 @@
+{"payload": {"command_id": "cmd-1", "kind": "run_started"}, "payload_type": "run.started", "record_type": "status", "schema_version": 1, "seq": 0}
+{"payload": {"kind": "run_output_delta", "text": "partial text"}, "payload_type": "run.output.delta", "record_type": "event", "schema_version": 1, "seq": 1}
+{"payload": {"kind": "run_terminal", "terminal": "failed", "text": "mismatched"}, "payload_type": "run.terminal.completed", "record_type": "event", "schema_version": 1, "seq": 0}

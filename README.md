@@ -7,7 +7,7 @@ Canonical home for the AI Starter Pack: a [Copier](https://copier.readthedocs.io
 - **Policies:** [compatibility and deprecation](docs/compatibility-policy.md) · [support boundaries](docs/support-boundaries.md) · [telemetry](docs/telemetry.md) · [platform connection](docs/platform-connection.md) · [security](SECURITY.md) · [contributing](CONTRIBUTING.md)
 - **Full pack docs:** [README-STARTER-PACK.md](./README-STARTER-PACK.md)
 - **License:** [Apache-2.0](./LICENSE) — free to deploy into your own and client environments.
-- **Native Muse subscription tasks:** [isolated executor and read-only smoke check](docs/muse-subscription.md), using only the consumer's own CLI credential.
+- **Native Muse subscription tasks:** [isolated executor, read-only smoke check, opt-in tier profiles and probe](docs/muse-subscription.md), using only the consumer's own CLI credential.
 - **Shared development policy:** [native guidance](docs/native-guidance.md) delivers adaptable development, approved-design fidelity and triggered procedures to Claude Code, Codex, Cursor and Devin without replacing curated local instructions.
 
 ## Consumer pins
