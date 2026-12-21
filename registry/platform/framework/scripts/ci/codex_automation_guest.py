@@ -40,6 +40,11 @@ MAX_PR_META_BYTES = 2 * (1024 + 64 * 1024) + 4096
 STATE = Path("/state")
 MAX_CANDIDATE_BYTES = 512 * 1024
 MAX_REQUEST_CHARS = 180000  # codex_subscription_text.MAX_INPUT_CHARS
+# The classifier adds its own prompt (about 7,800 characters) and the PR
+# metadata to the diff, so a diff only just under MAX_REQUEST_CHARS still
+# overflows the transport after model work was scheduled. Reserve this much
+# for them up front and hold with `diff_too_large` instead.
+PROMPT_HEADROOM_CHARS = 12000
 STAGE_SECONDS = 900
 # Total guest budget; the host passes its own deadline minus a margin.
 DEADLINE = time.monotonic() + int(os.environ.get("CODEX_AUTOMATION_GUEST_SECONDS", "1400"))
@@ -203,6 +208,10 @@ def _run(script, args, value, work):
         cwd=work, env=_stage_env(value), capture_output=True, timeout=_remaining(), check=False)
     if result.returncode:
         tail = result.stderr.decode("utf-8", "replace")[-600:]
+        # The diff-only pre-check cannot see the prompt and metadata the
+        # classifier adds; keep the specific reason when the total overflows.
+        if "(reason=subscription_text_input_exhausted)" in tail:
+            raise GuestHold("subscription_text_input_exhausted", tail)
         raise GuestHold(f"stage_failed:{script}", tail)
 
 
@@ -221,11 +230,13 @@ def _candidates(directory):
 def assessment(value):
     work = _workspace()
     diff = _diff(value, work)
-    # Subscription classification requires the complete diff. A diff alone
-    # over the request limit cannot fit once the prompt and metadata are added.
-    if (diff.stat().st_size > MAX_REQUEST_CHARS
-            and len(diff.read_text(encoding="utf-8", errors="replace")) > MAX_REQUEST_CHARS):
-        raise GuestHold("subscription_text_input_exhausted")
+    # Subscription classification requires the complete diff, which must fit
+    # beside the classifier prompt and metadata (PROMPT_HEADROOM_CHARS). Bytes
+    # bound characters, so the decode only runs for a diff near the limit.
+    limit = MAX_REQUEST_CHARS - PROMPT_HEADROOM_CHARS
+    if (diff.stat().st_size > limit
+            and len(diff.read_text(encoding="utf-8", errors="replace")) > limit):
+        raise GuestHold("diff_too_large")
     _workflow_heads(value, work)
     manifest = work / "classifier-output.json"
     candidates = work / ".ai/candidates"

@@ -200,6 +200,7 @@ _exclude:
   - tests/test_codex_automation_receipts.py
   - tests/test_codex_automation_worker.py
   - tests/test_codex_automation_hosted.py
+  - tests/test_review_independence.py
   # Pack-only product docs and contract tests: they describe and test this
   # repository (copier.yml, schemas/), which never renders into an instance.
   - /SECURITY.md
@@ -452,6 +453,7 @@ _exclude:
   - "{% if not codex_review %}.github/workflows/codex-review-recovery.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-request.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-worker.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-review-requeue.yml{% endif %}"
   - "{% if not codex_review %}scripts/ci/codex-automation-worker.json{% endif %}"
   - "{% if not codex_review %}scripts/ci/codex-automation-runtime{% endif %}"
   - "{% if not codex_review %}tests/test_codex_review_workflows.py{% endif %}"
