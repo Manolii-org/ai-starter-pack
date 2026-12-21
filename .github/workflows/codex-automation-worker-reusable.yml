@@ -10,6 +10,20 @@ name: Codex Automation Worker (reusable)
 # and agent definitions come from the pinned pack commit, not the consumer.
 on:
   workflow_call:
+    outputs:
+      # Muse Code hand-off. Set only when this head's review ended blocked_quota
+      # because the Codex subscription is low; the caller then runs
+      # muse-fallback-review-reusable.yml at the same pinned pack commit with
+      # codex_unavailable: true (docs/muse-pr-review.md).
+      muse_fallback:
+        description: "'true' when Codex was out of capacity for this head and Muse may stand in"
+        value: ${{ jobs.execute.outputs.muse_fallback }}
+      muse_pr_number:
+        description: Pull request number for the Muse fallback
+        value: ${{ jobs.execute.outputs.muse_pr_number }}
+      muse_head_sha:
+        description: Head commit for the Muse fallback
+        value: ${{ jobs.execute.outputs.muse_head_sha }}
     inputs:
       pack_sha:
         description: "Full commit SHA of the pack release this caller pins (same as the uses: ref)"
@@ -41,20 +55,6 @@ on:
       CODEX_AUTOMATION_PUBLISH_TOKEN:
         description: "Optional CI-triggering token used only by the separate autofix publisher"
         required: false
-    outputs:
-      # Muse Code hand-off. Set only when this head's review ended blocked_quota
-      # because the Codex subscription is low; the caller then runs
-      # muse-fallback-review-reusable.yml at the same pinned pack commit with
-      # codex_unavailable: muse_fallback (docs/muse-pr-review.md).
-      muse_fallback:
-        description: "'true' when Codex was out of capacity for this head and Muse may stand in"
-        value: ${{ jobs.execute.outputs.muse_fallback }}
-      muse_pr_number:
-        description: Pull request number for the Muse fallback
-        value: ${{ jobs.execute.outputs.muse_pr_number }}
-      muse_head_sha:
-        description: Head commit for the Muse fallback
-        value: ${{ jobs.execute.outputs.muse_head_sha }}
 
 permissions: {}
 
