@@ -1,5 +1,6 @@
 """Muse Code fallback for the Codex review function: hand-off, freshness, parsing and publication."""
 
+import base64
 import importlib.util
 import io
 import json
@@ -92,10 +93,18 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
-    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",)):
+    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",),
+                 base_status="diverged"):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
+        self.base_status = base_status
         self.bases, self.labels, self.policy = list(bases), list(labels), policy
         self.base_refs = list(base_refs)
+
+    def _ancestry(self):
+        """The base-ancestry compare read: its status, or the configured failure."""
+        if isinstance(self.base_status, Exception):
+            raise self.base_status
+        return {"status": self.base_status}
 
     @staticmethod
     def _next(values):
@@ -105,6 +114,8 @@ class FakeGitHub:
         self.calls.append((method, path, body))
         if accept.endswith(".diff"):
             return b"diff --git a/x b/x\n+print(1)\n"
+        if path.endswith("?per_page=1") and "/compare/" in path:
+            return self._ancestry()
         if path.endswith(f"/contents/{worker.POLICY_PATH}"):
             if isinstance(self.policy, Exception):
                 raise self.policy
@@ -146,6 +157,44 @@ def test_blocking_answer_requests_changes(monkeypatch):
 def test_head_moving_during_review_publishes_nothing(monkeypatch):
     fake = FakeGitHub([HEAD, OLD])
     assert run_review(monkeypatch, fake) == 0
+    assert not [c for c in fake.calls if c[0] == "POST"]
+
+
+KEY = "mk-" + "Q7v2Lp9xR4tW8zN3bK6hJ1sD5fG0yU2c" * 2
+
+
+def _with_text(text):
+    return {**CLEAN, "summary": text}
+
+
+@pytest.mark.parametrize("leak", [
+    KEY,                                                   # caught by the exact-value pass, kept as a floor
+    " ".join(KEY[i:i + 7] for i in range(0, len(KEY), 7)),  # split into fragments
+    KEY[10:60],                                            # a 50-character fragment
+    "-".join(KEY[::-1]),                                   # reversed and punctuated
+    base64.b64encode(KEY.encode()).decode()[4:64],         # part of an encoding
+    "Z" * 300,                                             # any unbroken 300-character token
+])
+def test_credential_exposure_flags_what_exact_redaction_misses(leak):
+    assert worker.credential_exposure(f"Finding: {leak} in config.", KEY)
+
+
+def test_credential_exposure_passes_ordinary_review_text():
+    _, body = worker.render({**CLEAN, "summary": "Looks fine; rename `x` in a/b.py.",
+                             "findings": [{"severity": "P2", "path": "a/b.py", "line": 3,
+                                           "title": "Unchecked input", "detail": "Validate `n`."}]},
+                            HEAD, "muse-spark-1.3", BASE)
+    assert not worker.credential_exposure(body, KEY)
+    assert not worker.credential_exposure(body, "")
+
+
+def test_review_carrying_key_material_is_withheld(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    leak = " ".join(KEY[i:i + 6] for i in range(0, len(KEY), 6))
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(_with_text(leak)))
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", KEY, "muse-spark-1.3") == 0
     assert not [c for c in fake.calls if c[0] == "POST"]
 
 
@@ -204,7 +253,7 @@ def test_already_reviewed_head_still_retires_superseded_vetoes(monkeypatch):
 def test_diff_is_read_from_the_head_commit_comparison(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD])
     run_review(monkeypatch, fake)
-    diff_calls = [c[1] for c in fake.calls if "/compare/" in c[1]]
+    diff_calls = _diff_paths(fake)
     # The recorded base commit, never the moving branch name.
     assert diff_calls == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
 
@@ -214,7 +263,7 @@ def test_reviewed_diff_and_recorded_comparison_are_the_same_commit(monkeypatch):
     # admitted base the review still covers, and records, the commit it read first.
     fake = FakeGitHub([HEAD, HEAD], bases=[BASE, OLD])
     run_review(monkeypatch, fake)
-    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
+    assert _diff_paths(fake) == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
     assert worker.comparison_line(BASE, HEAD) in _posts(fake)[0][2]["body"].splitlines()
 
 
@@ -363,6 +412,11 @@ def _review_with(monkeypatch, fake, base=""):
     return worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=base)
 
 
+def _diff_paths(fake):
+    """Paths of the diff fetches only, not the base-ancestry compare reads."""
+    return [c[1] for c in fake.calls if "/compare/" in c[1] and not c[1].endswith("?per_page=1")]
+
+
 def _posts(fake):
     return [c for c in fake.calls if c[0] == "POST"]
 
@@ -370,7 +424,7 @@ def _posts(fake):
 def test_admitted_base_binds_the_comparison(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], bases=[OLD])
     _review_with(monkeypatch, fake, base=OLD)
-    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
+    assert _diff_paths(fake) == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
     # The review records the comparison it covered.
     assert worker.comparison_line(OLD, HEAD) in _posts(fake)[0][2]["body"].splitlines()
 
@@ -380,7 +434,7 @@ def test_retargeted_pr_is_not_reviewed_against_the_admitted_base(monkeypatch):
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("reviewed a stale comparison"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=OLD) == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_retarget_during_the_review_publishes_nothing(monkeypatch):
@@ -389,12 +443,37 @@ def test_retarget_during_the_review_publishes_nothing(monkeypatch):
     assert not _posts(fake)
 
 
+@pytest.mark.parametrize("bases", [[OLD, BASE], [BASE, BASE]])
+def test_base_branch_moving_forward_still_publishes_the_admitted_comparison(monkeypatch, bases):
+    # A push to the base branch during (or before) the review moves its tip
+    # forward; the admitted comparison is still the one reviewed and recorded.
+    fake = FakeGitHub([HEAD, HEAD], bases=bases, base_status="ahead")
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert _diff_paths(fake) == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
+    assert worker.comparison_line(OLD, HEAD) in _posts(fake)[0][2]["body"].splitlines()
+    assert f"/repos/{REPO}/compare/{OLD}...{BASE}?per_page=1" in [c[1] for c in fake.calls]
+
+
+@pytest.mark.parametrize("status", ["diverged", "behind", "identical", None,
+                                    urllib.error.URLError("down")])
+def test_base_that_did_not_move_forward_still_refuses(monkeypatch, status):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE], base_status=status)
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("live", [None, "", "z" * 40, BASE.upper()])
+def test_base_advanced_rejects_an_unreadable_live_base(monkeypatch, live):
+    monkeypatch.setattr(worker, "_api", lambda *a, **k: pytest.fail("read with a bad base"))
+    assert not worker.base_advanced(REPO, "t", OLD, live)
+
+
 def test_opt_out_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], labels=[("bug", worker.REVIEW_OPT_OUT)])
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("opted-out PR sent to Muse"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_opt_out_added_during_the_review_publishes_nothing(monkeypatch):
@@ -411,7 +490,7 @@ def test_repository_hold_label_is_rechecked_before_the_diff_leaves_github(monkey
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_repository_hold_added_during_the_review_publishes_nothing(monkeypatch):
@@ -427,7 +506,7 @@ def test_hold_labels_match_case_insensitively(monkeypatch, label, policy):
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_labels_outside_the_policy_do_not_hold(monkeypatch):
@@ -462,7 +541,7 @@ def test_malformed_policy_fails_closed(monkeypatch, policy):
     monkeypatch.setattr(worker, "_api", fake)
     with pytest.raises(ValueError):
         worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 BASE_POLICY = {**HOLD_POLICY, "allowed_bases": ["main"]}
@@ -473,7 +552,7 @@ def test_base_branch_outside_the_policy_is_refused_before_the_diff(monkeypatch):
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("out-of-policy base sent to Muse"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_same_commit_retarget_during_the_review_publishes_nothing(monkeypatch):
@@ -508,7 +587,7 @@ def test_caller_scope_still_obeys_hold_labels(monkeypatch):
     monkeypatch.setattr(worker, "_api", fake)
     args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
     assert worker.review(args, REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_caller_scope_without_an_admitted_base_is_rejected(monkeypatch):
@@ -520,7 +599,7 @@ def test_caller_scope_without_an_admitted_base_is_rejected(monkeypatch):
     args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
     with pytest.raises(ValueError):
         worker.review(args, REPO, 5, HEAD, "t", "k", "m")
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_policy_scope_does_not_require_an_admitted_base(monkeypatch):
@@ -560,7 +639,7 @@ def test_malformed_allowed_bases_fail_closed(monkeypatch, bases):
     monkeypatch.setattr(worker, "_api", fake)
     with pytest.raises(ValueError):
         worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_long_allowed_bases_list_is_accepted_as_the_codex_lane_does(monkeypatch):

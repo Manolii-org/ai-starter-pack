@@ -37,6 +37,7 @@ publication line or the clean phrase that `muse_review_leg.py` trusts.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -223,6 +224,30 @@ def comparison_moved(pr: dict, admitted: str) -> bool:
     return bool(admitted) and (pr.get("base") or {}).get("sha") != admitted
 
 
+def _base_left_comparison(pr: dict, admitted: str, advanced) -> bool:
+    """True when the base moved other than forward from the admitted commit."""
+    if not comparison_moved(pr, admitted):
+        return False
+    return advanced is None or not advanced(admitted, (pr.get("base") or {}).get("sha"))
+
+
+def base_advanced(repo: str, token: str, admitted: str, live) -> bool:
+    """True when the live base tip descends from the admitted base: a forward move.
+
+    A routine push to the base branch moves its tip but leaves the admitted
+    comparison valid, and the review records that comparison. A rewritten or
+    replaced base (anything not strictly ahead) is not a forward move. Any read
+    error or unexpected answer counts as not advanced, so the run stops.
+    """
+    if not isinstance(live, str) or not leg._SHA.fullmatch(live) or not leg._SHA.fullmatch(admitted or ""):
+        return False
+    try:
+        answer = _api("GET", f"/repos/{repo}/compare/{admitted}...{live}?per_page=1", token)
+    except (urllib.error.URLError, ValueError, OSError):
+        return False
+    return isinstance(answer, dict) and answer.get("status") == "ahead"
+
+
 def hold_labels(policy) -> frozenset[str]:
     """The labels that hold Muse: the AI-review opt-out plus the policy's `hold_labels`.
 
@@ -346,6 +371,38 @@ def _flat(text: str, limit: int) -> str:
     for raw, safe in (("<!--", "&lt;!--"), ("-->", "--&gt;"), ("```", "'''"), ("@", "@\u200b")):
         text = text.replace(raw, safe)
     return text
+
+
+_ROT13 = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                       "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+CREDENTIAL_CHUNK, CREDENTIAL_STEP, MIN_KEY_SPAN, LONG_TOKEN = 40, 8, 8, 300
+
+
+def credential_exposure(text: str, key: str) -> bool:
+    """True when published text may still carry the Muse key.
+
+    The runtime already replaces the key's exact encodings. This fail-closed
+    screen also catches what survives that: a fragment of the key or of one of
+    its encodings after punctuation and whitespace are stripped (a split or
+    reformatted key), or any unbroken token of 300+ characters.
+    """
+    if re.search(rf"[A-Za-z0-9_+\-.=/]{{{LONG_TOKEN},}}", text):
+        return True
+    if not key:
+        return False
+    normalised = re.sub(r"[^A-Za-z0-9]", "", text)
+    variants = {key, base64.b64encode(key.encode()).decode(), base64.urlsafe_b64encode(key.encode()).decode(),
+                key.encode().hex(), key[::-1], key.translate(_ROT13)}
+    for variant in variants:
+        span = re.sub(r"[^A-Za-z0-9]", "", variant)
+        if len(span) < CREDENTIAL_CHUNK:
+            if len(span) >= MIN_KEY_SPAN and span in normalised:
+                return True
+            continue
+        if any(span[i:i + CREDENTIAL_CHUNK] in normalised
+               for i in range(0, len(span) - CREDENTIAL_CHUNK + 1, CREDENTIAL_STEP)):
+            return True
+    return False
 
 
 def render(result: dict, head: str, model: str, base: str = "") -> tuple[str, str]:
@@ -607,8 +664,12 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
 
 def _live_refusal(pr: dict, repo: str, head: str, admitted: str,
                   holds: frozenset[str] = frozenset({REVIEW_OPT_OUT}),
-                  bases: frozenset[str] | None = None) -> str:
-    """Why the live PR no longer admits this Muse review, or '' when it still does."""
+                  bases: frozenset[str] | None = None, advanced=None) -> str:
+    """Why the live PR no longer admits this Muse review, or '' when it still does.
+
+    `advanced(admitted, live_base)` reports a forward move of the base branch,
+    which keeps the admitted comparison; without it any base move refuses.
+    """
     if live_head(pr, repo) != head:
         return "the PR is closed, a draft, from a fork, or has a newer head"
     if (label := held_by(pr, holds)):
@@ -617,7 +678,7 @@ def _live_refusal(pr: dict, repo: str, head: str, admitted: str,
     # same commit, so the live base branch is checked against the policy too.
     if bases is not None and (pr.get("base") or {}).get("ref") not in bases:
         return "the PR's base branch is outside the repository's allowed bases"
-    if comparison_moved(pr, admitted):
+    if _base_left_comparison(pr, admitted, advanced):
         return "the PR's base moved since Codex admitted this comparison"
     return ""
 
@@ -636,7 +697,8 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     holds = hold_labels(policy)
     bases = allowed_bases(policy) if scope == BASE_SCOPE_POLICY else None
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    if (skip := _live_refusal(pr, repo, head, base, holds, bases)):
+    forward = lambda admitted, live: base_advanced(repo, token, admitted, live)
+    if (skip := _live_refusal(pr, repo, head, base, holds, bases, forward)):
         print(f"Skipped: {skip}.")
         return 0
     compared = comparison_base(pr, base)
@@ -654,8 +716,12 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
     event, body = render(result, head, model, compared)
+    if credential_exposure(body, key):
+        # Fail closed: publish nothing, so this head stays without Muse coverage.
+        print("::warning::Muse review withheld: its text may contain credential material.")
+        return 0
     if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token),
-                              repo, head, base, holds, bases)):
+                              repo, head, base, holds, bases, forward)):
         print(f"Skipped publish: {skip}.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
