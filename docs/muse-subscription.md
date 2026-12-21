@@ -99,10 +99,18 @@ change process; this helper only applies the file.
 
 **Probe.** `--probe` (with an explicit `--workdir`, optionally `--output-schema`)
 runs one tool-less turn (`--preset empty`, no shell, no write, no session log, one
-step) and succeeds only if the CLI reports exactly one completed call, under the
-terminal's command, served by the requested model. The receipt then carries
-`served_model`. A probe that otherwise completed but lacks that single verified served model
-fails with `output_parse_error=served_model_missing_mismatched_or_ambiguous`; a probe that
+step) and succeeds only if the requested model is verified under the terminal's
+command. The preferred evidence is a `run.usage` frame reporting exactly one completed
+call by that model (`served_model_evidence: usage`). Muse CLIs that no longer emit
+`run.usage` report one `run.model.configured` event instead; the probe accepts it
+when its command and run stream (id and kind, required on both) match the completed terminal and its `model_id` is
+the requested model (`served_model_evidence: configured`). That event names the
+model the run was configured with; it does not count served calls. Its `source`
+label, when it is a short plain token, is recorded as `served_model_source`. When
+both are present they must agree. The receipt then carries `served_model`. A probe
+that otherwise completed but lacks that single verified model (missing, duplicated,
+mismatched, or any tool activity) fails with
+`output_parse_error=served_model_missing_mismatched_or_ambiguous`; a probe that
 fails earlier keeps that earlier failure's error.
 
 **Status contract.** `--status-contract master` reports the status vocabulary and
