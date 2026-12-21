@@ -83,10 +83,40 @@ def test_oversized_assessment_holds_before_invoking_classifier(sandbox, monkeypa
     fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
 
     assert guest.main() == 3
-    assert json.loads(capsys.readouterr().out) == {
-        "status": "held", "reason": "subscription_text_input_exhausted",
-    }
+    assert json.loads(capsys.readouterr().out) == {"status": "held", "reason": "diff_too_large"}
     assert calls == []
+
+
+def _diff_chars(sandbox):
+    return len(guest._diff(guest._context(), guest._workspace()).read_text())
+
+
+def test_diff_that_fits_alone_but_not_with_prompt_headroom_holds(sandbox, monkeypatch):
+    size = _diff_chars(sandbox)
+    # The diff itself is under the transport limit; only the reserved prompt space overflows it.
+    monkeypatch.setattr(guest, "MAX_REQUEST_CHARS", size + 10)
+    monkeypatch.setattr(guest, "PROMPT_HEADROOM_CHARS", 11)
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    with pytest.raises(guest.GuestHold, match="^diff_too_large$"):
+        guest.assessment(guest._context())
+    assert calls == []
+
+
+def test_diff_that_fits_with_the_headroom_still_runs_the_classifier(sandbox, monkeypatch):
+    size = _diff_chars(sandbox)
+    monkeypatch.setattr(guest, "MAX_REQUEST_CHARS", size + 10)
+    monkeypatch.setattr(guest, "PROMPT_HEADROOM_CHARS", 10)
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    assert guest.assessment(guest._context())["pass"] == "assessment"
+    assert [c[0] for c in calls] == ["run-pr-classifier.py"]
+
+
+def test_prompt_headroom_covers_the_observed_classifier_prompt():
+    # Buro measured ~7.8k characters of classifier prompt on top of the diff.
+    assert guest.PROMPT_HEADROOM_CHARS >= 12000
+    assert guest.MAX_REQUEST_CHARS - guest.PROMPT_HEADROOM_CHARS > 150000
 
 
 @pytest.mark.parametrize("manifest", [
@@ -460,3 +490,27 @@ def test_unreadable_or_colliding_workflow_copies_hold(sandbox, monkeypatch, tmp_
     monkeypatch.setattr(guest.subprocess, "run", failing_show)
     with pytest.raises(guest.GuestHold, match="candidate_workflow_unreadable"):
         guest._workflow_heads({"base_sha": base, "head_sha": head}, tmp_path / "wk2")
+
+
+class _Completed:
+    def __init__(self, stderr):
+        self.returncode, self.stderr = 1, stderr.encode()
+
+
+@pytest.mark.parametrize(
+    "stderr,reason",
+    [
+        ("[classifier] required classification failed (reason=subscription_text_input_exhausted) — failing closed\n",
+         "subscription_text_input_exhausted"),
+        ("[classifier] required classification failed (reason=unsafe_review_input) — failing closed\n",
+         "stage_failed:run-pr-classifier.py"),
+    ],
+)
+def test_classifier_overflow_keeps_its_specific_reason(monkeypatch, stderr, reason):
+    monkeypatch.setattr(guest, "_remaining", lambda: 60)
+    monkeypatch.setattr(guest, "_stage_env", lambda value: {})
+    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: _Completed(stderr))
+    with pytest.raises(guest.GuestHold) as held:
+        guest._run("run-pr-classifier.py", [], {}, Path("."))
+    assert held.value.args[0] == reason
+    assert "reason=" in held.value.detail

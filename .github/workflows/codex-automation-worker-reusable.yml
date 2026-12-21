@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: false
+      review_independence:
+        description: "Caller passes vars.REVIEW_PROVIDER_FAILOVER_ENABLED == 'true': hold reviews of changes this lane's provider authored"
+        required: false
+        type: boolean
+        default: false
     secrets:
       CODEX_AUTOMATION_DOPPLER_TOKEN:
         description: "Doppler service token (read/write) scoped to the config holding the login"
@@ -131,6 +136,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CODEX_AUTOMATION_ENABLED: "true"
           CODEX_AUTOMATION_PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+          REVIEW_PROVIDER_FAILOVER_ENABLED: ${{ inputs.review_independence && 'true' || 'false' }}
           CODEX_AUTOMATION_HOSTED: "1"
           CODEX_AUTOMATION_POLICY: ${{ github.workspace }}/consumer/${{ inputs.policy_path }}
           CODEX_AUTOMATION_DOPPLER_TOKEN: ${{ secrets.CODEX_AUTOMATION_DOPPLER_TOKEN }}
