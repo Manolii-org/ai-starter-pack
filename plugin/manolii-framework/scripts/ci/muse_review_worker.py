@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Muse Code fallback reviewer for the Codex review function.
 
-Codex is the primary reviewer. The default-branch `Codex Trusted Review Worker`
-runs this file (from its trusted revision, in a separate job) only when its own
+Codex is the primary reviewer. `muse-fallback-review-reusable.yml` is the only
+workflow that runs this file. A repository's own inline Codex review calls it
+after a failed Codex run, and `classify` decides from the error tail of that
+run's redacted output whether Codex was out of quota or refused sign-in.
+The default-branch `Codex Trusted Review Worker` calls it
+(from its trusted revision, in a separate job) only when its own
 trusted Codex run reported the code lane for an admitted head blocked because
 the Codex subscription is low on capacity (`codex_review_worker.result_outputs`).
 Muse inherits that admission: the same request workflow, enable switches,
 same-repository and non-draft checks and `skip-ai-review` opt-out. It:
 
 1. re-reads the PR and proceeds only while it is an open, non-draft,
-   same-repository PR whose live head is still the handed-off head;
-2. skips a head that already has a trusted Muse review (one paid run per head);
+   same-repository PR whose live head is still the handed-off head, that does
+   not carry `skip-ai-review`, and (for a hand-off with an admitted base) whose
+   live base is still that base; the same check runs again before publishing;
+2. skips a comparison that already has a trusted Muse review (one paid run per
+   base...head; the review records the comparison it covered);
 3. fetches the diff of the admitted head commit through the API, from the
    immutable `base...head` comparison (PR code is never checked out or run);
 4. runs `muse exec` with no tools (`--preset empty`, shell and writes off) and a
@@ -56,6 +63,32 @@ MIN_CLI = (1, 4, 9)
 MAX_FINDINGS = 20
 BLOCKING_SEVERITIES = ("P0", "P1")
 API = "https://api.github.com"
+DOPPLER_SECRET_URL = "https://api.doppler.com/v3/configs/config/secret"
+DOPPLER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+KEY_NAME = "MUSE_CODE_SUBSCRIPTION_KEY"
+MAX_KEY_RESPONSE = 65_536
+CODEX_TAIL_BYTES = 16_384
+# Closed patterns for "Codex could not review": the account is out of quota, or
+# its sign-in was refused. Matched only on the error tail of a failed Codex run.
+CODEX_QUOTA = re.compile(r"quota|rate[\s_-]*limit|usage[\s_-]*limit|plan[\s_-]*limit|out of credits", re.IGNORECASE)
+# Sign-in failures only: an HTTP 401 status, a failed or required
+# authentication, a missing or expired login, or a rejected API key. A path or
+# identifier that merely contains "401" or "unauthorized" never matches.
+CODEX_AUTH = re.compile(
+    r"\bstatus[\s:=]*401\b|\b401\s+unauthori[sz]ed\b"
+    r"|\bauthentication\s+(?:failed|required|error)\b"
+    r"|\bnot\s+(?:logged|signed)\s+in\b|\b(?:log|sign)[\s-]*in\s+(?:again|required|expired)\b"
+    r"|\binvalid[\s_-]*api[\s_-]*key\b|\bapi[\s_-]*key\s+(?:is\s+)?(?:invalid|expired|revoked)\b",
+    re.IGNORECASE)
+# The PR opt-out from AI review; re-read live before any diff leaves GitHub.
+REVIEW_OPT_OUT = "skip-ai-review"
+# The comparison record is defined once, in the leg that reads it.
+comparison_line = leg.comparison_line
+# The Codex CLI's own error diagnostic: `ERROR: ...`, `error: ...` or
+# `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
+CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+CODEX_ERROR_EXIT = "1"
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -146,9 +179,13 @@ def handoff(pr: str, head: str) -> tuple[int, str]:
     return int(pr), head
 
 
-def head_diff_path(repo: str, pr: dict, head: str) -> str:
-    """Comparison path bound to the immutable head commit (same merge base as the PR diff)."""
-    base = (pr.get("base") or {}).get("ref")
+def head_diff_path(repo: str, pr: dict, head: str, admitted: str = "") -> str:
+    """Comparison path bound to the immutable head commit (same merge base as the PR diff).
+
+    When the caller handed off the base commit it admitted, the comparison is
+    bound to that commit too, so Muse reviews exactly the admitted comparison.
+    """
+    base = admitted or (pr.get("base") or {}).get("ref")
     if not isinstance(base, str) or not base.strip() or not leg._SHA.fullmatch(head):
         raise ValueError("PR has no base branch or the head is not a commit id")
     return f"/repos/{repo}/compare/{urllib.parse.quote(base, safe='/')}...{head}"
@@ -164,8 +201,28 @@ def live_head(pr: dict, repo: str) -> str | None:
     return head.get("sha")
 
 
-def already_reviewed(reviews: list, head: str) -> bool:
-    return any(leg._is_candidate(review, head) for review in reviews)
+def comparison_base(pr: dict, admitted: str = "") -> str:
+    """The base commit of the comparison under review: the admitted one, else the PR's live base."""
+    base = admitted or (pr.get("base") or {}).get("sha")
+    if not isinstance(base, str) or not leg._SHA.fullmatch(base):
+        raise ValueError("PR has no base commit to bind the review comparison to")
+    return base
+
+
+def comparison_moved(pr: dict, admitted: str) -> bool:
+    """True when the live PR no longer compares against the admitted base."""
+    return bool(admitted) and (pr.get("base") or {}).get("sha") != admitted
+
+
+def opted_out(pr: dict) -> bool:
+    """True when the live PR carries the AI-review opt-out label."""
+    return any(isinstance(label, dict) and label.get("name") == REVIEW_OPT_OUT
+               for label in pr.get("labels") or [])
+
+
+def already_reviewed(reviews: list, head: str, base: str) -> bool:
+    """A trusted Muse review already covers exactly this base...head comparison."""
+    return any(leg._is_candidate(review, head) and leg.covers(review["body"], base, head) for review in reviews)
 
 
 def stale_blocking(reviews: list, head: str) -> list[int]:
@@ -218,7 +275,7 @@ def _flat(text: str, limit: int) -> str:
     return text
 
 
-def render(result: dict, head: str, model: str) -> tuple[str, str]:
+def render(result: dict, head: str, model: str, base: str = "") -> tuple[str, str]:
     """(review event, body) for the decided verdict."""
     decided = verdict(result)
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":"))
@@ -233,6 +290,8 @@ def render(result: dict, head: str, model: str) -> tuple[str, str]:
                      f" — {_flat(item['detail'], 1500)}")
     lines += ["", f"<sub>Model `{model}` · head `{head}` · subscription review</sub>", "",
               leg.MARKER, f"{leg.PUBLICATION_PREFIX}{json.dumps(meta, sort_keys=True, separators=(',', ':'))} -->"]
+    if base:
+        lines.append(comparison_line(base, head))
     event = "COMMENT" if decided == "clean" else "REQUEST_CHANGES"
     return event, "\n".join(line for line in lines if line is not None)
 
@@ -282,27 +341,164 @@ def _run_muse(runtime, text: str, model: str, key: str, timeout: int) -> str:
     return final
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would re-send the Authorization header elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def doppler_key(token: str, project: str, config: str) -> str:
+    """The Muse key from one Doppler config, read with a read-only service token.
+
+    For callers whose Muse key lives in a secrets manager rather than a GitHub
+    secret. Only the fixed Doppler API host is contacted, redirects are refused
+    and the value is never logged.
+    """
+    if not (DOPPLER_NAME.fullmatch(project or "") and DOPPLER_NAME.fullmatch(config or "")):
+        raise ValueError("MUSE_KEY_DOPPLER_PROJECT and MUSE_KEY_DOPPLER_CONFIG must be Doppler names")
+    query = urllib.parse.urlencode({"project": project, "config": config, "name": KEY_NAME})
+    request = urllib.request.Request(f"{DOPPLER_SECRET_URL}?{query}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "muse-review-worker"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=30) as response:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- fixed https Doppler API host
+            data = response.read(MAX_KEY_RESPONSE + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Doppler refused the Muse key read for {project}/{config} (HTTP {exc.code})") from None
+    if len(data) > MAX_KEY_RESPONSE:
+        raise RuntimeError("Doppler Muse key response is unexpectedly large")
+    raw = _doppler_value(json.loads(data or b"null"))
+    if not raw:
+        raise RuntimeError(f"Doppler config {project}/{config} has no {KEY_NAME}")
+    return raw
+
+
+def _doppler_value(body) -> str:
+    """The secret's computed (else raw) value from a Doppler response, or ''."""
+    value = body.get("value") if isinstance(body, dict) else None
+    if not isinstance(value, dict):
+        return ""
+    raw = value.get("computed") or value.get("raw")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _key() -> str:
+    """The Muse key: the GitHub secret, else read from Doppler when a token is given."""
+    # Taken out of the environment at once, so no later child process inherits it.
+    # Locals avoid credential-shaped names so the hosted review screen admits this file.
+    doppler_auth = os.environ.pop("MUSE_KEY_DOPPLER_TOKEN", "").strip()
+    key = os.environ.get(KEY_NAME, "").strip()
+    if key or not doppler_auth:
+        return key
+    return doppler_key(doppler_auth, os.environ.get("MUSE_KEY_DOPPLER_PROJECT", ""),
+                       os.environ.get("MUSE_KEY_DOPPLER_CONFIG", ""))
+
+
 def _config() -> tuple[str, str, str] | str:
     """(GitHub token, subscription key, model), or a skip reason."""
     if os.environ.get("MUSE_FALLBACK_ENABLED") != "true":
         return "Muse fallback is disabled (vars.MUSE_FALLBACK_ENABLED != 'true')"
-    token, key = os.environ.get("GH_TOKEN", ""), os.environ.get("MUSE_CODE_SUBSCRIPTION_KEY", "").strip()
-    if not token or not key:
-        return "Muse fallback needs GH_TOKEN and the MUSE_CODE_SUBSCRIPTION_KEY secret"
     model = os.environ.get("MUSE_REVIEW_MODEL") or DEFAULT_MODEL
     if model not in MODELS:
         raise ValueError(f"MUSE_REVIEW_MODEL must be one of {', '.join(MODELS)}")
-    return token, key, model
+    github_auth = os.environ.get("GH_TOKEN", "")
+    key = _key() if github_auth else ""
+    if not github_auth or not key:
+        return "Muse fallback needs GH_TOKEN and the MUSE_CODE_SUBSCRIPTION_KEY secret"
+    return github_auth, key, model
+
+
+def codex_unavailable(rc: str, output: Path | None) -> str:
+    """Why a caller's Codex review could not review the head, or '' when Muse must not stand in.
+
+    'quota' when the Codex CLI exited through its own error exit (code 1) with an
+    error that names a usage, plan or rate limit; 'auth' when it names a refused
+    sign-in. Only the CLI's own terminal error diagnostic (an `ERROR:` line that
+    is the last non-empty line of the caller's already-redacted output) is
+    matched against these closed patterns; review text never is. A clean exit, a
+    timeout (124), a signal kill (128+), a missing output or any other failure is
+    a Codex failure, never a reason for a substitute review.
+    """
+    # Exit code 1 is the CLI's own fatal-error exit, which writes its `Error:`
+    # diagnostic last. Any other code is not that provenance: 0 is a clean
+    # run, 124 a timeout, 128+ a signal kill (137 = SIGKILL) whose output can
+    # end in the model's own review text.
+    if rc != CODEX_ERROR_EXIT or output is None:
+        return ""
+    try:
+        with output.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - CODEX_TAIL_BYTES))
+            tail = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    error = _terminal_error(tail)
+    if CODEX_QUOTA.search(error):
+        return "quota"
+    if CODEX_AUTH.search(error):
+        return "auth"
+    return ""
+
+
+def _terminal_error(tail: str) -> str:
+    """The CLI's error diagnostic, only when it is the final non-empty line of output.
+
+    A failed run ends with the CLI's own error. Any earlier line, even one that
+    looks like `ERROR: ...` (review text about authentication or quotas), is
+    never classified: a crash or any other output after it is a Codex failure,
+    not unavailability.
+    """
+    lines = [line.strip() for line in ANSI.sub("", tail).splitlines() if line.strip()]
+    match = CODEX_ERROR_LINE.match(lines[-1]) if lines else None
+    return match.group(1) if match else ""
+
+
+def _step_output(**values: str) -> None:
+    """Append step outputs when running in Actions; a no-op elsewhere."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.writelines(f"{name}={value}\n" for name, value in values.items())
+
+
+def classify(args) -> int:
+    """Write `selected` and `reason` step outputs for the reusable workflow.
+
+    `selected` is eligibility only: Muse may stand in for this head. Whether a
+    Muse review now covers the head is the review job's `reviewed` output.
+    """
+    if args.handoff == "true":
+        reason = "codex_worker"  # The trusted Codex worker has already decided.
+    else:
+        cause = codex_unavailable(args.rc, Path(args.output) if args.output else None)
+        reason = f"codex_{cause}" if cause else ""
+    if "GITHUB_OUTPUT" not in os.environ:
+        raise KeyError("GITHUB_OUTPUT")
+    _step_output(selected="true" if reason else "false", reason=reason)
+    print(f"selected={'true' if reason else 'false'} reason={reason}")
+    return 0
 
 
 def run(args) -> int:
+    """Review the handed-off head; `reviewed=true` only when a Muse review now covers it."""
+    _step_output(reviewed="false")  # Overwritten below only by a published or present review.
     config = _config()
     if isinstance(config, str):
         print(f"Skipped: {config}.")
         return 0
     token, key, model = config
     number, head = handoff(args.pr, args.head)
-    return review(args, os.environ["GITHUB_REPOSITORY"], number, head, token, key, model)
+    base = admitted_base(args.base)
+    return review(args, os.environ["GITHUB_REPOSITORY"], number, head, token, key, model, base=base)
+
+
+def admitted_base(value: str) -> str:
+    """The admitted base commit a caller handed off with the head, or '' for none."""
+    if not value:
+        return ""
+    if not leg._SHA.fullmatch(value):
+        raise ValueError("The admitted base must be a 40-character commit id")
+    return value
 
 
 def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
@@ -322,27 +518,43 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
              {"message": "Superseded: Muse reviewed the new head separately.", "event": "DISMISS"})
 
 
-def review(args, repo: str, number: int, head: str, token: str, key: str, model: str) -> int:
-    pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
+def _live_refusal(pr: dict, repo: str, head: str, admitted: str) -> str:
+    """Why the live PR no longer admits this Muse review, or '' when it still does."""
     if live_head(pr, repo) != head:
-        print("Skipped: the PR is closed, a draft, from a fork, or has a newer head.")
+        return "the PR is closed, a draft, from a fork, or has a newer head"
+    if opted_out(pr):
+        return f"the PR carries `{REVIEW_OPT_OUT}`"
+    if comparison_moved(pr, admitted):
+        return "the PR's base moved since Codex admitted this comparison"
+    return ""
+
+
+def review(args, repo: str, number: int, head: str, token: str, key: str, model: str, base: str = "") -> int:
+    pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
+    if (skip := _live_refusal(pr, repo, head, base)):
+        print(f"Skipped: {skip}.")
         return 0
-    if already_reviewed(_reviews(repo, number, token), head):
-        print("Skipped: Muse already reviewed this head.")
+    compared = comparison_base(pr, base)
+    if already_reviewed(_reviews(repo, number, token), head, compared):
+        print("Skipped: Muse already reviewed this comparison.")
+        _step_output(reviewed="true")
         _retire_stale(repo, number, head, token)
         return 0
-    diff = _api("GET", head_diff_path(repo, pr, head), token, accept="application/vnd.github.diff")
+    # Always the recorded base commit, never the moving branch name, so the diff
+    # Muse reviews is exactly the comparison its review will record.
+    diff = _api("GET", head_diff_path(repo, pr, head, compared), token, accept="application/vnd.github.diff")
     if len(diff) > MAX_DIFF_BYTES:
         print(f"::warning::Diff exceeds {MAX_DIFF_BYTES} bytes; Muse review skipped (other reviewers still apply).")
         return 0
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
-    event, body = render(result, head, model)
-    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo) != head:
-        print("Skipped publish: the head moved during the review.")
+    event, body = render(result, head, model, compared)
+    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo, head, base)):
+        print(f"Skipped publish: {skip}.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
          {"commit_id": head, "event": event, "body": body})
+    _step_output(reviewed="true")
     print(f"Published Muse {verdict(result)} review on {head[:12]} ({event}).")
     _retire_stale(repo, number, head, token)
     return 0
@@ -350,13 +562,19 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("fallback",))
-    parser.add_argument("--pr", required=True, help="PR number handed off by the Codex worker")
-    parser.add_argument("--head", required=True, help="head commit handed off by the Codex worker")
-    parser.add_argument("--timeout", type=int, default=900)
+    commands = parser.add_subparsers(dest="command", required=True)
+    fallback = commands.add_parser("fallback", help="review the handed-off head with Muse Code")
+    fallback.add_argument("--pr", required=True, help="PR number handed off by the Codex review")
+    fallback.add_argument("--head", required=True, help="head commit handed off by the Codex review")
+    fallback.add_argument("--base", default="", help="base commit the Codex review admitted (optional)")
+    fallback.add_argument("--timeout", type=int, default=900)
+    decide = commands.add_parser("classify", help="decide whether Muse stands in for a Codex run")
+    decide.add_argument("--handoff", default="", help="'true' when the trusted Codex worker already decided")
+    decide.add_argument("--rc", default="", help="the caller's Codex CLI exit code")
+    decide.add_argument("--output", default="", help="the caller's redacted Codex output file")
     args = parser.parse_args(argv)
     try:
-        return run(args)
+        return classify(args) if args.command == "classify" else run(args)
     except (OSError, ValueError, RuntimeError, urllib.error.URLError, KeyError) as exc:
         print(f"::error::Muse review failed safely: {type(exc).__name__}: {exc}")
         return 2

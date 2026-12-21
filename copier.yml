@@ -462,6 +462,9 @@ _exclude:
   - "{% if not codex_review %}.github/workflows/codex-pr-review.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-security-diff-scan.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-worker.yml{% endif %}"
+  # Rendered with the worker, which calls it locally; other repositories call
+  # the pack's copy by pinned SHA.
+  - "{% if not codex_review %}.github/workflows/muse-fallback-review-reusable.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-recovery.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-request.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-worker.yml{% endif %}"

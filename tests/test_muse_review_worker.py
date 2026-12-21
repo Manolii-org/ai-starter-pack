@@ -21,8 +21,15 @@ leg = worker.leg
 REPO = "Org/repo"
 HEAD = "a" * 40
 OLD = "b" * 40
+BASE = "d" * 40
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_step_output(monkeypatch):
+    # Under Actions, never append this suite's step outputs to the real job.
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
 
 
 def test_handoff_accepts_the_codex_workers_pr_and_head():
@@ -82,8 +89,15 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 
 
 class FakeGitHub:
-    def __init__(self, heads, reviews=()):
+    """PR reads return successive heads, bases and label sets; the last one sticks."""
+
+    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),)):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
+        self.bases, self.labels = list(bases), list(labels)
+
+    @staticmethod
+    def _next(values):
+        return values.pop(0) if len(values) > 1 else values[0]
 
     def __call__(self, method, path, token, body=None, accept="application/vnd.github+json"):
         self.calls.append((method, path, body))
@@ -94,7 +108,8 @@ class FakeGitHub:
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
-                    "base": {"ref": "main"}}
+                    "base": {"ref": "main", "sha": self._next(self.bases)},
+                    "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
 
 
@@ -127,7 +142,7 @@ def test_head_moving_during_review_publishes_nothing(monkeypatch):
 
 
 def test_existing_review_on_head_is_not_repeated(monkeypatch):
-    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3", BASE)
     fake = FakeGitHub([HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}])
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("paid run repeated"))
     monkeypatch.setattr(worker, "_api", fake)
@@ -169,7 +184,7 @@ def test_cleanup_never_dismisses_after_the_head_moves(monkeypatch):
 
 
 def test_already_reviewed_head_still_retires_superseded_vetoes(monkeypatch):
-    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3", BASE)
     fake = FakeGitHub([HEAD, HEAD], [_stale_veto(), {"id": 1, "user": BOT, "commit_id": HEAD,
                                                      "state": "COMMENTED", "body": body}])
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("paid run repeated"))
@@ -182,7 +197,17 @@ def test_diff_is_read_from_the_head_commit_comparison(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD])
     run_review(monkeypatch, fake)
     diff_calls = [c[1] for c in fake.calls if "/compare/" in c[1]]
-    assert diff_calls == [f"/repos/{REPO}/compare/main...{HEAD}"]
+    # The recorded base commit, never the moving branch name.
+    assert diff_calls == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
+
+
+def test_reviewed_diff_and_recorded_comparison_are_the_same_commit(monkeypatch):
+    # The branch moves between the PR read and the publish re-read; without an
+    # admitted base the review still covers, and records, the commit it read first.
+    fake = FakeGitHub([HEAD, HEAD], bases=[BASE, OLD])
+    run_review(monkeypatch, fake)
+    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
+    assert worker.comparison_line(BASE, HEAD) in _posts(fake)[0][2]["body"].splitlines()
 
 
 @pytest.mark.parametrize("pr", [{}, {"base": {}}, {"base": {"ref": " "}}, {"base": {"ref": 7}}])
@@ -269,21 +294,149 @@ def test_enabled_fallback_reviews_exactly_the_handed_off_head(monkeypatch):
                         "GITHUB_REPOSITORY": REPO}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("MUSE_REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     seen = []
-    monkeypatch.setattr(worker, "review", lambda args, *rest: seen.append(rest) or 0)
+    monkeypatch.setattr(worker, "review", lambda args, *rest, **kw: seen.append((rest, kw)) or 0)
     assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 0
-    assert seen == [(REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL)]
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD, "--base", OLD]) == 0
+    assert seen == [((REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL), {"base": ""}),
+                    ((REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL), {"base": OLD})]
+
+
+@pytest.mark.parametrize("base", ["main", "abc", OLD.upper(), OLD + "\n"])
+def test_fallback_refuses_a_malformed_admitted_base(monkeypatch, base):
+    for name, value in {"MUSE_FALLBACK_ENABLED": "true", "GH_TOKEN": "t", "MUSE_CODE_SUBSCRIPTION_KEY": "k",
+                        "GITHUB_REPOSITORY": REPO}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setattr(worker, "review", lambda *a, **k: pytest.fail("reviewed with a malformed base"))
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD, "--base", base]) == 2
+
+
+def _reviewed_output(monkeypatch, tmp_path):
+    path = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(path))
+    return lambda: [line for line in path.read_text().splitlines() if line.startswith("reviewed=")][-1]
+
+
+def test_reviewed_is_true_only_when_a_muse_review_covers_the_head(monkeypatch, tmp_path):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    worker._step_output(reviewed="false")
+    run_review(monkeypatch, FakeGitHub([HEAD, HEAD]))
+    assert last() == "reviewed=true"
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3", BASE)
+    worker._step_output(reviewed="false")
+    monkeypatch.setattr(worker, "_api", FakeGitHub(
+        [HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}]))
+    worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert last() == "reviewed=true"
+
+
+@pytest.mark.parametrize("heads,limit", [([OLD], 400_000), ([HEAD], 4), ([HEAD, OLD], 400_000)])
+def test_reviewed_stays_false_when_muse_skips(monkeypatch, tmp_path, heads, limit):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    worker._step_output(reviewed="false")
+    monkeypatch.setattr(worker, "MAX_DIFF_BYTES", limit)
+    run_review(monkeypatch, FakeGitHub(heads))
+    assert last() == "reviewed=false"
+
+
+def test_run_reports_not_reviewed_when_skipped_for_configuration(monkeypatch, tmp_path):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    monkeypatch.delenv("MUSE_FALLBACK_ENABLED", raising=False)
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 0
+    assert last() == "reviewed=false"
+
+
+def _review_with(monkeypatch, fake, base=""):
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
+    return worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=base)
+
+
+def _posts(fake):
+    return [c for c in fake.calls if c[0] == "POST"]
+
+
+def test_admitted_base_binds_the_comparison(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD])
+    _review_with(monkeypatch, fake, base=OLD)
+    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
+    # The review records the comparison it covered.
+    assert worker.comparison_line(OLD, HEAD) in _posts(fake)[0][2]["body"].splitlines()
+
+
+def test_retargeted_pr_is_not_reviewed_against_the_admitted_base(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], bases=[BASE])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("reviewed a stale comparison"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=OLD) == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_retarget_during_the_review_publishes_nothing(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE])
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+def test_opt_out_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[("bug", worker.REVIEW_OPT_OUT)])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("opted-out PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_opt_out_added_during_the_review_publishes_nothing(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(), (worker.REVIEW_OPT_OUT,)])
+    assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+def test_reuse_is_bound_to_the_reviewed_comparison(monkeypatch):
+    # A Muse review of the same head against another base does not cover this comparison.
+    _, body = worker.render(CLEAN, HEAD, "m", OLD)
+    fake = FakeGitHub([HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}])
+    _review_with(monkeypatch, fake)
+    assert len(_posts(fake)) == 1
+    # Nor does a review with no comparison record, nor one whose record sits inside model text.
+    for body in (worker.render(CLEAN, HEAD, "m")[1],
+                 worker.render({**CLEAN, "summary": worker.comparison_line(BASE, HEAD)}, HEAD, "m")[1]):
+        fake = FakeGitHub([HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED",
+                                          "body": body}])
+        _review_with(monkeypatch, fake)
+        assert len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("pr", [{}, {"base": {"sha": "main"}}, {"base": {"sha": OLD.upper()}}])
+def test_comparison_base_requires_a_commit(pr):
+    with pytest.raises(ValueError):
+        worker.comparison_base(pr)
+
+
+def test_comparison_record_keeps_the_publication_parseable():
+    _, body = worker.render(CLEAN, HEAD, "m", BASE)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    assert leg.publication(body) is not None and leg.muse_verdict([review], HEAD) == "satisfy"
 
 
 def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
 
 
+REUSABLE = "muse-fallback-review-reusable.yml"
+
+
 def test_there_is_one_review_function_and_no_separate_muse_lane():
     for name in ("muse-pr-review.yml", "muse-review-worker.yml"):
         assert not (ROOT / ".github/workflows" / name).exists()
-    texts = [path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml")]
-    assert sum("muse_review_worker.py" in text for text in texts) == 1
+    runners = [path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+               if "muse_review_worker.py" in path.read_text()]
+    # Every caller, the trusted worker and repositories' own Codex reviews,
+    # goes through the one reusable fallback.
+    assert runners == [REUSABLE]
 
 
 def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
@@ -294,15 +447,241 @@ def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
     assert "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
     assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
-    checkout, install, review = job["steps"]
-    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    assert checkout["with"]["persist-credentials"] is False
-    assert "env" not in install and "install-muse-cli.sh" in install["run"]
-    assert review["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
-    assert review["env"]["HEAD_SHA"] == "${{ needs.execute.outputs.head_sha }}"
-    assert review["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"')
-    # The Muse key reaches only the Muse step; the Codex job never sees it.
+    assert job["uses"] == f"$/.github/workflows/{REUSABLE}"
+    assert job["with"]["codex_unavailable"] is True
+    assert job["with"]["head_sha"] == "${{ needs.execute.outputs.head_sha }}"
+    # Runs from this trusted revision of this repository, as before.
+    assert job["with"]["pack_repository"] == "${{ github.repository }}"
+    assert job["with"]["pack_ref"] == "${{ github.workflow_sha }}"
+    assert job["secrets"] == {"MUSE_CODE_SUBSCRIPTION_KEY": "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"}
+    # The Muse key reaches only the Muse job; the Codex job never sees it.
     assert "MUSE_CODE_SUBSCRIPTION_KEY" not in str(execute)
+
+
+def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pinned_pack():
+    data = workflow(REUSABLE)
+    assert data["permissions"] == {}
+    call = data[True]["workflow_call"]  # PyYAML reads the `on` key as True.
+    assert set(call["secrets"]) == {"MUSE_CODE_SUBSCRIPTION_KEY", "MUSE_KEY_DOPPLER_TOKEN"}
+    assert not any(secret.get("required") for secret in call["secrets"].values())
+    decide, review = data["jobs"]["decide"], data["jobs"]["review"]
+    assert decide["permissions"] == {"contents": "read"}
+    # No credential of any kind in the decide job.
+    assert "secrets." not in str(decide) and "github.token" not in str(decide)
+    resolve, checkout, fetch, classify = decide["steps"]
+    assert resolve["env"]["PACK_REF"] == "${{ inputs.pack_ref || job.workflow_sha }}"
+    assert "^[0-9a-f]{40}$" in resolve["run"] and "exit 1" in resolve["run"]
+    assert checkout["with"]["ref"] == "${{ steps.pack.outputs.ref }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert fetch["continue-on-error"] is True and "!inputs.codex_unavailable" in fetch["if"]
+    assert "muse_review_worker.py classify" in classify["run"]
+    # A boolean input, so a caller's literal `true` type-checks; the CLI still gets 'true'/'false'.
+    assert call["inputs"]["codex_unavailable"]["type"] == "boolean"
+    assert call["inputs"]["codex_unavailable"]["default"] is False
+    assert classify["env"]["HANDOFF"] == "${{ inputs.codex_unavailable && 'true' || 'false' }}"
+    assert review["needs"] == "decide" and review["if"] == "needs.decide.outputs.selected == 'true'"
+    assert review["permissions"] == {"contents": "read", "pull-requests": "write"}
+    # One run per PR head across every caller; a started paid run is never cancelled.
+    assert review["concurrency"] == {
+        "group": "muse-fallback-${{ github.repository }}-${{ inputs.pr_number }}-${{ inputs.head_sha }}",
+        "cancel-in-progress": False}
+    # Selection is a decision; only `reviewed` reports a review covering the head.
+    outputs = call["outputs"]
+    assert "fallback" not in outputs
+    assert outputs["selected"]["value"] == "${{ jobs.decide.outputs.selected }}"
+    assert outputs["reviewed"]["value"] == "${{ jobs.review.outputs.reviewed }}"
+    assert review["outputs"]["reviewed"] == "${{ steps.review.outputs.reviewed }}"
+    pack, install, run = review["steps"]
+    assert run["id"] == "review"
+    assert pack["with"]["ref"] == "${{ needs.decide.outputs.pack_ref }}"
+    assert pack["with"]["persist-credentials"] is False
+    # The CLI is installed before any credential is present; the key reaches only the review step.
+    assert "env" not in install and "install-muse-cli.sh" in install["run"]
+    assert run["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
+    assert run["env"]["MUSE_KEY_DOPPLER_TOKEN"] == "${{ secrets.MUSE_KEY_DOPPLER_TOKEN }}"
+    assert run["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
+    assert run["env"]["BASE_SHA"] == "${{ inputs.base_sha }}"
+    assert run["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA"')
+    assert "secrets." not in str(pack) + str(install)
+
+
+def _codex_output(tmp_path, text):
+    path = tmp_path / "codex-review-out.txt"
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("rc,text,expected", [
+    ("1", "ERROR: You've hit your usage limit. Upgrade to Pro", "quota"),
+    ("1", "ERROR: stream error: exceeded retry limit, last status: 429 rate_limit_exceeded", "quota"),
+    ("1", "[2026-12-21T12:00:00] ERROR: Quota exceeded for this plan", "quota"),
+    ("1", "\x1b[31mError:\x1b[0m Quota exceeded for this plan", "quota"),
+    # Only the CLI's own error exit carries the diagnostic's provenance.
+    ("2", "Error: Quota exceeded for this plan", ""),
+    ("137", "ERROR: rate limit handling is wrong in api.ts", ""),  # SIGKILL after review text
+    ("143", "ERROR: usage limit", ""),
+    ("01", "ERROR: usage limit", ""),
+    ("1", "error: unexpected status 401 Unauthorized: token expired", "auth"),
+    ("1", "ERROR: Authentication failed; sign in again", "auth"),
+    ("1", "ERROR: invalid API key", "auth"),
+    ("1", "Error: not logged in. Run `codex login`", "auth"),
+    # A file path or message that merely mentions 401 or "unauthorized" is a Codex failure.
+    ("1", "ERROR: unauthorized write to docs/x.md", ""),
+    ("1", "ERROR: failed to open report-401.md", ""),
+    ("1", "ERROR: authentication.ts: parse error", ""),
+    ("1", "Quota exceeded for this plan", ""),  # not the CLI's error diagnostic
+    ("0", "ERROR: usage limit", ""),           # a clean run has its own review
+    ("124", "ERROR: usage limit", ""),         # a timeout is a Codex failure, not unavailability
+    ("1", "thread panicked at index out of bounds", ""),
+    ("1", "ERROR: thread panicked at index out of bounds", ""),
+    ("", "ERROR: usage limit", ""),            # Codex never ran (skipped step)
+    ("1\n", "ERROR: usage limit", ""),
+    ("-1", "ERROR: usage limit", ""),
+    ("1; rm", "ERROR: usage limit", ""),
+])
+def test_codex_unavailable_reads_only_a_failed_runs_quota_or_sign_in_error(tmp_path, rc, text, expected):
+    assert worker.codex_unavailable(rc, _codex_output(tmp_path, text)) == expected
+
+
+def test_codex_unavailable_reads_only_the_error_tail(tmp_path):
+    # A review of rate-limiting code early in the output is not the run's error.
+    text = "reviewing the rate limit middleware\n" + "x" * worker.CODEX_TAIL_BYTES + "\nsegfault\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+
+
+@pytest.mark.parametrize("text", [
+    # Review text that discusses auth or quotas, then a crash: a Codex failure.
+    "Reviewing authentication middleware\nthread panicked at index out of bounds\n",
+    "The usage limit check looks wrong.\n401 handling is missing.\nsegmentation fault\n",
+    # An error-looking line inside the review, followed by any more output, is not terminal.
+    "ERROR: rate limit handling is wrong in api.ts\n" + "finding\n" * 5,
+    "ERROR: rate limit handling is wrong in api.ts\nsegmentation fault\n",
+    "ERROR: 401 handling is missing in auth.ts\nthread panicked\n\n",
+])
+def test_codex_unavailable_ignores_review_text_and_classifies_only_the_terminal_error(tmp_path, text):
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+
+
+def test_codex_unavailable_uses_only_the_final_line(tmp_path):
+    text = "ERROR: usage limit reached\nretrying\nERROR: thread panicked\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+    text = "ERROR: You've hit your usage limit\nretrying\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+    # Trailing blank lines and colour codes do not move the terminal line.
+    text = "ERROR: transient stream error\n\x1b[31mERROR: You've hit your usage limit\x1b[0m\n\n  \n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == "quota"
+
+
+def test_codex_unavailable_without_output_is_not_unavailability(tmp_path):
+    assert worker.codex_unavailable("1", tmp_path / "missing.txt") == ""
+    assert worker.codex_unavailable("1", None) == ""
+
+
+@pytest.mark.parametrize("argv,expected", [
+    (["--handoff", "true"], "selected=true\nreason=codex_worker\n"),
+    (["--rc", "1", "--output", "{out}"], "selected=true\nreason=codex_quota\n"),
+    (["--rc", "0", "--output", "{out}"], "selected=false\nreason=\n"),
+    (["--handoff", "false", "--rc", "124", "--output", "{out}"], "selected=false\nreason=\n"),
+    (["--rc", "1"], "selected=false\nreason=\n"),
+])
+def test_classify_writes_the_selection_decision(tmp_path, monkeypatch, argv, expected):
+    out = _codex_output(tmp_path, "Error: usage limit reached")
+    github_output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
+    assert worker.main(["classify", *(arg.format(out=out) for arg in argv)]) == 0
+    assert github_output.read_text() == expected
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def urllib_error(code):
+    return worker.urllib.error.HTTPError(worker.DOPPLER_SECRET_URL, code, "refused", {}, None)
+
+
+def _doppler(monkeypatch, body=None, error=None):
+    seen = []
+
+    class Opener:
+        def open(self, request, timeout):
+            seen.append(request)
+            if error:
+                raise error
+            return _Response(body)
+
+    monkeypatch.setattr(worker.urllib.request, "build_opener", lambda *handlers: seen.append(handlers) or Opener())
+    return seen
+
+
+def test_doppler_key_reads_one_named_secret_without_following_redirects(monkeypatch):
+    seen = _doppler(monkeypatch, json.dumps({"value": {"raw": " k ", "computed": "key"}}).encode())
+    assert worker.doppler_key("tok", "master", "codexrev") == "key"
+    handlers, request = seen
+    assert handlers == (worker._NoRedirect,)
+    assert request.full_url == (worker.DOPPLER_SECRET_URL
+                                + "?project=master&config=codexrev&name=MUSE_CODE_SUBSCRIPTION_KEY")
+    assert request.get_header("Authorization") == "Bearer tok"
+
+
+@pytest.mark.parametrize("project,config", [
+    ("", "codexrev"), ("master", ""), ("master", "a&name=OTHER"), ("../x", "prd"), ("Master", "prd"),
+])
+def test_doppler_key_rejects_anything_but_doppler_names(monkeypatch, project, config):
+    _doppler(monkeypatch, error=AssertionError("contacted Doppler"))
+    with pytest.raises(ValueError):
+        worker.doppler_key("tok", project, config)
+
+
+@pytest.mark.parametrize("body,error", [
+    (json.dumps({"value": {"raw": ""}}).encode(), None),
+    (json.dumps({"value": "flat"}).encode(), None),
+    (b"x" * (worker.MAX_KEY_RESPONSE + 1), None),
+    (None, urllib_error(403)),
+    (None, urllib_error(302)),
+])
+def test_doppler_key_fails_closed(monkeypatch, body, error):
+    _doppler(monkeypatch, body, error)
+    with pytest.raises(RuntimeError):
+        worker.doppler_key("tok", "master", "codexrev")
+
+
+def _key_env(monkeypatch, **env):
+    for name in ("MUSE_CODE_SUBSCRIPTION_KEY", "MUSE_KEY_DOPPLER_TOKEN", "MUSE_KEY_DOPPLER_PROJECT",
+                 "MUSE_KEY_DOPPLER_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_key_prefers_the_github_secret_and_still_drops_the_doppler_token(monkeypatch):
+    _key_env(monkeypatch, MUSE_CODE_SUBSCRIPTION_KEY="k", MUSE_KEY_DOPPLER_TOKEN="tok")
+    monkeypatch.setattr(worker, "doppler_key", lambda *a: pytest.fail("read Doppler"))
+    assert worker._key() == "k"
+    assert "MUSE_KEY_DOPPLER_TOKEN" not in os.environ
+
+
+def test_key_reads_doppler_when_only_a_token_is_given(monkeypatch):
+    _key_env(monkeypatch, MUSE_KEY_DOPPLER_TOKEN="tok", MUSE_KEY_DOPPLER_PROJECT="master",
+             MUSE_KEY_DOPPLER_CONFIG="codexrev")
+    monkeypatch.setattr(worker, "doppler_key", lambda *a: "|".join(a))
+    assert worker._key() == "tok|master|codexrev"
+    assert "MUSE_KEY_DOPPLER_TOKEN" not in os.environ
+
+
+def test_config_reads_no_key_when_disabled_or_without_a_github_token(monkeypatch):
+    _key_env(monkeypatch, MUSE_KEY_DOPPLER_TOKEN="tok")
+    monkeypatch.setattr(worker, "doppler_key", lambda *a: pytest.fail("read Doppler"))
+    monkeypatch.delenv("MUSE_FALLBACK_ENABLED", raising=False)
+    assert "disabled" in worker._config()
+    monkeypatch.setenv("MUSE_FALLBACK_ENABLED", "true")
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("MUSE_REVIEW_MODEL", raising=False)
+    assert "needs GH_TOKEN" in worker._config()
 
 
 def test_installer_drops_credentials_before_download():
