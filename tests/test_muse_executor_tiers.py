@@ -280,9 +280,7 @@ def test_usage_stays_the_preferred_evidence(tmp_path):
     configured_stream(model="not-a-muse-model"),
     configured_stream(model="muse-other-9.9"),
     configured_stream(usage="muse-test-a-1.0"),
-    configured_stream(extra=[{"schema_version": 1, "record_type": "event", "payload_type": "run.model.configured",
-                              "payload": {"kind": "run_model_configured", "command_id": "cmd-1",
-                                          "model_id": muse.MODEL}}]),
+    configured_stream(extra=[json.loads(configured_stream().splitlines()[0])]),
     configured_stream(extra=[{"schema_version": 1, "record_type": "event", "payload_type": "tool.call.started",
                               "payload": {"kind": "tool"}}]),
 ], ids=["other-command", "other-stream", "no-stream", "other-stream-kind", "malformed-id", "not-allowed", "usage-disagrees", "duplicate", "tool-ran"])
