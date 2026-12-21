@@ -268,17 +268,21 @@ def _usage_model(usage: dict, command: str) -> str | None:
     return model
 
 
-def _stream_id(payload: dict):
+def _stream(payload: dict):
+    """The ``(id, kind)`` of a payload's ``run_stream``, or None unless both are strings."""
     stream = payload.get("run_stream")
-    return stream.get("id") if isinstance(stream, dict) else None
+    if not isinstance(stream, dict):
+        return None
+    ident, kind = stream.get("id"), stream.get("kind")
+    return (ident, kind) if isinstance(ident, str) and ident and isinstance(kind, str) else None
 
 
 def _configured_model(configured: dict, terminal: dict, command: str) -> str | None:
-    """The model a ``run.model.configured`` event names under the terminal's command."""
+    """The model a ``run.model.configured`` event names under the terminal's command and stream."""
     if configured.get("command_id") != command or not isinstance(configured.get("kind"), str):
         return None
-    ours, theirs = _stream_id(configured), _stream_id(terminal)
-    if ours is not None and theirs is not None and ours != theirs:
+    ours = _stream(configured)
+    if ours is None or ours != _stream(terminal):
         return None
     model = configured.get("model_id")
     return model if isinstance(model, str) and MODEL_ID_RE.fullmatch(model) else None

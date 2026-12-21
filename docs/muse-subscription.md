@@ -103,7 +103,7 @@ step) and succeeds only if the requested model is verified under the terminal's
 command. The preferred evidence is a `run.usage` frame reporting exactly one completed
 call by that model (`served_model_evidence: usage`). Muse CLIs that no longer emit
 `run.usage` report one `run.model.configured` event instead; the probe accepts it
-when its command and run stream match the completed terminal and its `model_id` is
+when its command and run stream (id and kind, required on both) match the completed terminal and its `model_id` is
 the requested model (`served_model_evidence: configured`). That event names the
 model the run was configured with; it does not count served calls. Its `source`
 label, when it is a short plain token, is recorded as `served_model_source`. When

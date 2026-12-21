@@ -218,14 +218,18 @@ def test_probe_with_another_served_model_than_requested_fails(tmp_path, monkeypa
     assert receipt(tmp_path)["output_parse_error"] == muse.PROBE_MISMATCH
 
 
-def configured_stream(*, model=None, command="cmd-1", stream="run-1", source="request", usage=None,
-                      extra=()):
-    """A probe stream shaped like current Muse CLIs: run.model.configured, no run.usage."""
+def configured_stream(*, model=None, command="cmd-1", stream="run-1", stream_kind="run", source="request",
+                      usage=None, extra=()):
+    """A probe stream shaped like current Muse CLIs: run.model.configured, no run.usage.
+
+    ``stream=None`` leaves ``run_stream`` out of the configured event."""
     model = model or muse.MODEL
+    configured = {"kind": "run_model_configured", "command_id": command, "model_id": model,
+                  "provider_id": "muse", "profile_id": "default", "source": source, "display_label": "Muse"}
+    if stream is not None:
+        configured["run_stream"] = {"id": stream, "kind": stream_kind}
     rows = [{"schema_version": 1, "record_type": "event", "payload_type": "run.model.configured",
-             "payload": {"kind": "run_model_configured", "command_id": command, "model_id": model,
-                         "provider_id": "muse", "profile_id": "default", "source": source,
-                         "display_label": "Muse", "run_stream": {"id": stream, "kind": "run"}}},
+             "payload": configured},
             *extra]
     if usage is not None:
         rows.append({"schema_version": 1, "record_type": "status", "payload_type": "run.usage",
@@ -271,6 +275,8 @@ def test_usage_stays_the_preferred_evidence(tmp_path):
 @pytest.mark.parametrize("text", [
     configured_stream(command="cmd-2"),
     configured_stream(stream="run-2"),
+    configured_stream(stream=None),
+    configured_stream(stream_kind="tool"),
     configured_stream(model="not-a-muse-model"),
     configured_stream(model="muse-other-9.9"),
     configured_stream(usage="muse-test-a-1.0"),
@@ -279,8 +285,21 @@ def test_usage_stays_the_preferred_evidence(tmp_path):
                                           "model_id": muse.MODEL}}]),
     configured_stream(extra=[{"schema_version": 1, "record_type": "event", "payload_type": "tool.call.started",
                               "payload": {"kind": "tool"}}]),
-], ids=["other-command", "other-stream", "malformed-id", "not-allowed", "usage-disagrees", "duplicate", "tool-ran"])
+], ids=["other-command", "other-stream", "no-stream", "other-stream-kind", "malformed-id", "not-allowed", "usage-disagrees", "duplicate", "tool-ran"])
 def test_configured_evidence_fails_closed(tmp_path, text):
+    assert evidence(tmp_path, text) is None
+
+
+@pytest.mark.parametrize("model", ["muse bad\nid", "../muse-x-1.0"])
+def test_a_malformed_configured_id_fails_even_when_allowed(tmp_path, model):
+    path = tmp_path / "stream.jsonl"
+    path.write_text(configured_stream(model=model))
+    assert muse.served_model_evidence(path, {model, muse.MODEL}) is None
+
+
+def test_the_terminal_must_carry_the_same_stream(tmp_path):
+    text = configured_stream().replace('"text": "42", "run_stream": {"id": "run-1", "kind": "run"}', '"text": "42"')
+    assert '"text": "42"}' in text
     assert evidence(tmp_path, text) is None
 
 
