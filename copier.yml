@@ -275,6 +275,11 @@ _exclude:
   # (never a caller copy, since it holds the TypeSafe key).
   - scripts/jev_judge_shadow.py
   - tests/test_jev_judge_shadow.py
+  # Pack-only cross-repo check: compares this executor with master's Muse worker
+  # when both repositories are checked out; consumers have no such counterpart.
+  - scripts/muse-executor-parity.py
+  - tests/test_muse_executor_parity.py
+  - docs/muse-executor-convergence.md
   # Template-repo-only test (needs copier.yml + .brand; also carries brand
   # literals in assertions that would trip the unbranded brand-leak scan)
   - tests/test_copier_render.py

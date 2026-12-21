@@ -19,6 +19,19 @@ from urllib.parse import quote, quote_plus
 
 MODEL = "muse-spark-1.3"
 MAX_EVENT_RECORD_BYTES = 16 << 20
+MAX_USAGE_LINE_BYTES = 65_536
+MAX_USAGE_STREAM_BYTES = 16 << 20
+MAX_STDERR_SCAN_BYTES = 65_536
+MAX_PROFILE_BYTES = 65_536
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+DEFAULT_EFFORT = "high"
+TIERS = ("light", "standard", "heavy")
+STATUS_CONTRACTS = ("pack", "master")
+MODEL_ID_RE = re.compile(r"^muse-[a-z0-9][a-z0-9.\-]{0,62}$")
+CONTRIBUTOR_RE = re.compile(r"contributor", re.IGNORECASE)
+QUOTA_RE = re.compile(r"(quota|rate[\s_-]*limit|usage[\s_-]*limit|plan[\s_-]*limit|out of credits)", re.IGNORECASE)
+PROBE_MISMATCH = "served_model_missing_mismatched_or_ambiguous"
+MASTER_AUTH_CHECK = "Muse Code subscription CLI verified (High/Everyday plan is account-side)"
 FORBIDDEN = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "META_API_KEY", "MODEL_API_KEY")
 RUNTIME_ENV = {
     "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -30,6 +43,14 @@ RUNTIME_ENV = {
 
 class ProcessStartupError(RuntimeError):
     """The provider process could not be started; retain a terminal receipt."""
+
+
+class SetupBlocked(ValueError):
+    """Credential, model or CLI authorization refused before any model turn.
+
+    Still a ValueError, so the default contract is unchanged; the master status
+    contract reports it as a ``blocked_auth`` receipt.
+    """
 
 
 def digest(text: str) -> str:
@@ -108,8 +129,10 @@ def stop_process(process: subprocess.Popen) -> None:
 def execute(command: list[str], workdir: Path, env: dict, stdout, stderr, timeout: int) -> tuple[int, str | None]:
     """Propagate cancellation to provider/tool processes and retain final evidence."""
     try:
-        process = subprocess.Popen(command, cwd=workdir, env=env, stdout=stdout, stderr=stderr,
-                                   start_new_session=os.name == "posix")
+        # The provider never reads this process's stdin: an inherited descriptor
+        # could stall an unattended run or leak interactive input.
+        process = subprocess.Popen(command, cwd=workdir, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                                   stderr=stderr, start_new_session=os.name == "posix")
     except OSError as exc:
         raise ProcessStartupError(type(exc).__name__) from exc
     interrupted = False
@@ -139,61 +162,333 @@ def execute(command: list[str], workdir: Path, env: dict, stdout, stderr, timeou
             signal.signal(signum, handler)
 
 
+def quota_exhausted(stderr: str) -> bool:
+    """Whether provider diagnostics say the subscription window or plan is spent."""
+    return bool(QUOTA_RE.search(stderr or ""))
+
+
+def check_model(model: str, allowed) -> None:
+    if CONTRIBUTOR_RE.search(model or ""):
+        raise SetupBlocked("contributor model ids are not authorized")
+    if model not in allowed:
+        raise SetupBlocked(f"only {', '.join(sorted(allowed))} (Standard) are authorized")
+
+
+def load_tier_profiles(path: Path) -> dict:
+    """Read caller-owned tier profiles; the executor ships none of its own.
+
+    The file is a JSON object: ``profiles_by_tier`` maps light/standard/heavy to
+    ``{"model", "reasoning_effort"}``; optional ``model`` is the fallback for a
+    tier without a profile (default: the standard model); optional
+    ``allowed_models`` widens the model allow-list beyond the models named in
+    the file. Contributor and malformed model ids are always refused.
+    """
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_PROFILE_BYTES + 1)
+    if len(raw) > MAX_PROFILE_BYTES:
+        raise ValueError("tier profile file is too large")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("tier profile file must be a JSON object")
+    unknown = set(data) - {"model", "profiles_by_tier", "allowed_models"}
+    if unknown:
+        raise ValueError(f"unknown tier profile keys: {', '.join(sorted(unknown))}")
+    fallback = data.get("model", MODEL)
+    tiers, models = {}, {MODEL, fallback}
+    profiles = data.get("profiles_by_tier", {})
+    if not isinstance(profiles, dict) or set(profiles) - set(TIERS):
+        raise ValueError(f"profiles_by_tier must map only {', '.join(TIERS)}")
+    for tier, profile in profiles.items():
+        if not isinstance(profile, dict) or set(profile) != {"model", "reasoning_effort"}:
+            raise ValueError(f"tier {tier} needs exactly model and reasoning_effort")
+        if profile["reasoning_effort"] not in EFFORTS:
+            raise ValueError(f"tier {tier} reasoning_effort must be one of {', '.join(EFFORTS)}")
+        tiers[tier] = (profile["model"], profile["reasoning_effort"])
+        models.add(profile["model"])
+    extra = data.get("allowed_models", [])
+    if not isinstance(extra, list):
+        raise ValueError("allowed_models must be a list")
+    models.update(extra)
+    for model in models:
+        if not isinstance(model, str) or not MODEL_ID_RE.fullmatch(model) or CONTRIBUTOR_RE.search(model):
+            raise ValueError("tier profile model ids must be standard Muse model ids")
+    return {"model": fallback, "tiers": tiers, "allowed_models": frozenset(models)}
+
+
+def select_profile(profiles: dict, tier: str) -> tuple[str, str]:
+    """Model and reasoning effort for a tier; a tier without a profile keeps the fallback."""
+    return profiles["tiers"].get(tier, (profiles["model"], DEFAULT_EFFORT))
+
+
+def iter_events(path: Path):
+    """Yield JSON event objects; an oversized record yields one marker and stops."""
+    try:
+        with path.open("rb") as stream:
+            while line := stream.readline(MAX_EVENT_RECORD_BYTES + 1):
+                if len(line) > MAX_EVENT_RECORD_BYTES:
+                    yield {"_runner_output_limit": True}
+                    return
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    continue
+                if isinstance(event, dict):
+                    yield event
+    except OSError:
+        return
+
+
+def probe_served_model(path: Path, allowed=None) -> str | None:
+    """Match the CLI's observed usage to a single-turn probe's terminal.
+
+    Returns the one model that served exactly one completed call under the
+    terminal's command, else None (missing, mismatched, ambiguous, or any tool
+    activity). A model outside ``allowed`` is also None.
+    """
+    usage = terminal = None
+    for event in iter_events(path):
+        kind = event.get("payload_type")
+        if event.get("_runner_output_limit") is True:
+            return None
+        if isinstance(kind, str) and kind.startswith("tool."):
+            return None
+        if event.get("schema_version") != 1:
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict) or not isinstance(kind, str):
+            continue
+        if kind == "run.usage" and event.get("record_type") == "status":
+            if usage is not None or payload.get("kind") != "run_usage":
+                return None
+            usage = payload
+        elif kind.startswith("run.terminal.") and event.get("record_type") == "event":
+            if terminal is not None or kind != "run.terminal.completed" or payload.get("kind") != "run_terminal":
+                return None
+            terminal = payload
+    if usage is None or terminal is None or terminal.get("terminal") != "completed":
+        return None
+    command = terminal.get("command_id")
+    if not isinstance(command, str) or not command or usage.get("command_id") != command:
+        return None
+    if any(type(usage.get(key)) is not int or usage[key] != 1 for key in ("calls", "completed_calls")):
+        return None
+    models = usage.get("models")
+    if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
+        return None
+    model = models[0].get("model")
+    if type(models[0].get("calls")) is not int or models[0]["calls"] != 1 or not isinstance(model, str):
+        return None
+    return model if allowed is None or model in allowed else None
+
+
+def validated_subscription_usage(value: object) -> dict | None:
+    """Retain only the installed subscription usage schema, never arbitrary data."""
+    if not isinstance(value, dict):
+        return None
+    tier = value.get("tier")
+    if not isinstance(tier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", tier):
+        return None
+
+    def integer(obj: dict, key: str, minimum: int = 0) -> bool:
+        return type(obj.get(key)) is int and obj[key] >= minimum
+
+    window, weekly = value.get("window"), value.get("weekly")
+    if not integer(value, "observedAtMs") or not isinstance(window, dict) or not isinstance(weekly, dict):
+        return None
+    if not all(integer(block, key) for block in (window, weekly) for key in ("usedPercent", "resetsAtMs")):
+        return None
+    if not integer(window, "windowDurationMins", 1):
+        return None
+    return {"tier": tier, "observedAtMs": value["observedAtMs"],
+            "window": {field: window[field] for field in ("usedPercent", "resetsAtMs", "windowDurationMins")},
+            "weekly": {field: weekly[field] for field in ("usedPercent", "resetsAtMs")}}
+
+
+def usage_from_events(path: Path) -> dict | None:
+    """Newest well-formed subscription usage frame, or None when none is exposed.
+
+    Absence is unavailable telemetry, never a zero-usage observation.
+    """
+    latest, remaining = None, MAX_USAGE_STREAM_BYTES
+    try:
+        with path.open("rb") as stream:
+            while remaining > 0:
+                line = stream.readline(min(MAX_USAGE_LINE_BYTES + 1, remaining))
+                if not line:
+                    break
+                remaining -= len(line)
+                if len(line) > MAX_USAGE_LINE_BYTES:
+                    # Never parse a fragment of an oversized event as a record.
+                    while line and not line.endswith(b"\n") and remaining > 0:
+                        line = stream.readline(min(MAX_USAGE_LINE_BYTES + 1, remaining))
+                        remaining -= len(line)
+                    continue
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    continue
+                if not isinstance(event, dict) or event.get("method") != "usage/changed":
+                    continue
+                usage = validated_subscription_usage(event.get("params"))
+                if usage is not None and (latest is None or usage["observedAtMs"] >= latest["observedAtMs"]):
+                    latest = usage
+    except OSError:
+        return None
+    return latest
+
+
+def read_tail(path: Path, limit: int = MAX_STDERR_SCAN_BYTES) -> str:
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            return stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def build_command(executable: str, model: str, args, prompt_snapshot: Path, workdir: Path) -> list[str]:
+    probe = getattr(args, "probe", False)
+    command = [executable, "exec", "--json", "--model", model, "--provider", "meta",
+               "--reasoning-effort", args.reasoning_effort, "--contributor-mode", "off",
+               "--disable-approval"]
+    if not probe:
+        command.append("--trust-workspace")
+    command += ["--no-foreign-personal-context", "--disable-web-tools", "--disable-reminders",
+                "--disable-request-user-input", "-c", 'run.subagent_delegation_mode="off"',
+                "--max-model-steps", "1" if probe else str(args.max_model_steps),
+                "--prompt-file", str(prompt_snapshot)]
+    if probe:
+        command += ["--preset", "empty", "--disable-shell", "--disable-write", "--no-session-log"]
+        if getattr(args, "output_schema", None):
+            command += ["--output-schema", str(args.output_schema.resolve())]
+        command += ["--workspace", str(workdir)]
+    elif args.read_only:
+        command.extend(["--disable-write", "--disable-shell"])
+    return command
+
+
+def master_error(receipt: dict, stopped: str | None, quota: bool) -> str:
+    if quota:
+        return "subscription quota exhausted"
+    if stopped in ("timed_out", "startup_failed"):
+        return f"Muse Code execution failed safely: {receipt.get('startup_error', 'TimeoutExpired')}"
+    return "Muse Code did not complete a verified terminal event; inspect protected runner artifacts"
+
+
+def master_contract_fields(receipt: dict, *, stopped: str | None, trace: Path, errors: Path) -> int:
+    """Map a finished receipt onto the master worker's status and exit-code contract.
+
+    Pack statuses ``timed_out``/``interrupted``/``startup_failed`` become
+    ``failed`` (the original is kept as ``stop_reason``); a nonzero provider
+    exit whose diagnostics say the plan or window is spent becomes
+    ``blocked_quota``. Returns the process exit code. See the compatibility
+    table in docs/muse-subscription.md.
+    """
+    code = receipt["exit_code"] or (0 if receipt["status"] == "completed" else 2)
+    receipt["exit_code"] = code
+    if stopped:
+        receipt["stop_reason"] = stopped
+        receipt["status"] = "failed"
+    quota = (stopped not in ("timed_out", "startup_failed") and code != 0
+             and quota_exhausted(read_tail(errors)))
+    if quota:
+        receipt["status"] = "blocked_quota"
+    if receipt["status"] != "completed":
+        receipt["error"] = master_error(receipt, stopped, quota)
+    usage = usage_from_events(trace)
+    if usage is not None:
+        receipt.update(provider_usage=usage, subscription_plan=usage["tier"], subscription_usage_available=True)
+    if receipt["status"] == "completed":
+        return 0
+    return {"timed_out": 124, "startup_failed": 127}.get(stopped) or (code if code > 0 else 2)
+
+
+def reusable_result(output: Path, identity: dict) -> dict | None:
+    """The matching completed receipt of an earlier identical operation, if any.
+
+    Raises when an existing operation directory cannot be safely reused: paid
+    inference is never repeated over unreconciled evidence.
+    """
+    receipt_path, final_path = output / "receipt.json", output / "final.md"
+    if receipt_path.is_file() and final_path.is_file():
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict):
+            raise ValueError("Existing receipt is invalid; reconciliation required")
+        final = final_path.read_text(encoding="utf-8")
+        if (all(receipt.get(k) == v for k, v in identity.items()) and receipt.get("status") == "completed"
+                and final.strip() and receipt.get("final_sha256") == digest(final)):
+            return receipt
+    raise ValueError("Existing operation needs reconciliation; paid inference was not repeated")
+
+
+def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
+    identity = {"operation_id": args.operation_id, "prompt_sha256": digest(prompt),
+                "workdir": str(workdir), "read_only": args.read_only, "model": model,
+                "reasoning_effort": args.reasoning_effort, "max_model_steps": args.max_model_steps,
+                "timeout_seconds": args.timeout_seconds}
+    # Optional controls enter the reuse identity only when used, so a plain
+    # invocation keeps the exact receipt it always had.
+    for name, value in (("task_tier", getattr(args, "task_tier", None)), ("probe", getattr(args, "probe", False))):
+        if value:
+            identity[name] = value
+    return identity
+
+
+def preflight_cli(executable: str, clean: dict, receipt: dict) -> None:
+    """Attest version and sandbox default before any credential is injected."""
+    version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
+                             text=True, timeout=15, check=False)
+    version_text = (version.stdout + version.stderr).strip()
+    match = re.search(r"\bmuse(?:\s+code)?\s+(\d+)\.(\d+)\.(\d+)\b", version_text, re.IGNORECASE)
+    if version.returncode or not match or tuple(map(int, match.groups())) < (1, 4, 9):
+        raise SetupBlocked("Muse CLI 1.4.9 or newer is required before credential injection")
+    help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
+                                 text=True, timeout=15, check=False)
+    help_text = help_result.stdout + help_result.stderr
+    if help_result.returncode or "sandbox are ON by default" not in help_text:
+        raise SetupBlocked("Installed CLI does not attest the expected sandbox default")
+    receipt["cli_version"] = version_text[:160]
+    receipt["sandbox_default_verified"] = True
+    receipt["exec_help_sha256"] = digest(help_text)
+
+
 def run(args, env: dict[str, str]) -> int:
     workdir, output = args.workdir.resolve(), args.output_dir.resolve()
     prompt = args.prompt_file.read_text(encoding="utf-8")
     if not prompt.strip():
         raise ValueError("Prompt must not be empty")
-    identity = {"operation_id": args.operation_id, "prompt_sha256": digest(prompt),
-                "workdir": str(workdir), "read_only": args.read_only, "model": MODEL,
-                "reasoning_effort": args.reasoning_effort, "max_model_steps": args.max_model_steps,
-                "timeout_seconds": args.timeout_seconds}
+    model = getattr(args, "model", None) or MODEL
+    allowed = getattr(args, "allowed_models", None) or {MODEL}
+    contract = getattr(args, "status_contract", "pack")
+    identity = operation_identity(args, prompt, workdir, model)
     if output.is_relative_to(workdir):
         raise ValueError("Protected receipts must be outside the workspace (for example RUNNER_TEMP)")
     if output.exists() and not args.dry_run:
-        receipt_path, final_path = output / "receipt.json", output / "final.md"
-        if receipt_path.is_file() and final_path.is_file():
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if not isinstance(receipt, dict):
-                raise ValueError("Existing receipt is invalid; reconciliation required")
-            final = final_path.read_text(encoding="utf-8")
-            if (all(receipt.get(k) == v for k, v in identity.items()) and receipt.get("status") == "completed"
-                    and final.strip() and receipt.get("final_sha256") == digest(final)):
-                print(json.dumps({**receipt, "reused_completed_result": True}))
-                return 0
-        raise ValueError("Existing operation needs reconciliation; paid inference was not repeated")
+        print(json.dumps({**reusable_result(output, identity), "reused_completed_result": True}))
+        return 0
     if not workdir.is_dir():
         raise ValueError("Workdir must be an existing directory")
     if any(env.get(name) for name in FORBIDDEN):
-        raise ValueError("Remove ambient usage-priced provider credentials before subscription execution")
+        raise SetupBlocked("Remove ambient usage-priced provider credentials before subscription execution")
+    check_model(model, allowed)
     key = (env.get("MUSE_CODE_SUBSCRIPTION_KEY") or "").strip()
     if not key:
-        raise ValueError("Tenant-owned MUSE_CODE_SUBSCRIPTION_KEY is not provisioned")
+        raise SetupBlocked("Tenant-owned MUSE_CODE_SUBSCRIPTION_KEY is not provisioned")
     executable = shutil.which("muse", path=env.get("PATH"))
     if not executable:
-        raise ValueError("Install the official Muse CLI before running this task")
+        raise SetupBlocked("Install the official Muse CLI before running this task")
     executable = os.path.abspath(executable)  # Discovery uses the caller's PATH, execution uses workdir.
     clean = {k: v for k, v in env.items() if k in RUNTIME_ENV}
     receipt = {"version": 1, **identity, "runtime_provider": "muse_code", "transport": "native_cli",
-               "billing_mode": "subscription", "allow_usage_priced_api": False, "model": MODEL,
+               "billing_mode": "subscription", "allow_usage_priced_api": False, "model": model,
                "started_at": datetime.now(UTC).isoformat(), "subscription_usage_available": False,
                "billing_evidence": "declared_credential_contract", "account_plan_verified": False}
+    if contract == "master":
+        receipt.update(auth_check=MASTER_AUTH_CHECK, subscription_plan=None)
     with tempfile.TemporaryDirectory(prefix="muse-home-") as home:
         clean["HOME"] = home
-        version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
-                                 text=True, timeout=15, check=False)
-        version_text = (version.stdout + version.stderr).strip()
-        match = re.search(r"\bmuse(?:\s+code)?\s+(\d+)\.(\d+)\.(\d+)\b", version_text, re.IGNORECASE)
-        if version.returncode or not match or tuple(map(int, match.groups())) < (1, 4, 9):
-            raise ValueError("Muse CLI 1.4.9 or newer is required before credential injection")
-        help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
-                                     text=True, timeout=15, check=False)
-        help_text = help_result.stdout + help_result.stderr
-        if help_result.returncode or "sandbox are ON by default" not in help_text:
-            raise ValueError("Installed CLI does not attest the expected sandbox default")
-        receipt["cli_version"] = version_text[:160]
-        receipt["sandbox_default_verified"] = True
-        receipt["exec_help_sha256"] = digest(help_text)
+        preflight_cli(executable, clean, receipt)
         if args.dry_run:
             print(json.dumps({**receipt, "status": "dry_run"}))
             return 0
@@ -208,14 +503,7 @@ def run(args, env: dict[str, str]) -> int:
         # Parent secrets and personal configuration never enter the provider
         # process. Only the explicitly named CLI subscription key is injected.
         clean["META_API_KEY"] = key
-        command = [executable, "exec", "--json", "--model", MODEL, "--provider", "meta",
-                   "--reasoning-effort", args.reasoning_effort, "--contributor-mode", "off",
-                   "--disable-approval", "--trust-workspace",
-                   "--no-foreign-personal-context", "--disable-web-tools", "--disable-reminders",
-                   "--disable-request-user-input", "-c", 'run.subagent_delegation_mode="off"',
-                   "--max-model-steps", str(args.max_model_steps), "--prompt-file", str(prompt_snapshot)]
-        if args.read_only:
-            command.extend(["--disable-write", "--disable-shell"])
+        command = build_command(executable, model, args, prompt_snapshot, workdir)
         trace, errors = output / "events.jsonl", output / "stderr.txt"
         with (
             os.fdopen(os.open(trace, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stdout,
@@ -236,30 +524,109 @@ def run(args, env: dict[str, str]) -> int:
         receipt.update(exit_code=exit_code, provider_terminal=terminal,
                        final_message_available=bool(final.strip()), final_sha256=digest(final),
                        completed_at=datetime.now(UTC).isoformat())
-        receipt["status"] = "completed" if exit_code == 0 and terminal == "completed" and final.strip() else "failed"
-        if stopped:
-            receipt["status"] = stopped
+        completed = exit_code == 0 and terminal == "completed" and bool(final.strip())
+        if completed and getattr(args, "probe", False):
+            if probe_served_model(trace, allowed) == model:
+                receipt["served_model"] = model
+            else:
+                receipt["output_parse_error"] = PROBE_MISMATCH
+                completed = False
+        receipt["status"] = stopped or ("completed" if completed else "failed")
+        if contract == "master":
+            code = master_contract_fields(receipt, stopped=stopped, trace=trace, errors=errors)
+        else:
+            code = 0 if receipt["status"] == "completed" else 2
         protected_write(output / "receipt.json", json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt))
-    return 0 if receipt["status"] == "completed" else 2
+    return code
 
 
-def main(argv=None) -> int:
+def blocked_auth(args, reason: str) -> int:
+    """Master-contract report for a refused setup: a ``blocked_auth`` receipt.
+
+    A dry run only prints it. A real run saves it unless this operation
+    directory already holds a receipt, which is never overwritten.
+    """
+    receipt = {"version": 1, "operation_id": args.operation_id, "runtime_provider": "muse_code",
+               "transport": "native_cli", "billing_mode": "subscription", "allow_usage_priced_api": False,
+               "started_at": datetime.now(UTC).isoformat(), "status": "blocked_auth", "auth_check": reason,
+               "model": getattr(args, "model", None) or MODEL, "reasoning_effort": args.reasoning_effort,
+               "subscription_plan": None, "subscription_usage_available": False}
+    output = args.output_dir.resolve()
+    if not args.dry_run and not (output / "receipt.json").exists():
+        output.mkdir(parents=True, exist_ok=True)
+        output.chmod(0o700)
+        protected_write(output / "receipt.json", json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt))
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--operation-id", required=True)
     parser.add_argument("--prompt-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--workdir", type=Path, default=Path.cwd())
-    parser.add_argument("--reasoning-effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"), default="high")
+    parser.add_argument("--workdir", type=Path, default=None, help="Defaults to the current directory.")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--model", help=f"Standard model id; default {MODEL} (others need --tier-profiles).")
+    source.add_argument("--task-tier", choices=TIERS,
+                        help="Select model and reasoning effort from --tier-profiles (opt-in; default off).")
+    parser.add_argument("--tier-profiles", type=Path,
+                        help="Caller-owned JSON tier profiles and model allow-list; see docs/muse-subscription.md.")
+    parser.add_argument("--reasoning-effort", choices=EFFORTS, default=None, help=f"Default {DEFAULT_EFFORT}.")
     parser.add_argument("--max-model-steps", type=int, default=80)
     parser.add_argument("--timeout-seconds", type=int, default=1200)
     parser.add_argument("--read-only", action="store_true", help="Disable shell and write tools for a provider canary.")
+    parser.add_argument("--probe", action="store_true",
+                        help="Single-turn read-only probe with no tools; verifies the served model. Needs --workdir.")
+    parser.add_argument("--output-schema", type=Path, help="Native JSON schema for a --probe.")
+    parser.add_argument("--status-contract", choices=STATUS_CONTRACTS, default="pack",
+                        help="pack (default) or master: report blocked_auth/blocked_quota and master exit codes.")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def resolve_selection(parser: argparse.ArgumentParser, args) -> None:
+    """Fill model, effort and allow-list from the flags; fail with a usage error."""
     if args.max_model_steps < 1 or args.timeout_seconds < 1 or not args.operation_id.strip():
         parser.error("Operation ID and positive step/time limits are required")
+    if args.probe and args.workdir is None:
+        parser.error("--probe requires an explicit isolated --workdir")
+    if args.output_schema is not None and (not args.probe or not args.output_schema.is_file()):
+        parser.error("--output-schema requires --probe and an existing schema file")
+    args.allowed_models = {MODEL}
+    profiles = None
+    if args.tier_profiles is not None:
+        try:
+            profiles = load_tier_profiles(args.tier_profiles)
+        except (OSError, ValueError) as exc:
+            parser.error(f"tier profiles unresolved: {exc}")
+        args.allowed_models = set(profiles["allowed_models"])
+    if args.task_tier:
+        if profiles is None:
+            parser.error("--task-tier requires --tier-profiles")
+        if args.reasoning_effort is not None:
+            parser.error("--task-tier selects both model and reasoning effort")
+        args.model, args.reasoning_effort = select_profile(profiles, args.task_tier)
+    else:
+        args.model = args.model if args.model is not None else MODEL
+        args.reasoning_effort = args.reasoning_effort or DEFAULT_EFFORT
+    if args.probe:
+        args.read_only = True
+    args.workdir = args.workdir if args.workdir is not None else Path.cwd()
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    resolve_selection(parser, args)
     try:
         return run(args, dict(os.environ))
+    except SetupBlocked as exc:
+        if args.status_contract == "master":
+            return blocked_auth(args, str(exc))
+        print(json.dumps({"status": "blocked", "error": str(exc)}))
+        return 2
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "blocked", "error": str(exc)}))
         return 2

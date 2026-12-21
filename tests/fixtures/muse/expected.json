@@ -1,0 +1,90 @@
+{
+  "parser": {
+    "auth_failure.jsonl": {
+      "terminal": "failed",
+      "final": "Authentication failed: the subscription key was rejected."
+    },
+    "cancelled.jsonl": {
+      "terminal": "cancelled",
+      "final": "half done"
+    },
+    "empty_completed.jsonl": {
+      "terminal": "unknown",
+      "final": "   "
+    },
+    "malformed_line.jsonl": {
+      "terminal": "completed",
+      "final": "Answer after malformed lines."
+    },
+    "partial_output.jsonl": {
+      "terminal": null,
+      "final": "Reading AGENTS.md. Found repository name; still working"
+    },
+    "probe_served.jsonl": {
+      "terminal": "completed",
+      "final": "42"
+    },
+    "probe_served_wrong_calls.jsonl": {
+      "terminal": "completed",
+      "final": "42"
+    },
+    "quota_exhausted.jsonl": {
+      "terminal": "failed",
+      "final": "Usage limit reached for this plan."
+    },
+    "success.jsonl": {
+      "terminal": "completed",
+      "final": "Repository example; task complete."
+    },
+    "terminal_mismatch.jsonl": {
+      "terminal": "unknown",
+      "final": "mismatched"
+    },
+    "usage_frames.jsonl": {
+      "terminal": "completed",
+      "final": "42"
+    }
+  },
+  "quota": {
+    "auth_failure.stderr.txt": false,
+    "quota_exhausted.stderr.txt": true
+  },
+  "usage": {
+    "auth_failure.jsonl": null,
+    "cancelled.jsonl": null,
+    "empty_completed.jsonl": null,
+    "malformed_line.jsonl": null,
+    "partial_output.jsonl": null,
+    "probe_served.jsonl": null,
+    "probe_served_wrong_calls.jsonl": null,
+    "quota_exhausted.jsonl": null,
+    "success.jsonl": null,
+    "terminal_mismatch.jsonl": null,
+    "usage_frames.jsonl": {
+      "tier": "everyday",
+      "observedAtMs": 2000,
+      "window": {
+        "usedPercent": 12,
+        "resetsAtMs": 5000,
+        "windowDurationMins": 300
+      },
+      "weekly": {
+        "usedPercent": 21,
+        "resetsAtMs": 90000
+      }
+    }
+  },
+  "served_model": {
+    "auth_failure.jsonl": null,
+    "cancelled.jsonl": null,
+    "empty_completed.jsonl": null,
+    "malformed_line.jsonl": null,
+    "partial_output.jsonl": null,
+    "probe_served.jsonl": "muse-spark-1.3",
+    "probe_served_wrong_calls.jsonl": null,
+    "quota_exhausted.jsonl": null,
+    "success.jsonl": "muse-spark-1.3",
+    "terminal_mismatch.jsonl": null,
+    "usage_frames.jsonl": null
+  }
+}
