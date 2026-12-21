@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Codex subscription automation can hold a review whose reviewer would be the PR's own authoring provider (`review_independence` input, off by default; reason `review_independence_wait`). The authoring provider comes from an `X-Authoring-Provider` trailer, or else from `X-Originating-Agent`. Hosted results also carry the selected slot's committed consent `account_sha256`.
 - Codex automation: a failed subscription classification now reports a bounded reason code (for example `reason=unsafe_review_input`) instead of a fixed string, and a classifier request that overflows only after the prompt and metadata are added is held as `subscription_text_input_exhausted` rather than a generic `stage_failed`.
 - Jev judge shadow: default pin `jev-1.16.0` (first TypeSafe LTS release; `jev-1.14.0` and `jev-1.13.0` stay selectable) and TypeSafe's US-only host `api.us.typesafe.ai`, ahead of the global host's EU/APAC processing from 2027-01-16.
 - Add opt-in agent-assisted CI contracts for durable delivery, atomic spend admission, exact push qualification, and advisory proposals. Include synthetic restart and replay conformance checks.
