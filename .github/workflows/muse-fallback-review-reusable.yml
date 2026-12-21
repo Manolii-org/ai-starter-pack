@@ -40,6 +40,10 @@ on:
         description: "Optional base commit the Codex review admitted (40 hex characters). When set, Muse reviews exactly base_sha...head_sha instead of the PR's live base branch."
         type: string
         default: ""
+      base_scope:
+        description: "'policy' (default) refuses a PR whose base branch is outside .github/codex-automation.json allowed_bases, the hosted Codex worker's admission list. 'caller' is for a caller that admits PRs on every base itself, such as an inline Codex review: Muse then trusts that admission and skips allowed_bases. 'caller' requires base_sha, which pins the admitted base commit but not the branch name, so a caller that restricts branches must keep 'policy'. Hold labels and the live-head check apply either way."
+        type: string
+        default: policy
       codex_unavailable:
         description: "true when the caller has already decided that Codex could not review this head (the trusted worker, the hosted automation, or an inline review that classifies its own Codex events)."
         type: boolean
@@ -193,6 +197,7 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           HEAD_SHA: ${{ inputs.head_sha }}
           BASE_SHA: ${{ inputs.base_sha }}
+          BASE_SCOPE: ${{ inputs.base_scope }}
         run: >-
           python3 -I pack/scripts/ci/muse_review_worker.py fallback
-          --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA"
+          --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" --base-scope "$BASE_SCOPE"

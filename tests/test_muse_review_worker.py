@@ -490,6 +490,63 @@ def test_no_allowed_bases_leaves_the_base_unrestricted(monkeypatch, policy):
     assert len(_posts(fake)) == 1
 
 
+def test_caller_scope_reviews_a_base_outside_the_hosted_allow_list(monkeypatch):
+    # An inline Codex review admits stacked PRs itself; Muse must cover the same bases.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["feat/train"], bases=[BASE])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
+    assert worker.review(args, REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_caller_scope_still_obeys_hold_labels(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["feat/train"],
+                      labels=[["human-merge"]], bases=[BASE])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
+    assert worker.review(args, REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_caller_scope_without_an_admitted_base_is_rejected(monkeypatch):
+    # caller scope trusts the caller's admission; without an admitted base a
+    # retarget could otherwise swap the reviewed comparison.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["feat/train"])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse without an admitted base"))
+    monkeypatch.setattr(worker, "_api", fake)
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
+    with pytest.raises(ValueError):
+        worker.review(args, REPO, 5, HEAD, "t", "k", "m")
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_policy_scope_does_not_require_an_admitted_base(monkeypatch):
+    # The default policy scope still works when the caller did not hand off a base.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["main"])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_POLICY)
+    assert worker.review(args, REPO, 5, HEAD, "t", "k", "m") == 0
+    assert len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("argv, scope", [([], "policy"), (["--base-scope", "caller"], "caller")])
+def test_base_scope_defaults_to_the_policy(monkeypatch, argv, scope):
+    seen = {}
+    monkeypatch.setattr(worker, "run", lambda args: seen.setdefault("scope", args.base_scope) and 0)
+    worker.main(["fallback", "--pr", "5", "--head", HEAD, *argv])
+    assert seen["scope"] == scope
+
+
+def test_unknown_base_scope_is_rejected():
+    with pytest.raises(SystemExit):
+        worker.main(["fallback", "--pr", "5", "--head", HEAD, "--base-scope", "any"])
+
+
 def test_allowed_base_is_reviewed(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": ["main", "master"]})
     assert _review_with(monkeypatch, fake) == 0
@@ -627,7 +684,12 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert run["env"]["MUSE_KEY_DOPPLER_TOKEN"] == "${{ secrets.MUSE_KEY_DOPPLER_TOKEN }}"
     assert run["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
     assert run["env"]["BASE_SHA"] == "${{ inputs.base_sha }}"
-    assert run["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA"')
+    # The hosted worker's base allow-list applies unless the caller admits the base itself.
+    assert call["inputs"]["base_scope"]["default"] == "policy"
+    assert run["env"]["BASE_SCOPE"] == "${{ inputs.base_scope }}"
+    assert '--base-scope "$BASE_SCOPE"' in run["run"]
+    assert run["run"].endswith(
+        'fallback --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" --base-scope "$BASE_SCOPE"')
     assert "secrets." not in str(pack) + str(install)
 
 
