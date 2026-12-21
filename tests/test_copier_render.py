@@ -293,13 +293,13 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
     ("flags", "expected"),
     [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 49, "Docs": 48}),
+              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 48}),
         ({flag: "true" for flag in FEATURE_FLAGS},
          {"Hooks": 5, "Commands": 54, "Skills": 50, "Agents": 28,
-              "Scripts": 73, "Husky": 3, "CI": 49, "Docs": 50}),
+              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 50}),
         ({"cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 48, "Docs": 48}),
+              "Scripts": 73, "Husky": 3, "CI": 49, "Docs": 48}),
         ({"codex_review": "false"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
               "Scripts": 73, "Husky": 3, "CI": 42, "Docs": 48}),
@@ -1074,6 +1074,7 @@ STRICT_EXCLUDED = {
     ".github/workflows/codex-pr-review.yml",
     ".github/workflows/codex-security-diff-scan.yml",
     ".github/workflows/codex-review-worker.yml",
+    ".github/workflows/muse-fallback-review-reusable.yml",
     ".github/workflows/codex-review-recovery.yml",
     ".github/workflows/codex-automation-request.yml",
     ".github/workflows/codex-automation-worker.yml",
@@ -1190,7 +1191,8 @@ def test_strict_readme_does_not_point_at_unrendered_proxy_assets(strict_render, 
 def test_standard_keeps_codex_review_unless_opted_out(default_render, tmp_path):
     codex = {".github/workflows/codex-pr-review.yml", ".github/workflows/codex-security-diff-scan.yml",
              ".github/workflows/codex-review-worker.yml", ".github/workflows/codex-review-recovery.yml",
-             ".github/workflows/codex-review-requeue.yml"}
+             ".github/workflows/codex-review-requeue.yml",
+             ".github/workflows/muse-fallback-review-reusable.yml"}
     codex.add("tests/test_codex_review_workflows.py")
     codex.add("tests/test_codex_automation_request.py")
     # The subscription automation producer/controller depend on the review runtime.

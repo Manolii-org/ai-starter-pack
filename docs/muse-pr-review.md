@@ -138,6 +138,35 @@ Codex job:
   own opt-in (`MUSE_FALLBACK_ENABLED=true`). An organisation pinned to Codex
   only, such as Buro Built, adds no calling job.
 
+## Calling it from the Codex subscription automation
+
+The hosted Codex automation (`codex-automation-worker-reusable.yml`) reports a
+head whose review ended `blocked_quota` because the subscription is low
+(`subscription_quota_exhausted` or `profile_capacity_exhausted`; a busy
+session never counts) as the workflow outputs `muse_fallback`,
+`muse_pr_number` and `muse_head_sha`. The caller hands them to the same
+fallback, pinned to the same pack commit as its worker:
+
+```yaml
+  muse_fallback:
+    needs: automation   # the job that calls codex-automation-worker-reusable.yml
+    if: needs.automation.outputs.muse_fallback == 'true' && vars.MUSE_FALLBACK_ENABLED != 'false'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: Manolii-org/ai-starter-pack/.github/workflows/muse-fallback-review-reusable.yml@<same sha> # vX.Y.Z
+    with:
+      pr_number: ${{ needs.automation.outputs.muse_pr_number }}
+      head_sha: ${{ needs.automation.outputs.muse_head_sha }}
+      codex_unavailable: "true"
+    secrets:
+      MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
+```
+
+The Muse job runs only when Codex was out of capacity, so a normal run costs
+no extra runner. The rendered local `codex-automation-worker.yml` carries the
+same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
+
 ## Installer
 
 `scripts/ci/install-muse-cli.sh` is the only Muse CLI installer in the

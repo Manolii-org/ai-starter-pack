@@ -235,7 +235,12 @@ def test_workflow_is_default_off_trusted_checkout_and_secret_free():
     assert "secrets." not in execute_text
     publish = flow["jobs"]["publish_fix"]
     assert publish["needs"] == "execute" and "vars.CODEX_AUTOMATION_PUBLISH == 'true'" in publish["if"]
-    assert set(re.findall(r"secrets\.([A-Z_]+)", text)) == {"CODEX_AUTOMATION_PUBLISH_TOKEN"}
+    assert set(re.findall(r"secrets\.([A-Z_]+)", text)) == {"CODEX_AUTOMATION_PUBLISH_TOKEN",
+                                                             "MUSE_CODE_SUBSCRIPTION_KEY"}
+    # Each secret stays in its own job: the publisher's token and the Muse key.
+    assert set(re.findall(r"secrets\.([A-Z_]+)", yaml.safe_dump(publish))) == {"CODEX_AUTOMATION_PUBLISH_TOKEN"}
+    muse = yaml.safe_dump(flow["jobs"]["muse_fallback"])
+    assert set(re.findall(r"secrets\.([A-Z_]+)", muse)) == {"MUSE_CODE_SUBSCRIPTION_KEY"}
     assert publish["permissions"] == {"contents": "read", "pull-requests": "write", "issues": "write"}
     steps = {step.get("name"): step for step in publish["steps"]}
     run = steps["Publish once with the separate credential"]
@@ -1024,3 +1029,68 @@ def test_admitted_request_leaves_coverage_before_worker_installation(tmp_path, m
         steps = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())["jobs"]["execute"]["steps"]
         upload = next(s for s in steps if s.get("name") == "Retain result and inference receipts")
         assert "steps.prepare.outputs.artifact" in upload["if"] and "always()" in upload["if"]
+
+
+@pytest.mark.parametrize("result,handoff", [
+    ({"state": "blocked_quota", "reason": "subscription_quota_exhausted"}, True),
+    ({"state": "blocked_quota", "reason": "profile_capacity_exhausted"}, True),
+    # A busy session is not low capacity: it clears on its own.
+    ({"state": "blocked_quota", "reason": "profile_session_busy"}, False),
+    ({"state": "blocked_credentials", "reason": "subscription_quota_exhausted"}, False),
+    ({"state": "failed", "reason": "subscription_quota_exhausted"}, False),
+    ({"state": "held", "reason": "diff_too_large"}, False),
+    ({"state": "completed", "reason": "adjudicated"}, False),
+])
+def test_muse_handoff_only_when_the_subscription_is_low(result, handoff):
+    outputs = worker.muse_handoff(TARGET, result)
+    if handoff:
+        assert outputs == {"muse_fallback": "true", "muse_pr_number": str(TARGET["pull_request"]),
+                           "muse_head_sha": TARGET["head_sha"]}
+    else:
+        assert outputs == {}
+
+
+def test_muse_handoff_needs_an_exact_head_commit():
+    low = {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}
+    for head in ("", "abc", "A" * 40, "a" * 40 + "\n"):
+        assert worker.muse_handoff({**TARGET, "head_sha": head}, low) == {}
+
+
+def test_run_entry_publishes_the_muse_handoff_with_the_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "GitHub", lambda *_: FakeGitHub())
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", TARGET["repository"])
+    monkeypatch.setenv("GITHUB_RUN_ID", "31")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_WORKFLOW_SHA", "c" * 40)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(worker.hosted, "enabled", lambda: False)
+    (worker._state_dir() / "target.json").write_text(json.dumps(TARGET))
+    monkeypatch.setattr(worker, "execute", lambda *a, **k: (
+        {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}, []))
+    assert worker.main(["worker", "run"]) == 0
+    lines = (tmp_path / "outputs").read_text().splitlines()
+    assert "state=blocked_quota" in lines and "muse_fallback=true" in lines
+    assert f"muse_head_sha={TARGET['head_sha']}" in lines
+
+
+def test_automation_workflows_expose_the_muse_handoff():
+    for filename in ("codex-automation-worker.yml", "codex-automation-worker-reusable.yml"):
+        data = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+        outputs = data["jobs"]["execute"]["outputs"]
+        for name in ("muse_fallback", "muse_pr_number", "muse_head_sha"):
+            assert outputs[name] == f"${{{{ steps.worker.outputs.{name} }}}}"
+    reusable = yaml.safe_load((ROOT / ".github/workflows/codex-automation-worker-reusable.yml").read_text())
+    exported = reusable[True]["workflow_call"]["outputs"]
+    assert exported["muse_fallback"]["value"] == "${{ jobs.execute.outputs.muse_fallback }}"
+    # Muse runs in the caller's own job, never inside the Codex automation job.
+    assert set(reusable["jobs"]) == {"execute", "publish_fix"}
+    template = yaml.safe_load((ROOT / ".github/workflows/codex-automation-worker.yml").read_text())
+    job = template["jobs"]["muse_fallback"]
+    assert job["uses"] == "./.github/workflows/muse-fallback-review-reusable.yml"
+    assert job["needs"] == "execute" and "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
+    assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
+    assert job["with"]["codex_unavailable"] == "true"
+    assert job["with"]["pack_ref"] == "${{ github.workflow_sha }}"
+    assert "MUSE_CODE_SUBSCRIPTION_KEY" not in str(template["jobs"]["execute"])
