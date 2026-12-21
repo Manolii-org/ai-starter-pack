@@ -38,6 +38,7 @@ import codex_automation_hosted as hosted
 import codex_automation_receipts as receipts
 import codex_automation_request as requests_
 import codex_review_profiles as profiles
+import review_independence as independence
 from codex_review_broker import BrokerError, Subscription, serve
 from codex_review_worker import GitHub, Incomplete, docker, git_input
 
@@ -331,6 +332,17 @@ def write_pr_meta(directory, meta):
     return path
 
 
+def independence_hold(github, target, config, pr_meta):
+    """Held result when this lane's provider authored the change (advisory)."""
+    commit = github.json(f"/commits/{target['head_sha']}")
+    message = ((commit or {}).get("commit") or {}).get("message") if isinstance(commit, dict) else None
+    order = config.get("review_providers", list(independence.DEFAULT_ORDER))
+    # Validated here, after admission, so policy() stays a pure pre-admission read.
+    if not independence.valid_order(order):
+        raise Incomplete("controller_policy_invalid")
+    return independence.hold(order, (pr_meta or {}).get("body"), message)
+
+
 def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, guest=run_guest,
             session=None, image_builder=build_image, source_loader=git_input,
             pr_meta=None, deadline=None, checkpoint=None):
@@ -339,6 +351,17 @@ def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, gue
     if session is None:
         session = hosted.session if hosted.enabled() else profiles.automation_session
     rows = []
+    if independence.enabled():
+        try:
+            held = independence_hold(github, target, config, pr_meta)
+        except Incomplete as exc:
+            # Failed lookup (rate limit, 5xx, oversized) or invalid policy must
+            # still produce a result via `result.json` so release can fence it
+            # and the next attempt is free to retry. Distinct from the advisory
+            # `held` reason so the hold is not overloaded.
+            return {"state": "failed", "reason": str(exc)[:200] or "independence_check_failed"}, rows
+        if held:
+            return held, rows
     try:
         assignments = consent(target, ("assessment", "judge"))
     except profiles.ProfileError as exc:

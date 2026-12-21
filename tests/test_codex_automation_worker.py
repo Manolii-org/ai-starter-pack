@@ -856,6 +856,84 @@ def test_a_held_claim_is_not_recorded(harness, monkeypatch):
     assert result["state"] == "held" and worker._claimed() == []
 
 
+def _commit_message(monkeypatch, message):
+    calls = []
+
+    def json_(self, route, *args, **kwargs):
+        calls.append(route)
+        assert route == f"/commits/{TARGET['head_sha']}"
+        return {"commit": {"message": message}}
+
+    monkeypatch.setattr(FakeGitHub, "json", json_, raising=False)
+    return calls
+
+
+def test_independence_holds_a_codex_authored_change_before_consent(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Originating-Agent: codex")
+    result, rows = run(pr_meta={"title": "t", "body": "plain"})
+    assert result == {"state": "held", "reason": "review_independence_wait", "authoring_provider": "codex"}
+    assert events == [] and rows == []
+
+
+def test_independence_reviews_another_providers_change(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Authoring-Provider: muse_code")
+    result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: managed-cli"})
+    assert result["state"] == "completed"
+
+
+def test_independence_is_off_by_default(harness, monkeypatch):
+    run, _, _, _ = harness
+    monkeypatch.delenv("REVIEW_PROVIDER_FAILOVER_ENABLED", raising=False)
+    calls = _commit_message(monkeypatch, "X-Originating-Agent: codex")
+    result, _ = run(pr_meta={"title": "t", "body": "X-Originating-Agent: codex"})
+    assert result["state"] == "completed" and calls == []
+
+
+def test_independence_rejects_an_invalid_provider_order_after_admission(monkeypatch):
+    class Commit:
+        def json(self, route):
+            return {"commit": {"message": "X-Originating-Agent: codex"}}
+
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.independence_hold(Commit(), TARGET, {"review_providers": ["codex", "codex"]}, {"body": ""})
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.independence_hold(Commit(), TARGET, {"review_providers": []}, {"body": ""})
+
+
+def test_independence_hold_failure_persists_a_failed_result(harness, monkeypatch):
+    """Incomplete raised inside independence_hold (rate limit, 5xx, oversized,
+    or invalid policy) must still reach the existing result.json path so the
+    release step fences the head and the next attempt is free to retry."""
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+
+    def explode(github, target, config, pr_meta):
+        raise worker.Incomplete("github_rate_limited")
+    monkeypatch.setattr(worker, "independence_hold", explode)
+    result, rows = run(pr_meta={"title": "t", "body": "X-Originating-Agent: codex"})
+    assert result == {"state": "failed", "reason": "github_rate_limited"} and rows == []
+    assert events == []
+
+
+@pytest.mark.parametrize("bad", [["codex", "codex"], [], [{}], [["codex"]], [None]])
+def test_invalid_provider_order_is_a_failed_result_at_runtime(harness, monkeypatch, bad):
+    """An invalid review_providers order reaches execute() as a failed result,
+    including non-hashable elements that would crash set() in valid_order."""
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "X-Originating-Agent: codex")
+    original = worker.independence_hold
+    monkeypatch.setattr(worker, "independence_hold",
+                        lambda g, t, c, m: original(g, t, {**c, "review_providers": bad}, m))
+    result, rows = run(pr_meta=None)
+    assert result == {"state": "failed", "reason": "controller_policy_invalid"} and rows == []
+    assert events == []
+
+
 def test_revision_coverage_replays_all_outcomes(harness):
     run, _, outputs, _ = harness
     binding = {k: TARGET[k] for k in ("repository", "pull_request", "base_sha", "head_sha")}

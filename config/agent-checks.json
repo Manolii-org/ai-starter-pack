@@ -604,6 +604,8 @@
         ".github/workflows/codex-automation-worker-reusable.yml",
         "tests/test_codex_automation_hosted.py",
         "scripts/ci/codex_automation_hosted.py",
+        "scripts/ci/review_independence.py",
+        "tests/test_review_independence.py",
         "config/agent-checks.json"
       ],
       "tools": [
@@ -628,7 +630,8 @@
           "tests/test_codex_automation_patch.py",
           "tests/test_codex_automation_request.py",
           "tests/test_codex_automation_custody.py",
-          "tests/test_codex_automation_hosted.py"
+          "tests/test_codex_automation_hosted.py",
+          "tests/test_review_independence.py"
         ]
       ],
       "ci_sources": [
