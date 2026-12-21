@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,9 +92,9 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
-    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),)):
+    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
-        self.bases, self.labels = list(bases), list(labels)
+        self.bases, self.labels, self.policy = list(bases), list(labels), policy
 
     @staticmethod
     def _next(values):
@@ -103,6 +104,12 @@ class FakeGitHub:
         self.calls.append((method, path, body))
         if accept.endswith(".diff"):
             return b"diff --git a/x b/x\n+print(1)\n"
+        if path.endswith(f"/contents/{worker.POLICY_PATH}"):
+            if isinstance(self.policy, Exception):
+                raise self.policy
+            if self.policy is None:
+                raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+            return self.policy
         if path.endswith("/reviews?per_page=100&page=1"):
             return self.reviews
         if method == "GET":
@@ -392,6 +399,76 @@ def test_opt_out_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
 def test_opt_out_added_during_the_review_publishes_nothing(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], labels=[(), (worker.REVIEW_OPT_OUT,)])
     assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+HOLD_POLICY = {"hold_labels": ["human-merge", "security-remediation", "skip-ai-review"]}
+
+
+def test_repository_hold_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[("human-merge",)], policy=HOLD_POLICY)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_repository_hold_added_during_the_review_publishes_nothing(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(), ("security-remediation",)], policy=HOLD_POLICY)
+    assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("label,policy", [("Human-Merge", HOLD_POLICY), ("SKIP-AI-REVIEW", None),
+                                          ("human-merge", {"hold_labels": ["Human-Merge"]})])
+def test_hold_labels_match_case_insensitively(monkeypatch, label, policy):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(label,)], policy=policy)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_labels_outside_the_policy_do_not_hold(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[("human-merge",)])  # No policy file: opt-out only.
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_policy_is_read_from_the_default_branch_not_the_pr():
+    seen = []
+
+    def fake(method, path, token, body=None, accept=""):
+        seen.append((path, accept))
+        return HOLD_POLICY
+
+    original = worker._api
+    worker._api = fake
+    try:
+        holds = worker.repository_holds(REPO, "t")
+    finally:
+        worker._api = original
+    assert holds == {"skip-ai-review", "human-merge", "security-remediation"}
+    assert seen == [(f"/repos/{REPO}/contents/{worker.POLICY_PATH}", "application/vnd.github.raw+json")]
+
+
+@pytest.mark.parametrize("policy", [{}, {"hold_labels": "human-merge"}, {"hold_labels": [""]},
+                                    {"hold_labels": [7]}, ["human-merge"],
+                                    {"hold_labels": ["x"] * (worker.MAX_HOLD_LABELS + 1)}])
+def test_malformed_policy_fails_closed(monkeypatch, policy):
+    fake = FakeGitHub([HEAD, HEAD], policy=policy)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse with an unreadable hold policy"))
+    monkeypatch.setattr(worker, "_api", fake)
+    with pytest.raises(ValueError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert not _posts(fake)
+
+
+def test_unreadable_policy_fails_closed(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy=urllib.error.HTTPError("p", 403, "Forbidden", None, None))
+    monkeypatch.setattr(worker, "_api", fake)
+    with pytest.raises(urllib.error.HTTPError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
     assert not _posts(fake)
 
 

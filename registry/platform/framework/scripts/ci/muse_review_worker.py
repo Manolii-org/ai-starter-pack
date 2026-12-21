@@ -14,7 +14,8 @@ same-repository and non-draft checks and `skip-ai-review` opt-out. It:
 
 1. re-reads the PR and proceeds only while it is an open, non-draft,
    same-repository PR whose live head is still the handed-off head, that does
-   not carry `skip-ai-review`, and (for a hand-off with an admitted base) whose
+   not carry `skip-ai-review` or any `hold_labels` entry of the repository's
+   default-branch `.github/codex-automation.json`, and (for a hand-off with an admitted base) whose
    live base is still that base; the same check runs again before publishing;
 2. skips a comparison that already has a trusted Muse review (one paid run per
    base...head; the review records the comparison it covered);
@@ -82,6 +83,11 @@ CODEX_AUTH = re.compile(
     re.IGNORECASE)
 # The PR opt-out from AI review; re-read live before any diff leaves GitHub.
 REVIEW_OPT_OUT = "skip-ai-review"
+# The repository's Codex automation policy on its default branch. Its
+# `hold_labels` (for example `human-merge`, `security-remediation`) hold Muse
+# exactly as they hold the Codex lane it stands in for.
+POLICY_PATH = ".github/codex-automation.json"
+MAX_HOLD_LABELS = 32
 # The comparison record is defined once, in the leg that reads it.
 comparison_line = leg.comparison_line
 # The Codex CLI's own error diagnostic: `ERROR: ...`, `error: ...` or
@@ -214,10 +220,50 @@ def comparison_moved(pr: dict, admitted: str) -> bool:
     return bool(admitted) and (pr.get("base") or {}).get("sha") != admitted
 
 
+def hold_labels(policy) -> frozenset[str]:
+    """The labels that hold Muse: the AI-review opt-out plus the policy's `hold_labels`.
+
+    No policy file means the opt-out alone. A policy whose `hold_labels` is not
+    a short list of label names is refused, never read as "no holds".
+    """
+    if policy is None:
+        return frozenset({REVIEW_OPT_OUT})
+    held = policy.get("hold_labels") if isinstance(policy, dict) else None
+    if (not isinstance(held, list) or len(held) > MAX_HOLD_LABELS
+            or not all(isinstance(name, str) and name.strip() for name in held)):
+        raise ValueError(f"{POLICY_PATH} hold_labels must be a list of at most {MAX_HOLD_LABELS} label names")
+    return frozenset({REVIEW_OPT_OUT, *(name.casefold() for name in held)})
+
+
+def repository_holds(repo: str, token: str) -> frozenset[str]:
+    """Hold labels from the repository's policy on its default branch (never the PR's copy)."""
+    try:
+        policy = _api("GET", f"/repos/{repo}/contents/{POLICY_PATH}", token,
+                      accept="application/vnd.github.raw+json")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        policy = None
+    return hold_labels(policy)
+
+
+def held_by(pr: dict, holds: frozenset[str] = frozenset({REVIEW_OPT_OUT})) -> str:
+    """The first hold label the live PR carries, or '' when none.
+
+    GitHub label names are case-insensitive, so both sides are case-folded
+    (as the Codex lane does); the label is reported as the PR spells it.
+    """
+    folded = {hold.casefold() for hold in holds}
+    for label in pr.get("labels") or []:
+        name = label.get("name") if isinstance(label, dict) else None
+        if isinstance(name, str) and name.casefold() in folded:
+            return name
+    return ""
+
+
 def opted_out(pr: dict) -> bool:
     """True when the live PR carries the AI-review opt-out label."""
-    return any(isinstance(label, dict) and label.get("name") == REVIEW_OPT_OUT
-               for label in pr.get("labels") or [])
+    return held_by(pr).casefold() == REVIEW_OPT_OUT
 
 
 def already_reviewed(reviews: list, head: str, base: str) -> bool:
@@ -518,20 +564,22 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
              {"message": "Superseded: Muse reviewed the new head separately.", "event": "DISMISS"})
 
 
-def _live_refusal(pr: dict, repo: str, head: str, admitted: str) -> str:
+def _live_refusal(pr: dict, repo: str, head: str, admitted: str,
+                  holds: frozenset[str] = frozenset({REVIEW_OPT_OUT})) -> str:
     """Why the live PR no longer admits this Muse review, or '' when it still does."""
     if live_head(pr, repo) != head:
         return "the PR is closed, a draft, from a fork, or has a newer head"
-    if opted_out(pr):
-        return f"the PR carries `{REVIEW_OPT_OUT}`"
+    if (label := held_by(pr, holds)):
+        return f"the PR carries the hold label `{label}`"
     if comparison_moved(pr, admitted):
         return "the PR's base moved since Codex admitted this comparison"
     return ""
 
 
 def review(args, repo: str, number: int, head: str, token: str, key: str, model: str, base: str = "") -> int:
+    holds = repository_holds(repo, token)
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    if (skip := _live_refusal(pr, repo, head, base)):
+    if (skip := _live_refusal(pr, repo, head, base, holds)):
         print(f"Skipped: {skip}.")
         return 0
     compared = comparison_base(pr, base)
@@ -549,7 +597,7 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
     event, body = render(result, head, model, compared)
-    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo, head, base)):
+    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo, head, base, holds)):
         print(f"Skipped publish: {skip}.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,

@@ -37,8 +37,14 @@ Codex review.
    The Muse key is only in that job, never next to the Codex credentials.
 5. The fallback re-reads the PR and proceeds only while it is an open,
    non-draft, same-repository PR whose live head is still the handed-off head
-   and that does not carry `skip-ai-review` (re-read live, so a label added
-   after admission still stops the diff leaving GitHub). When the caller handed
+   and that carries no hold label (re-read live, so a label added after
+   admission still stops the diff leaving GitHub). The hold labels are
+   `skip-ai-review` plus the `hold_labels` of the repository's
+   `.github/codex-automation.json` on its default branch (for example
+   `human-merge`, `security-remediation`), the same holds the Codex lane obeys.
+   With no policy file only `skip-ai-review` holds; a policy the worker cannot
+   read, or whose `hold_labels` is not a short list of label names, stops the
+   run before the diff is fetched. When the caller handed
    off the base commit Codex admitted (`base_sha`), the PR's live base must
    still be that commit: a PR retargeted since admission is skipped, not
    reviewed against the old comparison.
@@ -64,7 +70,7 @@ Codex review.
 8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
 9. Before publishing, the fallback re-checks the live PR the same way: head,
-   opt-out label and admitted base. Any change publishes nothing.
+   hold labels and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
     - `COMMENT` when clean;
     - `REQUEST_CHANGES` when blocking.
