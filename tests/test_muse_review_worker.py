@@ -21,6 +21,7 @@ leg = worker.leg
 REPO = "Org/repo"
 HEAD = "a" * 40
 OLD = "b" * 40
+BASE = "d" * 40
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
 
@@ -88,8 +89,15 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 
 
 class FakeGitHub:
-    def __init__(self, heads, reviews=()):
+    """PR reads return successive heads, bases and label sets; the last one sticks."""
+
+    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),)):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
+        self.bases, self.labels = list(bases), list(labels)
+
+    @staticmethod
+    def _next(values):
+        return values.pop(0) if len(values) > 1 else values[0]
 
     def __call__(self, method, path, token, body=None, accept="application/vnd.github+json"):
         self.calls.append((method, path, body))
@@ -100,7 +108,8 @@ class FakeGitHub:
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
-                    "base": {"ref": "main"}}
+                    "base": {"ref": "main", "sha": self._next(self.bases)},
+                    "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
 
 
@@ -133,7 +142,7 @@ def test_head_moving_during_review_publishes_nothing(monkeypatch):
 
 
 def test_existing_review_on_head_is_not_repeated(monkeypatch):
-    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3", BASE)
     fake = FakeGitHub([HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}])
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("paid run repeated"))
     monkeypatch.setattr(worker, "_api", fake)
@@ -175,7 +184,7 @@ def test_cleanup_never_dismisses_after_the_head_moves(monkeypatch):
 
 
 def test_already_reviewed_head_still_retires_superseded_vetoes(monkeypatch):
-    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3", BASE)
     fake = FakeGitHub([HEAD, HEAD], [_stale_veto(), {"id": 1, "user": BOT, "commit_id": HEAD,
                                                      "state": "COMMENTED", "body": body}])
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("paid run repeated"))
@@ -305,7 +314,7 @@ def test_reviewed_is_true_only_when_a_muse_review_covers_the_head(monkeypatch, t
     worker._step_output(reviewed="false")
     run_review(monkeypatch, FakeGitHub([HEAD, HEAD]))
     assert last() == "reviewed=true"
-    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3", BASE)
     worker._step_output(reviewed="false")
     monkeypatch.setattr(worker, "_api", FakeGitHub(
         [HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}]))
@@ -329,13 +338,78 @@ def test_run_reports_not_reviewed_when_skipped_for_configuration(monkeypatch, tm
     assert last() == "reviewed=false"
 
 
-def test_admitted_base_binds_the_comparison(monkeypatch):
-    fake = FakeGitHub([HEAD, HEAD])
+def _review_with(monkeypatch, fake, base=""):
     monkeypatch.setattr(worker, "_api", fake)
     monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
     monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
-    worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=OLD)
+    return worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=base)
+
+
+def _posts(fake):
+    return [c for c in fake.calls if c[0] == "POST"]
+
+
+def test_admitted_base_binds_the_comparison(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD])
+    _review_with(monkeypatch, fake, base=OLD)
     assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
+    # The review records the comparison it covered.
+    assert worker.comparison_line(OLD, HEAD) in _posts(fake)[0][2]["body"].splitlines()
+
+
+def test_retargeted_pr_is_not_reviewed_against_the_admitted_base(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], bases=[BASE])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("reviewed a stale comparison"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=OLD) == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_retarget_during_the_review_publishes_nothing(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE])
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+def test_opt_out_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[("bug", worker.REVIEW_OPT_OUT)])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("opted-out PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_opt_out_added_during_the_review_publishes_nothing(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(), (worker.REVIEW_OPT_OUT,)])
+    assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+def test_reuse_is_bound_to_the_reviewed_comparison(monkeypatch):
+    # A Muse review of the same head against another base does not cover this comparison.
+    _, body = worker.render(CLEAN, HEAD, "m", OLD)
+    fake = FakeGitHub([HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}])
+    _review_with(monkeypatch, fake)
+    assert len(_posts(fake)) == 1
+    # Nor does a review with no comparison record, nor one whose record sits inside model text.
+    for body in (worker.render(CLEAN, HEAD, "m")[1],
+                 worker.render({**CLEAN, "summary": worker.comparison_line(BASE, HEAD)}, HEAD, "m")[1]):
+        fake = FakeGitHub([HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED",
+                                          "body": body}])
+        _review_with(monkeypatch, fake)
+        assert len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("pr", [{}, {"base": {"sha": "main"}}, {"base": {"sha": OLD.upper()}}])
+def test_comparison_base_requires_a_commit(pr):
+    with pytest.raises(ValueError):
+        worker.comparison_base(pr)
+
+
+def test_comparison_record_keeps_the_publication_parseable():
+    _, body = worker.render(CLEAN, HEAD, "m", BASE)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    assert leg.publication(body) is not None and leg.muse_verdict([review], HEAD) == "satisfy"
 
 
 def workflow(name):
@@ -439,6 +513,12 @@ def _codex_output(tmp_path, text):
     ("01", "ERROR: usage limit", ""),
     ("1", "error: unexpected status 401 Unauthorized: token expired", "auth"),
     ("1", "ERROR: Authentication failed; sign in again", "auth"),
+    ("1", "ERROR: invalid API key", "auth"),
+    ("1", "Error: not logged in. Run `codex login`", "auth"),
+    # A file path or message that merely mentions 401 or "unauthorized" is a Codex failure.
+    ("1", "ERROR: unauthorized write to docs/x.md", ""),
+    ("1", "ERROR: failed to open report-401.md", ""),
+    ("1", "ERROR: authentication.ts: parse error", ""),
     ("1", "Quota exceeded for this plan", ""),  # not the CLI's error diagnostic
     ("0", "ERROR: usage limit", ""),           # a clean run has its own review
     ("124", "ERROR: usage limit", ""),         # a timeout is a Codex failure, not unavailability

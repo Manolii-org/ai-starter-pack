@@ -13,8 +13,11 @@ Muse inherits that admission: the same request workflow, enable switches,
 same-repository and non-draft checks and `skip-ai-review` opt-out. It:
 
 1. re-reads the PR and proceeds only while it is an open, non-draft,
-   same-repository PR whose live head is still the handed-off head;
-2. skips a head that already has a trusted Muse review (one paid run per head);
+   same-repository PR whose live head is still the handed-off head, that does
+   not carry `skip-ai-review`, and (for a hand-off with an admitted base) whose
+   live base is still that base; the same check runs again before publishing;
+2. skips a comparison that already has a trusted Muse review (one paid run per
+   base...head; the review records the comparison it covered);
 3. fetches the diff of the admitted head commit through the API, from the
    immutable `base...head` comparison (PR code is never checked out or run);
 4. runs `muse exec` with no tools (`--preset empty`, shell and writes off) and a
@@ -68,7 +71,18 @@ CODEX_TAIL_BYTES = 16_384
 # Closed patterns for "Codex could not review": the account is out of quota, or
 # its sign-in was refused. Matched only on the error tail of a failed Codex run.
 CODEX_QUOTA = re.compile(r"quota|rate[\s_-]*limit|usage[\s_-]*limit|plan[\s_-]*limit|out of credits", re.IGNORECASE)
-CODEX_AUTH = re.compile(r"\b401\b|unauthori[sz]ed|invalid[\s_-]*(api[\s_-]*)?key|authentication", re.IGNORECASE)
+# Sign-in failures only: an HTTP 401 status, a failed or required
+# authentication, a missing or expired login, or a rejected API key. A path or
+# identifier that merely contains "401" or "unauthorized" never matches.
+CODEX_AUTH = re.compile(
+    r"\bstatus[\s:=]*401\b|\b401\s+unauthori[sz]ed\b"
+    r"|\bauthentication\s+(?:failed|required|error)\b"
+    r"|\bnot\s+(?:logged|signed)\s+in\b|\b(?:log|sign)[\s-]*in\s+(?:again|required|expired)\b"
+    r"|\binvalid[\s_-]*api[\s_-]*key\b|\bapi[\s_-]*key\s+(?:is\s+)?(?:invalid|expired|revoked)\b",
+    re.IGNORECASE)
+# The PR opt-out from AI review; re-read live before any diff leaves GitHub.
+REVIEW_OPT_OUT = "skip-ai-review"
+COMPARISON_PREFIX = "<!-- muse-pr-review-comparison "
 # The Codex CLI's own error diagnostic: `ERROR: ...`, `error: ...` or
 # `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
 CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
@@ -186,8 +200,39 @@ def live_head(pr: dict, repo: str) -> str | None:
     return head.get("sha")
 
 
-def already_reviewed(reviews: list, head: str) -> bool:
-    return any(leg._is_candidate(review, head) for review in reviews)
+def comparison_line(base: str, head: str) -> str:
+    """The rendered record of the exact comparison a Muse review covered."""
+    return f"{COMPARISON_PREFIX}{base}...{head} -->"
+
+
+def comparison_base(pr: dict, admitted: str = "") -> str:
+    """The base commit of the comparison under review: the admitted one, else the PR's live base."""
+    base = admitted or (pr.get("base") or {}).get("sha")
+    if not isinstance(base, str) or not leg._SHA.fullmatch(base):
+        raise ValueError("PR has no base commit to bind the review comparison to")
+    return base
+
+
+def comparison_moved(pr: dict, admitted: str) -> bool:
+    """True when the live PR no longer compares against the admitted base."""
+    return bool(admitted) and (pr.get("base") or {}).get("sha") != admitted
+
+
+def opted_out(pr: dict) -> bool:
+    """True when the live PR carries the AI-review opt-out label."""
+    return any(isinstance(label, dict) and label.get("name") == REVIEW_OPT_OUT
+               for label in pr.get("labels") or [])
+
+
+def already_reviewed(reviews: list, head: str, base: str) -> bool:
+    """A trusted Muse review already covers exactly this base...head comparison.
+
+    Model text is flattened onto lines that start with `>` or `-`, so only a
+    line this worker rendered can carry the comparison record.
+    """
+    line = comparison_line(base, head)
+    return any(leg._is_candidate(review, head)
+               and line in str(review.get("body") or "").splitlines() for review in reviews)
 
 
 def stale_blocking(reviews: list, head: str) -> list[int]:
@@ -240,7 +285,7 @@ def _flat(text: str, limit: int) -> str:
     return text
 
 
-def render(result: dict, head: str, model: str) -> tuple[str, str]:
+def render(result: dict, head: str, model: str, base: str = "") -> tuple[str, str]:
     """(review event, body) for the decided verdict."""
     decided = verdict(result)
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":"))
@@ -255,6 +300,8 @@ def render(result: dict, head: str, model: str) -> tuple[str, str]:
                      f" — {_flat(item['detail'], 1500)}")
     lines += ["", f"<sub>Model `{model}` · head `{head}` · subscription review</sub>", "",
               leg.MARKER, f"{leg.PUBLICATION_PREFIX}{json.dumps(meta, sort_keys=True, separators=(',', ':'))} -->"]
+    if base:
+        lines.append(comparison_line(base, head))
     event = "COMMENT" if decided == "clean" else "REQUEST_CHANGES"
     return event, "\n".join(line for line in lines if line is not None)
 
@@ -481,13 +528,25 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
              {"message": "Superseded: Muse reviewed the new head separately.", "event": "DISMISS"})
 
 
+def _live_refusal(pr: dict, repo: str, head: str, admitted: str) -> str:
+    """Why the live PR no longer admits this Muse review, or '' when it still does."""
+    if live_head(pr, repo) != head:
+        return "the PR is closed, a draft, from a fork, or has a newer head"
+    if opted_out(pr):
+        return f"the PR carries `{REVIEW_OPT_OUT}`"
+    if comparison_moved(pr, admitted):
+        return "the PR's base moved since Codex admitted this comparison"
+    return ""
+
+
 def review(args, repo: str, number: int, head: str, token: str, key: str, model: str, base: str = "") -> int:
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    if live_head(pr, repo) != head:
-        print("Skipped: the PR is closed, a draft, from a fork, or has a newer head.")
+    if (skip := _live_refusal(pr, repo, head, base)):
+        print(f"Skipped: {skip}.")
         return 0
-    if already_reviewed(_reviews(repo, number, token), head):
-        print("Skipped: Muse already reviewed this head.")
+    compared = comparison_base(pr, base)
+    if already_reviewed(_reviews(repo, number, token), head, compared):
+        print("Skipped: Muse already reviewed this comparison.")
         _step_output(reviewed="true")
         _retire_stale(repo, number, head, token)
         return 0
@@ -497,9 +556,9 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
         return 0
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
-    event, body = render(result, head, model)
-    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo) != head:
-        print("Skipped publish: the head moved during the review.")
+    event, body = render(result, head, model, compared)
+    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo, head, base)):
+        print(f"Skipped publish: {skip}.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
          {"commit_id": head, "event": event, "body": body})

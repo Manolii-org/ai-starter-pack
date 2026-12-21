@@ -36,14 +36,24 @@ Codex review.
 
    The Muse key is only in that job, never next to the Codex credentials.
 5. The fallback re-reads the PR and proceeds only while it is an open,
-   non-draft, same-repository PR whose live head is still the handed-off head.
-6. It skips a head that already has a published Muse review, including one a
-   maintainer has dismissed. That check only sees published reviews: if Muse
-   runs but publishing fails, a retry runs (and pays for) the model again. It
-   also skips a diff over 400 KB.
+   non-draft, same-repository PR whose live head is still the handed-off head
+   and that does not carry `skip-ai-review` (re-read live, so a label added
+   after admission still stops the diff leaving GitHub). When the caller handed
+   off the base commit Codex admitted (`base_sha`), the PR's live base must
+   still be that commit: a PR retargeted since admission is skipped, not
+   reviewed against the old comparison.
+6. It skips a comparison that already has a published Muse review, including
+   one a maintainer has dismissed. Each review records the exact
+   `base...head` it covered on a line the worker renders
+   (`<!-- muse-pr-review-comparison BASE...HEAD -->`), and only a review with
+   that record for this comparison counts; a review of the same head against
+   another base does not. That check only sees published reviews: if Muse runs
+   but publishing fails, a retry runs (and pays for) the model again. It also
+   skips a diff over 400 KB.
 7. It reads the diff through the API, from the `base...head` comparison of the
-   fixed head commit against the base branch as it stands now, and passes it to
-   `muse exec` as delimited, untrusted data:
+   fixed head commit against the admitted base commit (or, without one, the
+   base branch as it stands now), and passes it to `muse exec` as delimited,
+   untrusted data:
    - no tools: `--preset empty` with shell and writes disabled;
    - one model step;
    - the native `--output-schema`;
@@ -52,7 +62,8 @@ Codex review.
    PR code is never checked out or executed.
 8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
-9. Before publishing, the fallback re-checks the live head.
+9. Before publishing, the fallback re-checks the live PR the same way: head,
+   opt-out label and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
     - `COMMENT` when clean;
     - `REQUEST_CHANGES` when blocking.
@@ -128,7 +139,10 @@ Codex job:
   never counts, nor does an `ERROR:`-looking line followed by any other output.
   Muse stands in only for the Codex CLI's own error exit (code 1, which writes
   the CLI's `Error:` diagnostic last) whose error names a usage, plan or rate
-  limit (`codex_quota`) or a refused sign-in (`codex_auth`). Pass the raw CLI
+  limit (`codex_quota`) or a refused sign-in (`codex_auth`: an HTTP 401 status,
+  failed or required authentication, a missing or expired login, or a rejected
+  API key; a path or message that merely contains `401` or `unauthorized`
+  does not count). Pass the raw CLI
   exit code. A crash or signal kill (128+, such as 137), a timeout (124), any
   other code, a withheld or missing output, or a clean run never hands off:
   their output can end in the model's own review text.
@@ -193,7 +207,9 @@ same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
   successful Codex job's outputs, so the hand-off is reused without reopening
   Codex. A run interrupted before it emitted the hand-off leaves that head with
   no Muse review; the Codex claim still fences it, so the next pushed head is
-  the recovery path. The merge gate stays closed meanwhile (fail closed).
+  the recovery path. The merge gate stays closed meanwhile (fail closed). A
+  run skipped because the PR was retargeted or opted out is not retried; the
+  next admitted head starts a fresh comparison.
 
 ## Installer
 
