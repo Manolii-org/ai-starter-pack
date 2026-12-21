@@ -97,7 +97,8 @@ class FakeGitHub:
         if path.endswith("/reviews?per_page=100&page=1"):
             return self.reviews
         if method == "GET":
-            return {"state": "open", "draft": False, "head": {"sha": self.heads.pop(0)}}
+            sha = self.heads.pop(0) if self.heads else "c" * 40
+            return {"state": "open", "draft": False, "head": {"sha": sha}, "base": {"ref": "main"}}
         return {}
 
 
@@ -137,13 +138,89 @@ def test_existing_review_on_head_is_not_repeated(monkeypatch):
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
 
 
-def test_stale_blocking_review_is_dismissed_before_the_new_review(monkeypatch):
+def _stale_veto():
     _, body = worker.render({**CLEAN, "verdict": "blocking"}, OLD, "muse-spark-1.3")
-    fake = FakeGitHub([HEAD, HEAD], [{"id": 3, "user": BOT, "commit_id": OLD, "state": "CHANGES_REQUESTED",
-                                      "body": body}])
+    return {"id": 3, "user": BOT, "commit_id": OLD, "state": "CHANGES_REQUESTED", "body": body}
+
+
+def test_stale_blocking_review_is_dismissed_only_after_the_new_review(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD, HEAD], [_stale_veto()])
     run_review(monkeypatch, fake)
     methods = [(c[0], c[1].rsplit("/", 2)[-2:]) for c in fake.calls if c[0] != "GET"]
-    assert methods[0] == ("PUT", ["3", "dismissals"]) and methods[1][0] == "POST"
+    assert methods[0][0] == "POST" and methods[1] == ("PUT", ["3", "dismissals"])
+
+
+def test_failed_or_skipped_review_keeps_the_older_veto(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD, HEAD], [_stale_veto()])
+    monkeypatch.setattr(worker, "MAX_DIFF_BYTES", 4)
+    run_review(monkeypatch, fake)
+    assert not [c for c in fake.calls if c[0] != "GET"]
+    fake = FakeGitHub([HEAD, HEAD, HEAD], [_stale_veto()])
+    monkeypatch.setattr(worker, "MAX_DIFF_BYTES", 400_000)
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: (_ for _ in ()).throw(RuntimeError("muse down")))
+    with pytest.raises(RuntimeError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "muse-spark-1.3")
+    assert not [c for c in fake.calls if c[0] != "GET"]
+
+
+def test_cleanup_never_dismisses_after_the_head_moves(monkeypatch):
+    # Head is still HEAD at publish, then a newer head lands before cleanup lists reviews.
+    fake = FakeGitHub([HEAD, HEAD, OLD], [_stale_veto()])
+    run_review(monkeypatch, fake)
+    assert [c[0] for c in fake.calls if c[0] != "GET"] == ["POST"]
+
+
+def test_already_reviewed_head_still_retires_superseded_vetoes(monkeypatch):
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    fake = FakeGitHub([HEAD, HEAD], [_stale_veto(), {"id": 1, "user": BOT, "commit_id": HEAD,
+                                                     "state": "COMMENTED", "body": body}])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("paid run repeated"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert [(c[0], c[1].rsplit("/", 2)[-2:]) for c in fake.calls if c[0] != "GET"] == [("PUT", ["3", "dismissals"])]
+
+
+def test_diff_is_read_from_the_head_commit_comparison(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    run_review(monkeypatch, fake)
+    diff_calls = [c[1] for c in fake.calls if "/compare/" in c[1]]
+    assert diff_calls == [f"/repos/{REPO}/compare/main...{HEAD}"]
+
+
+@pytest.mark.parametrize("pr", [{}, {"base": {}}, {"base": {"ref": " "}}, {"base": {"ref": 7}}])
+def test_head_diff_path_requires_a_base_branch(pr):
+    with pytest.raises(ValueError):
+        worker.head_diff_path(REPO, pr, HEAD)
+
+
+def test_head_diff_path_quotes_the_base_branch():
+    assert worker.head_diff_path(REPO, {"base": {"ref": "rel/a b#1"}}, HEAD) == \
+        f"/repos/{REPO}/compare/rel/a%20b%231...{HEAD}"
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_json_pages_are_never_truncated_at_the_diff_limit(monkeypatch):
+    page = json.dumps([{"id": i, "body": "x" * 1000} for i in range(100)]).encode()
+    assert len(page) > 4
+    monkeypatch.setattr(worker, "MAX_DIFF_BYTES", 4)
+    monkeypatch.setattr(worker.urllib.request, "urlopen", lambda *a, **k: _Response(page))
+    assert len(worker._api("GET", "/repos/o/r/pulls/1/reviews", "t")) == 100
+
+
+def test_oversized_json_fails_instead_of_parsing_a_prefix(monkeypatch):
+    monkeypatch.setattr(worker, "MAX_JSON_BYTES", 10)
+    monkeypatch.setattr(worker.urllib.request, "urlopen", lambda *a, **k: _Response(b'[' + b'1,' * 20 + b'1]'))
+    with pytest.raises(ValueError):
+        worker._api("GET", "/repos/o/r/pulls/1/reviews", "t")
 
 
 def test_oversized_diff_skips_without_a_model_run(monkeypatch):

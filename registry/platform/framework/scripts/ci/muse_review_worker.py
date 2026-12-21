@@ -8,12 +8,16 @@ workflow revision. It:
 1. admits only a same-repository, non-draft, open PR whose live head still
    equals the requesting run's head, from the exact request workflow file;
 2. skips a head that already has a trusted Muse review (one paid run per head);
-3. fetches the PR diff through the API (PR code is never checked out or run);
+3. fetches the diff of the admitted head commit through the API, from the
+   immutable `base...head` comparison (PR code is never checked out or run);
 4. runs `muse exec` with no tools (`--preset empty`, shell and writes off) and a
    native output schema, the diff supplied as delimited untrusted data;
 5. decides the verdict deterministically (P0/P1 or a `blocking` answer blocks);
 6. re-checks the live head, then posts ONE formal review on that commit:
-   COMMENT when clean, REQUEST_CHANGES when blocking.
+   COMMENT when clean, REQUEST_CHANGES when blocking;
+7. only then, while that head is still live, dismisses its own earlier
+   request-changes reviews on superseded heads. A failed or skipped run keeps
+   the older veto in place (fail closed).
 
 The review body is rendered here, never by the model; model text is flattened
 to single lines and neutralised so it cannot forge the marker, the typed
@@ -33,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -44,6 +49,7 @@ REQUEST_WORKFLOW = ".github/workflows/muse-pr-review.yml"
 MODELS = ("muse-spark-1.3", "muse-ember-1.1", "muse-wonder-1.0")
 DEFAULT_MODEL = "muse-spark-1.3"
 MAX_DIFF_BYTES = 400_000
+MAX_JSON_BYTES = 8_000_000  # A review page can hold 100 long bot bodies; never truncate JSON.
 MIN_CLI = (1, 4, 9)
 MAX_FINDINGS = 20
 BLOCKING_SEVERITIES = ("P0", "P1")
@@ -110,9 +116,15 @@ def _api(method: str, path: str, token: str, body: dict | None = None, accept: s
         data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "Accept": accept,
                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "muse-review-worker"})
+    is_diff = accept.endswith(".diff")
+    limit = MAX_DIFF_BYTES if is_diff else MAX_JSON_BYTES
     with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- _api_url pins the https GitHub API host
-        data = response.read(MAX_DIFF_BYTES + 1)
-    return data if accept.endswith(".diff") else json.loads(data or b"null")
+        data = response.read(limit + 1)
+    if is_diff:
+        return data  # The caller skips an oversized diff rather than reviewing part of it.
+    if len(data) > limit:
+        raise ValueError(f"GitHub API response exceeds {limit} bytes")
+    return json.loads(data or b"null")
 
 
 def _reviews(repo: str, number: int, token: str) -> list:
@@ -145,6 +157,14 @@ def admit(event: dict, repo: str) -> tuple[int, str] | str:
     if problem:
         return problem
     return int(run["pull_requests"][0]["number"]), run["head_sha"]
+
+
+def head_diff_path(repo: str, pr: dict, head: str) -> str:
+    """Comparison path bound to the immutable head commit (same merge base as the PR diff)."""
+    base = (pr.get("base") or {}).get("ref")
+    if not isinstance(base, str) or not base.strip() or not leg._SHA.fullmatch(head):
+        raise ValueError("PR has no base branch or the head is not a commit id")
+    return f"/repos/{repo}/compare/{urllib.parse.quote(base, safe='/')}...{head}"
 
 
 def live_head(pr: dict) -> str | None:
@@ -297,20 +317,33 @@ def run(args) -> int:
     return review(args, repo, number, head, token, key, model)
 
 
-def review(args, repo: str, number: int, head: str, token: str, key: str, model: str) -> int:
-    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token)) != head:
-        print("Skipped: the PR is closed, a draft, or has a newer head.")
-        return 0
+def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
+    """Dismiss this worker's request-changes reviews on superseded heads.
+
+    Runs only after `head` has its own Muse verdict. The live head is re-read
+    after listing, so a newer head's veto published meanwhile is never dismissed.
+    """
     reviews = _reviews(repo, number, token)
+    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token)) != head:
+        print("Skipped cleanup: the PR moved to a newer head.")
+        return
     for stale in stale_blocking(reviews, head):
         # A request-changes review on a superseded head must not keep the PR's
         # review decision red; the gate only ever reads the current head.
         _api("PUT", f"/repos/{repo}/pulls/{number}/reviews/{stale}/dismissals", token,
-             {"message": "Superseded: Muse reviews each new head separately.", "event": "DISMISS"})
-    if already_reviewed(reviews, head):
-        print("Skipped: Muse already reviewed this head.")
+             {"message": "Superseded: Muse reviewed the new head separately.", "event": "DISMISS"})
+
+
+def review(args, repo: str, number: int, head: str, token: str, key: str, model: str) -> int:
+    pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
+    if live_head(pr) != head:
+        print("Skipped: the PR is closed, a draft, or has a newer head.")
         return 0
-    diff = _api("GET", f"/repos/{repo}/pulls/{number}", token, accept="application/vnd.github.diff")
+    if already_reviewed(_reviews(repo, number, token), head):
+        print("Skipped: Muse already reviewed this head.")
+        _retire_stale(repo, number, head, token)
+        return 0
+    diff = _api("GET", head_diff_path(repo, pr, head), token, accept="application/vnd.github.diff")
     if len(diff) > MAX_DIFF_BYTES:
         print(f"::warning::Diff exceeds {MAX_DIFF_BYTES} bytes; Muse review skipped (other reviewers still apply).")
         return 0
@@ -323,6 +356,7 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
          {"commit_id": head, "event": event, "body": body})
     print(f"Published Muse {verdict(result)} review on {head[:12]} ({event}).")
+    _retire_stale(repo, number, head, token)
     return 0
 
 

@@ -24,7 +24,6 @@ jobs:
     if: vars.MUSE_REVIEW_ENABLED == 'true' && github.event.workflow_run.conclusion == 'success'
     runs-on: ${{ fromJSON(vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 20
-    continue-on-error: true
     steps:
       - name: Admit only a same-repository request run
         id: gate

@@ -24,3 +24,5 @@ jobs:
     - synchronize
     - reopened
     - ready_for_review
+    - converted_to_draft
+    - edited

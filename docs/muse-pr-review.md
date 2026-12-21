@@ -21,7 +21,8 @@ can count that review as its qualifying review through
      head.
 4. It skips a head that already has a Muse review, so each head gets at most one
    paid run. It also skips a diff over 400 KB.
-5. It reads the diff through the API and passes it to `muse exec` as delimited,
+5. It reads the head commit's diff through the API, from the immutable
+   `base...head` comparison, and passes it to `muse exec` as delimited,
    untrusted data:
    - no tools: `--preset empty` with shell and writes disabled;
    - one model step;
@@ -31,12 +32,14 @@ can count that review as its qualifying review through
    PR code is never checked out or executed.
 6. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
-7. Before publishing, the worker:
-   - dismisses its own earlier request-changes reviews on superseded heads;
-   - re-checks the live head.
+7. Before publishing, the worker re-checks the live head.
 8. It posts one review on that commit:
    - `COMMENT` when clean;
    - `REQUEST_CHANGES` when blocking.
+9. Only after that, and only while the same head is still live, it dismisses
+   its own earlier request-changes reviews on superseded heads. If a run fails
+   or skips (oversized diff, model error, moved head), the older veto stays in
+   place and the failed run shows red in the Actions tab.
 
 ## Turning it on
 

@@ -97,19 +97,20 @@ def _is_candidate(review, head_sha: str) -> bool:
             and _trusted(review))  # Another identity can neither satisfy nor veto this leg.
 
 
-def _candidates(reviews: list, head_sha: str) -> list | None:
-    """Trusted Muse reviews on the head, de-duplicated; None on conflicting ids."""
-    found, seen = [], {}
+def _candidates(reviews: list, head_sha: str) -> tuple[list, bool]:
+    """(trusted Muse reviews on the head, ambiguous) -- ambiguous on bad or conflicting ids.
+
+    Every trusted copy is kept, so a veto in any of them still reaches `_blocks`.
+    """
+    found, seen, ambiguous = [], {}, False
     for review in reviews:
         if not _is_candidate(review, head_sha):
             continue
+        found.append(review)
         rid = review.get("id")
-        if type(rid) is not int or rid <= 0 or (rid in seen and seen[rid] != review):
-            return None
-        if rid not in seen:
-            seen[rid] = review
-            found.append(review)
-    return found
+        if type(rid) is not int or rid <= 0 or seen.setdefault(rid, review) != review:
+            ambiguous = True
+    return found, ambiguous
 
 
 def _blocks(review: dict) -> bool:
@@ -127,11 +128,11 @@ def muse_verdict(reviews, head_sha: str) -> str:
     """Classify the PR's reviews for one exact head; see the module docstring."""
     if not isinstance(reviews, list) or not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
         return "none"
-    candidates = _candidates(reviews, head_sha)
-    if candidates is None:
-        return "none"
+    candidates, ambiguous = _candidates(reviews, head_sha)
     if any(_blocks(review) for review in candidates):
-        return "block"  # A veto wins over any clean review on the same head.
+        return "block"  # A veto wins over any clean review and over malformed peers.
+    if ambiguous:
+        return "none"
     return "satisfy" if any(_clean(review, head_sha) for review in candidates) else "none"
 
 

@@ -90,6 +90,18 @@ def test_conflicting_duplicate_ids_fail_closed():
     assert leg.muse_verdict(reviews, HEAD) == "none"
 
 
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_veto_survives_a_conflicting_copy_of_the_same_review(order):
+    veto = published(CLEAN, state="CHANGES_REQUESTED")
+    pair = [veto, published(CLEAN, body="changed " + leg.MARKER)]
+    assert leg.muse_verdict(pair[::-1] if order else pair, HEAD) == "block"
+
+
+def test_a_veto_with_a_malformed_id_still_blocks():
+    assert leg.muse_verdict([published(CLEAN), {**published(CLEAN, state="CHANGES_REQUESTED"), "id": "7"}],
+                            HEAD) == "block"
+
+
 @pytest.mark.parametrize("stdin", ["", "{}", "not json", "[1]"])
 def test_cli_prints_none_on_malformed_input(stdin):
     result = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/ci/muse_review_leg.py"),
