@@ -228,6 +228,20 @@ def test_pathspec_significant_names_are_excluded_literally(excluded_sandbox, mon
     assert ".github/w.yml" in diff and "gen/b.json" not in diff
 
 
+def test_the_guest_and_context_share_one_exclusion_budget():
+    assert guest.MAX_EXCLUDED_PATHS == context_module.MAX_EXCLUDED_PATHS
+    assert guest.MAX_EXCLUDED_REPORT_CHARS == context_module.MAX_EXCLUDED_REPORT_CHARS
+
+
+def test_the_host_never_holds_an_all_excluded_listing_over_the_budget():
+    within = [f"gen/f{i}.json" for i in range(context_module.MAX_EXCLUDED_PATHS)]
+    assert worker._path_hold_reason(within, [], ["gen/**"]) == worker.REVIEW_EXCLUDED_ALL_PATHS
+    over = [*within, "gen/extra.json"]
+    assert worker._path_hold_reason(over, [], ["gen/**"]) is None
+    wide = [f"gen/{'\u00e9' * 1000}{i}.json" for i in range(50)]
+    assert worker._path_hold_reason(wide, [], ["gen/**"]) is None
+
+
 @pytest.mark.parametrize("sep, wrap", [("/", str), (b"/", lambda v: v.encode())])
 def test_changed_ancestors_returns_only_changed_parents(sep, wrap):
     names = [wrap(n) for n in ["gen/out.json", "gen/out.json/AGENTS.md", "gen/outer.txt",

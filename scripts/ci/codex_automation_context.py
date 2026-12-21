@@ -91,6 +91,18 @@ def review_protected(path):
     return parts[-1] in PROTECTED_NAMES or any(part in PROTECTED_DIRS for part in parts)
 
 
+# The guest names at most this many excluded paths, in at most this much
+# escaped JSON; beyond either it excludes nothing and reviews the full diff.
+MAX_EXCLUDED_PATHS = 1000
+MAX_EXCLUDED_REPORT_CHARS = 256 * 1024
+
+
+def exclusion_report_fits(names):
+    """Whether ``names`` (``str``) fit the exclusion budget the guest applies."""
+    names = list(names)
+    return len(names) <= MAX_EXCLUDED_PATHS and len(json.dumps(names)) <= MAX_EXCLUDED_REPORT_CHARS
+
+
 def changed_ancestors(names, sep="/"):
     """Changed names (``str`` or raw ``bytes``) that are a parent of another one.
 

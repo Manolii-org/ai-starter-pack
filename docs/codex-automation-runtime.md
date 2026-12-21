@@ -458,12 +458,14 @@ and end it with `diff_too_large`.
 - A PR with no changed file left to review is never reported as reviewed.
   With a complete, usable GitHub file listing for the admitted base and head
   (re-read after paging), the host holds it with `review_excluded_all_paths`
-  before consent, custody or model work, whatever its size. Without that
+  before consent, custody or model work, provided the excluded list fits the
+  exclusion budget in the next bullet. Without that
   listing, the run can stop earlier for another reason (for example
   `blocked_credentials` when consent is missing). If it reaches the guest,
   the guest makes the same check on the admitted Git range, after consent and
   possibly after custody was claimed, and holds with
-  `review_excluded_all_paths`.
+  `review_excluded_all_paths`. A list over that budget is never held: the full
+  diff is reviewed instead, as the next bullet says.
 - When execution reaches the guest's exclusion check, more than 1000 excluded
   files, or a list longer than 256 KiB as escaped JSON, are too many to name
   safely, so nothing is excluded: the reviewers see the full diff and

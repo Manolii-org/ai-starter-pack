@@ -465,9 +465,12 @@ def _path_hold_reason(paths, globs, excluded):
     # Nothing would be left for the reviewers: never report that as reviewed.
     # Same rule as the guest: a parent of another changed path, or a name the
     # API had to replace characters in, stays reviewable.
+    # Over the exclusion budget the guest reviews the full diff instead, so
+    # only a list that fits it can be held here.
     parents = automation_context.changed_ancestors(paths)
-    if excluded and all(p not in parents and "\ufffd" not in p
-                        and automation_context.review_excluded(excluded, p) for p in paths):
+    if excluded and automation_context.exclusion_report_fits(paths) and all(
+            p not in parents and "\ufffd" not in p
+            and automation_context.review_excluded(excluded, p) for p in paths):
         return REVIEW_EXCLUDED_ALL_PATHS
     return None
 
