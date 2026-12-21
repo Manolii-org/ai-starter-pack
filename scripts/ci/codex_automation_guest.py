@@ -299,7 +299,17 @@ def judge(value, module=None):
     instance.repo = value["repository"]
     instance.token = ""
     code = instance.run()
-    return {"pass": "judge", "returncode": code, "publication": captured}
+    # Only the existing Judge validates each artifact against the exact role and
+    # native run coordinates. Its process may return zero on partial evidence.
+    binding = {k: value[k] for k in ("repository", "pull_request", "base_sha", "head_sha",
+                                      "controller_run_id", "controller_run_attempt")}
+    verdict = any(row["action"] in {"review", "no_findings"} for row in captured)
+    complete = (code == 0 and verdict and not instance._adjudication_incomplete
+                and not instance._candidate_load_errors and not instance._skipped_first_party
+                and not instance._skipped_other and not any(row["action"] == "advisory" for row in captured))
+    return {"pass": "judge", "returncode": code, "publication": captured,
+            "coverage": {"binding": binding, "completed_roles": sorted(instance.completed_assessment_roles),
+                         "adjudicated": complete}}
 
 
 AUTOFIX_SYSTEM = (

@@ -133,6 +133,16 @@ unprovisioned requests cannot reserve an attempt. Exact-head native proof or a
 successful trusted worker result avoids duplicate inference. Concurrency
 serializes repository/PR/head/lane work; no hosted polling or quota retry exists.
 
+`Codex Review Requeue Plan` (`codex-review-requeue.yml`) is a dark, report-only
+planner, enabled only when the repository variable `REVIEW_REQUEUE_ENABLED` is
+`true`. It lists lanes whose newest authenticated receipt for the current head is
+a `blocked_quota` refusal (`profile_capacity_exhausted` or `profile_session_busy`)
+with `provider_invocation_started: false` and zero provider turns, on an open,
+non-draft PR without `skip-ai-review`, `human-merge` or `do-not-merge`. Any other
+state, a moved head or unknown inference is never listed. A per-wake budget defers
+overflow with one escalation. It never re-runs a model, workflow or job and never
+edits a PR; which identity may emit the new request remains an owner decision.
+
 Worker proof authenticates the producing workflow ID/path/event/repository,
 default branch, official artifact ownership, full repository/PR/base/head/lane,
 review-policy/tool closure (funding assignments are bound separately) and image identity. Signed download redirects never

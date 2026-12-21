@@ -1114,6 +1114,7 @@ class Judge:
         self.merge_danger = self._load_merge_danger()
         self._has_first_party_candidates = False
         self._skipped_first_party: list[str] = []
+        self.completed_assessment_roles: set[str] = set()
         self._candidate_load_errors = 0
         self._adjudication_incomplete = False
         self._specificity_conflicted_locations: set[tuple[str, int | None]] = set()
@@ -1277,6 +1278,8 @@ class Judge:
                     # credential) — not fail-closed, but still a coverage gap
                     # the review must disclose.
                     self._skipped_other.append(source)
+                elif expected_roles is not None:
+                    self.completed_assessment_roles.add(source)
 
                 for finding in new_findings:
                     findings.append(finding)

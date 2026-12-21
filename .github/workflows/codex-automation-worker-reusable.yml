@@ -142,10 +142,10 @@ jobs:
           CODEX_AUTOMATION_DOPPLER_TOKEN: ${{ secrets.CODEX_AUTOMATION_DOPPLER_TOKEN }}
         run: python3 -I trusted/scripts/ci/codex_automation_worker.py run
       - name: Retain result and inference receipts
-        if: always() && steps.worker.outputs.artifact != ''
+        if: always() && (steps.prepare.outputs.artifact != '' || steps.worker.outputs.artifact != '')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ steps.worker.outputs.artifact }}
+          name: ${{ steps.prepare.outputs.artifact || steps.worker.outputs.artifact }}
           path: ${{ runner.temp }}/codex-automation/result
           if-no-files-found: error
           retention-days: 30
