@@ -1,0 +1,83 @@
+name: Production Approval Watch (Reusable)
+
+# Notifies approvers when a production run waits at an environment approval
+# gate, and lists waiting runs that a newer waiting run supersedes. The caller
+# owns `on:` (typically a schedule plus workflow_dispatch) and supplies its own
+# approver logins. Report mode is the default: nothing is posted or cancelled
+# until the caller passes apply: true. Cancellation also needs
+# sweep_superseded: true and only ever targets `waiting` runs whose commit the
+# newer waiting run contains. Deploy workflows are not edited, so reviewed
+# workflow bindings stay valid.
+
+on:
+  workflow_call:
+    inputs:
+      pack_ref:
+        type: string
+        required: true
+        description: Full release commit SHA matching the uses pin.
+      workflows:
+        type: string
+        required: true
+        description: Comma-separated production workflow file names, e.g. deploy.yml.
+      environment:
+        type: string
+        default: ''
+        description: Only runs waiting on this environment; empty means any.
+      approvers:
+        type: string
+        default: ''
+        description: Comma-separated GitHub logins to mention in each notice.
+      notify_after_minutes:
+        type: number
+        default: 30
+        description: Minutes a run may wait before its one notice is posted.
+      sweep_superseded:
+        type: boolean
+        default: false
+        description: List (and with apply, cancel) waiting runs a newer waiting run supersedes.
+      apply:
+        type: boolean
+        default: false
+        description: Post notices and cancel superseded waiting runs. False keeps the watch report-only.
+      runs_on:
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: Production approval watch
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+    steps:
+      - name: Hydrate watch from the pinned pack
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: Manolii-org/ai-starter-pack
+          ref: ${{ inputs.pack_ref }}
+          path: .approval-watch-pack
+          sparse-checkout: scripts/ci/production_approval_watch.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Watch waiting production runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOWS: ${{ inputs.workflows }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+          APPROVERS: ${{ inputs.approvers }}
+          NOTIFY_AFTER: ${{ inputs.notify_after_minutes }}
+          SWEEP: ${{ inputs.sweep_superseded }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          args=(--workflows "$WORKFLOWS" --environment "$ENVIRONMENT_NAME" --approvers "$APPROVERS" --notify-after-minutes "$NOTIFY_AFTER")
+          if [ "$SWEEP" = "true" ]; then args+=(--sweep-superseded); fi
+          if [ "$APPLY" = "true" ]; then args+=(--apply); fi
+          python3 -I .approval-watch-pack/scripts/ci/production_approval_watch.py "${args[@]}"
