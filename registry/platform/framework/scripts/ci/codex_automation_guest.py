@@ -208,6 +208,10 @@ def _run(script, args, value, work):
         cwd=work, env=_stage_env(value), capture_output=True, timeout=_remaining(), check=False)
     if result.returncode:
         tail = result.stderr.decode("utf-8", "replace")[-600:]
+        # The diff-only pre-check cannot see the prompt and metadata the
+        # classifier adds; keep the specific reason when the total overflows.
+        if "(reason=subscription_text_input_exhausted)" in tail:
+            raise GuestHold("subscription_text_input_exhausted", tail)
         raise GuestHold(f"stage_failed:{script}", tail)
 
 
