@@ -293,6 +293,11 @@ def build_hooks_config() -> dict:
         "hooks": {
             "PreToolUse":   [
                 {"hooks": [cmd(pre_tool, 5, on_unresolved=f'unset CLAUDE_PROJECT_DIR; {pre_tool} --without-project')]},
+                # GitHub Actions secrets contract: its own hook entry and module so it can be
+                # tuned or removed without touching the guards in pre-tool-use.py. Skipped when no
+                # repository root resolves (no ack location exists there).
+                {"matcher": "Bash|mcp__.*",
+                 "hooks": [cmd(f'python3 "{P}/scripts/gha_secrets_guard.py"', 5)]},
                 # Finalise gate: affected agent checks at the push / PR seam.
                 {"matcher": "Bash|mcp__.*__create_pull_request",
                  "hooks": [cmd(f'sh "{P}/scripts/qa/finalise-gate.sh" claude', 1200)]},
