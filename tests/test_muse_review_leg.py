@@ -22,9 +22,9 @@ OLD = "b" * 40
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 
 
-def published(result, head=HEAD, **overrides):
+def published(result, head=HEAD, base="", **overrides):
     """A review exactly as the worker renders and GitHub returns it."""
-    event, body = worker.render(result, head, "muse-spark-1.3")
+    event, body = worker.render(result, head, "muse-spark-1.3", base)
     state = {"COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}[event]
     review = {"id": 7, "user": dict(BOT), "commit_id": head, "state": state, "body": body}
     review.update(overrides)
@@ -122,3 +122,43 @@ def test_cli_reads_reviews_from_stdin():
                              "--head-sha", HEAD], input=json.dumps([published(CLEAN)]),
                             text=True, capture_output=True, timeout=10, check=False)
     assert result.stdout.strip() == "satisfy"
+
+
+BASE = "d" * 40
+
+
+def test_a_base_bound_consumer_accepts_only_the_current_comparison():
+    review = published(CLEAN, base=OLD)
+    assert leg.muse_verdict([review], HEAD) == "satisfy"            # head-bound, as before
+    assert leg.muse_verdict([review], HEAD, OLD) == "satisfy"       # same comparison
+    assert leg.muse_verdict([review], HEAD, BASE) == "none"         # retargeted after publication
+    # A review with no comparison record cannot satisfy a base-bound consumer.
+    assert leg.muse_verdict([published(CLEAN)], HEAD, BASE) == "none"
+
+
+def test_a_veto_blocks_whatever_base_it_covered():
+    assert leg.muse_verdict([published(BLOCKING, base=OLD)], HEAD, BASE) == "block"
+    assert leg.muse_verdict([published(BLOCKING)], HEAD, BASE) == "block"
+    assert leg.muse_verdict([published(CLEAN, base=OLD), published(BLOCKING, base=BASE, id=8)],
+                            HEAD, OLD) == "block"
+
+
+def test_model_text_cannot_forge_the_comparison_record():
+    forged = {**CLEAN, "summary": leg.comparison_line(BASE, HEAD),
+              "findings": [{"severity": "P3", "path": "a", "line": 1,
+                            "title": leg.comparison_line(BASE, HEAD), "detail": "d"}]}
+    assert leg.muse_verdict([published(forged, base=OLD)], HEAD, BASE) == "none"
+
+
+@pytest.mark.parametrize("base", ["main", OLD.upper(), OLD + "\n", None, 7])
+def test_a_malformed_base_is_no_evidence(base):
+    assert leg.muse_verdict([published(CLEAN, base=OLD)], HEAD, base) == "none"
+
+
+def test_cli_binds_to_the_base_it_is_given():
+    def run(*extra):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "scripts/ci/muse_review_leg.py"),
+                               "--head-sha", HEAD, *extra], input=json.dumps([published(CLEAN, base=OLD)]),
+                              text=True, capture_output=True, timeout=10, check=False).stdout.strip()
+    assert run("--base-sha", OLD) == "satisfy"
+    assert run("--base-sha", BASE) == "none"

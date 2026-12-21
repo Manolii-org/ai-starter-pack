@@ -82,7 +82,8 @@ CODEX_AUTH = re.compile(
     re.IGNORECASE)
 # The PR opt-out from AI review; re-read live before any diff leaves GitHub.
 REVIEW_OPT_OUT = "skip-ai-review"
-COMPARISON_PREFIX = "<!-- muse-pr-review-comparison "
+# The comparison record is defined once, in the leg that reads it.
+comparison_line = leg.comparison_line
 # The Codex CLI's own error diagnostic: `ERROR: ...`, `error: ...` or
 # `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
 CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
@@ -200,11 +201,6 @@ def live_head(pr: dict, repo: str) -> str | None:
     return head.get("sha")
 
 
-def comparison_line(base: str, head: str) -> str:
-    """The rendered record of the exact comparison a Muse review covered."""
-    return f"{COMPARISON_PREFIX}{base}...{head} -->"
-
-
 def comparison_base(pr: dict, admitted: str = "") -> str:
     """The base commit of the comparison under review: the admitted one, else the PR's live base."""
     base = admitted or (pr.get("base") or {}).get("sha")
@@ -225,14 +221,8 @@ def opted_out(pr: dict) -> bool:
 
 
 def already_reviewed(reviews: list, head: str, base: str) -> bool:
-    """A trusted Muse review already covers exactly this base...head comparison.
-
-    Model text is flattened onto lines that start with `>` or `-`, so only a
-    line this worker rendered can carry the comparison record.
-    """
-    line = comparison_line(base, head)
-    return any(leg._is_candidate(review, head)
-               and line in str(review.get("body") or "").splitlines() for review in reviews)
+    """A trusted Muse review already covers exactly this base...head comparison."""
+    return any(leg._is_candidate(review, head) and leg.covers(review["body"], base, head) for review in reviews)
 
 
 def stale_blocking(reviews: list, head: str) -> list[int]:
@@ -550,7 +540,9 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
         _step_output(reviewed="true")
         _retire_stale(repo, number, head, token)
         return 0
-    diff = _api("GET", head_diff_path(repo, pr, head, base), token, accept="application/vnd.github.diff")
+    # Always the recorded base commit, never the moving branch name, so the diff
+    # Muse reviews is exactly the comparison its review will record.
+    diff = _api("GET", head_diff_path(repo, pr, head, compared), token, accept="application/vnd.github.diff")
     if len(diff) > MAX_DIFF_BYTES:
         print(f"::warning::Diff exceeds {MAX_DIFF_BYTES} bytes; Muse review skipped (other reviewers still apply).")
         return 0

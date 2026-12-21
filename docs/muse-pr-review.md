@@ -52,8 +52,9 @@ Codex review.
    skips a diff over 400 KB.
 7. It reads the diff through the API, from the `base...head` comparison of the
    fixed head commit against the admitted base commit (or, without one, the
-   base branch as it stands now), and passes it to `muse exec` as delimited,
-   untrusted data:
+   base commit the PR pointed at when the run started, never the moving branch
+   name), so the diff Muse reviews is exactly the comparison its review
+   records. It passes the diff to `muse exec` as delimited, untrusted data:
    - no tools: `--preset empty` with shell and writes disabled;
    - one model step;
    - the native `--output-schema`;
@@ -254,15 +255,23 @@ The publisher renders every line of model text on a single flattened line, with:
 - code fences broken;
 - mentions defused.
 
-So model output cannot forge the marker, the publication line or the clean line.
+So model output cannot forge the marker, the publication line, the clean line
+or the comparison record.
 
-`muse_review_leg.py --head-sha <sha>` reads the PR reviews JSON on stdin and
-prints one verdict:
+`muse_review_leg.py --head-sha <sha> [--base-sha <sha>]` reads the PR reviews
+JSON on stdin and prints one verdict:
 
 - `block`: a trusted Muse review on the head requests changes or publishes a
-  blocking verdict;
-- `satisfy`: a trusted, well-formed clean review on the head;
+  blocking verdict, whatever base it covered;
+- `satisfy`: a trusted, well-formed clean review on the head and, when
+  `--base-sha` is given, one that records exactly that `base...head`
+  comparison (`<!-- muse-pr-review-comparison BASE...HEAD -->`);
 - `none`: anything else, including malformed input.
+
+Pass the PR's current base commit as `--base-sha` so a PR retargeted after its
+Muse review is not satisfied by a review of the old base. Reviews published
+before the comparison record existed do not satisfy a base-bound consumer (fail
+closed). Without `--base-sha` the leg is head-bound, as before.
 
 A Muse review is its own reviewer. It never uses, imitates or satisfies a Codex
 or CodeRabbit marker, phrase or identity, and their evidence never satisfies it.

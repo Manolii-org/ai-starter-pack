@@ -197,7 +197,17 @@ def test_diff_is_read_from_the_head_commit_comparison(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD])
     run_review(monkeypatch, fake)
     diff_calls = [c[1] for c in fake.calls if "/compare/" in c[1]]
-    assert diff_calls == [f"/repos/{REPO}/compare/main...{HEAD}"]
+    # The recorded base commit, never the moving branch name.
+    assert diff_calls == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
+
+
+def test_reviewed_diff_and_recorded_comparison_are_the_same_commit(monkeypatch):
+    # The branch moves between the PR read and the publish re-read; without an
+    # admitted base the review still covers, and records, the commit it read first.
+    fake = FakeGitHub([HEAD, HEAD], bases=[BASE, OLD])
+    run_review(monkeypatch, fake)
+    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
+    assert worker.comparison_line(BASE, HEAD) in _posts(fake)[0][2]["body"].splitlines()
 
 
 @pytest.mark.parametrize("pr", [{}, {"base": {}}, {"base": {"ref": " "}}, {"base": {"ref": 7}}])
