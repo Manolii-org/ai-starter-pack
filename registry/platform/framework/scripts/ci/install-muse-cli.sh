@@ -38,11 +38,11 @@ fi
 bash -n "$launcher_tmp"
 install -m 0755 "$launcher_tmp" "$MUSE_INSTALL_DIR/muse"
 rm -f "$launcher_tmp"
-MUSE_LAUNCHER_INSTALL=1 "$MUSE_INSTALL_DIR/muse"
+MUSE_LAUNCHER_INSTALL=1 timeout 300 "$MUSE_INSTALL_DIR/muse"
 {
   echo "MUSE_INSTALL_DIR=$MUSE_INSTALL_DIR"
   echo "MUSE_NO_MODIFY_PATH=1"
   echo "MUSE_NO_AUTO_UPDATE=1"
 } >> "$GITHUB_ENV"
 echo "$MUSE_INSTALL_DIR" >> "$GITHUB_PATH"
-"$MUSE_INSTALL_DIR/muse" --version
+timeout 30 "$MUSE_INSTALL_DIR/muse" --version

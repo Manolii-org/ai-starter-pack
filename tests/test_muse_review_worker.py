@@ -343,7 +343,7 @@ def test_installer_fails_closed_on_an_unreviewed_launcher(tmp_path):
     env = {"PATH": f"{fake}:/usr/bin:/bin", "RUNNER_TEMP": str(runner),
            "GITHUB_ENV": str(tmp_path / "env"), "GITHUB_PATH": str(tmp_path / "path")}
     result = subprocess.run(["bash", str(ROOT / "scripts/ci/install-muse-cli.sh")], env=env,
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, check=False, timeout=60)
     assert result.returncode != 0
     assert "Muse launcher changed upstream" in result.stderr
     assert not marker.exists() and not (runner / "muse-bin/muse").exists()

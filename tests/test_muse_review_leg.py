@@ -97,6 +97,14 @@ def test_a_veto_survives_a_conflicting_copy_of_the_same_review(order):
     assert leg.muse_verdict(pair[::-1] if order else pair, HEAD) == "block"
 
 
+def test_a_dismissed_veto_no_longer_blocks_and_never_passes():
+    assert leg.muse_verdict([published(BLOCKING, state="DISMISSED")], HEAD) == "none"
+    assert leg.muse_verdict([published(CLEAN, state="DISMISSED")], HEAD) == "none"
+    # An active veto beside a dismissed one still blocks.
+    assert leg.muse_verdict([published(BLOCKING, state="DISMISSED"),
+                             {**published(BLOCKING, state="CHANGES_REQUESTED"), "id": 8}], HEAD) == "block"
+
+
 def test_a_veto_with_a_malformed_id_still_blocks():
     assert leg.muse_verdict([published(CLEAN), {**published(CLEAN, state="CHANGES_REQUESTED"), "id": "7"}],
                             HEAD) == "block"

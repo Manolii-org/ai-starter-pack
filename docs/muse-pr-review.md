@@ -36,11 +36,13 @@ Codex review.
    The Muse key is only in that job, never next to the Codex credentials.
 5. The fallback re-reads the PR and proceeds only while it is an open,
    non-draft, same-repository PR whose live head is still the handed-off head.
-6. It skips a head that already has a Muse review, so each head gets at most one
-   paid run. It also skips a diff over 400 KB.
-7. It reads the head commit's diff through the API, from the immutable
-   `base...head` comparison, and passes it to `muse exec` as delimited,
-   untrusted data:
+6. It skips a head that already has a published Muse review, including one a
+   maintainer has dismissed. That check only sees published reviews: if Muse
+   runs but publishing fails, a retry runs (and pays for) the model again. It
+   also skips a diff over 400 KB.
+7. It reads the diff through the API, from the `base...head` comparison of the
+   fixed head commit against the base branch as it stands now, and passes it to
+   `muse exec` as delimited, untrusted data:
    - no tools: `--preset empty` with shell and writes disabled;
    - one model step;
    - the native `--output-schema`;

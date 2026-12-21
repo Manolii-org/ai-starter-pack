@@ -13,7 +13,7 @@ This module turns the PR's reviews into a verdict for one exact head SHA:
 
   block    — a trusted Muse review on the head requests changes or publishes a
              blocking verdict (a veto; always honoured, even beside malformed
-             evidence)
+             evidence, until a maintainer dismisses that review)
   satisfy  — a trusted, well-formed clean Muse review on the head
   none     — no usable Muse evidence; the gate keeps its other legs
 
@@ -115,6 +115,8 @@ def _candidates(reviews: list, head_sha: str) -> tuple[list, bool]:
 
 
 def _blocks(review: dict) -> bool:
+    if review.get("state") == "DISMISSED":
+        return False  # A maintainer's dismissal lifts the veto; it never becomes a pass.
     data = publication(review["body"])
     return review.get("state") == "CHANGES_REQUESTED" or bool(data and data["verdict"] == "blocking")
 
