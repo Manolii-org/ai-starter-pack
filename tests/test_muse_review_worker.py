@@ -359,6 +359,36 @@ def test_installer_fails_closed_on_an_unpinned_binary(tmp_path):
     assert not (tmp_path / "env").exists()
 
 
+def test_installer_version_probe_is_isolated_from_later_steps(tmp_path):
+    # Run the installer's real version probe (everything from its marker on)
+    # against a stand-in binary that records the environment it was given.
+    import subprocess
+    text = (ROOT / "scripts/ci/install-muse-cli.sh").read_text()
+    probe = text[text.index("# Version probe"):]
+    runner = tmp_path / "runner"
+    (runner / "muse-bin").mkdir(parents=True)
+    (runner / "muse-home").mkdir()
+    seen = tmp_path / "seen.json"
+    muse = runner / "muse-bin" / "muse"
+    muse.write_text("#!/usr/bin/env python3\nimport json, os\n"
+                    f"json.dump(dict(os.environ), open({str(seen)!r}, 'w'))\n"
+                    "open(os.path.join(os.environ['HOME'], 'state'), 'w').write('x')\nprint('muse 1.4.9')\n")
+    muse.chmod(0o755)
+    env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": str(runner), "HOME": str(runner / "muse-home"),
+           "MUSE_INSTALL_DIR": str(runner / "muse-bin"), "GITHUB_ENV": str(tmp_path / "env"),
+           "GITHUB_OUTPUT": str(tmp_path / "out"), "GITHUB_PATH": str(tmp_path / "path"),
+           "GH_TOKEN": "must-not-reach-the-probe"}
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", probe], env=env,
+                            capture_output=True, text=True, check=False, timeout=60)
+    assert result.returncode == 0, result.stderr
+    given = json.loads(seen.read_text())
+    assert not {"GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GH_TOKEN", "RUNNER_TEMP"} & set(given)
+    assert given["HOME"] == str(runner / "muse-probe-home") and given["MUSE_NO_AUTO_UPDATE"] == "1"
+    # The probe's state is thrown away; the run's home is untouched.
+    assert not (runner / "muse-probe-home").exists()
+    assert not any((runner / "muse-home").iterdir())
+
+
 @pytest.mark.parametrize("copy", ["plugin/manolii-framework", "registry/platform/framework"])
 def test_installer_copies_are_identical(copy):
     for rel in ("scripts/ci/install-muse-cli.sh", "scripts/muse-subscription.py"):
