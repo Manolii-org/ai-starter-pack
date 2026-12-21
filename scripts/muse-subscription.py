@@ -176,6 +176,18 @@ def check_model(model: str, allowed) -> None:
         raise SetupBlocked(f"only {', '.join(sorted(allowed))} (Standard) are authorized")
 
 
+def read_profile_json(path: Path):
+    """Decode a size-capped profile file; every decode failure is a ValueError."""
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_PROFILE_BYTES + 1)
+    if len(raw) > MAX_PROFILE_BYTES:
+        raise ValueError("tier profile file is too large")
+    try:
+        return json.loads(raw)
+    except RecursionError as exc:  # The byte cap does not bound nesting depth.
+        raise ValueError("tier profile file is nested too deeply") from exc
+
+
 def load_tier_profiles(path: Path) -> dict:
     """Read caller-owned tier profiles; the executor ships none of its own.
 
@@ -185,11 +197,7 @@ def load_tier_profiles(path: Path) -> dict:
     ``allowed_models`` widens the model allow-list beyond the models named in
     the file. Contributor and malformed model ids are always refused.
     """
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_PROFILE_BYTES + 1)
-    if len(raw) > MAX_PROFILE_BYTES:
-        raise ValueError("tier profile file is too large")
-    data = json.loads(raw)
+    data = read_profile_json(path)
     if not isinstance(data, dict):
         raise ValueError("tier profile file must be a JSON object")
     unknown = set(data) - {"model", "profiles_by_tier", "allowed_models"}
@@ -313,20 +321,10 @@ def usage_from_events(path: Path) -> dict | None:
 
     Absence is unavailable telemetry, never a zero-usage observation.
     """
-    latest, remaining = None, MAX_USAGE_STREAM_BYTES
+    latest = None
     try:
         with path.open("rb") as stream:
-            while remaining > 0:
-                line = stream.readline(min(MAX_USAGE_LINE_BYTES + 1, remaining))
-                if not line:
-                    break
-                remaining -= len(line)
-                if len(line) > MAX_USAGE_LINE_BYTES:
-                    # Never parse a fragment of an oversized event as a record.
-                    while line and not line.endswith(b"\n") and remaining > 0:
-                        line = stream.readline(min(MAX_USAGE_LINE_BYTES + 1, remaining))
-                        remaining -= len(line)
-                    continue
+            for line in bounded_records(stream):
                 try:
                     event = json.loads(line)
                 except (ValueError, UnicodeDecodeError, RecursionError):
@@ -339,6 +337,34 @@ def usage_from_events(path: Path) -> dict | None:
     except OSError:
         return None
     return latest
+
+
+def bounded_records(stream):
+    """Yield whole event lines within the usage stream budget; never a fragment.
+
+    An oversized line is skipped to its end, and a line the budget cuts before
+    its newline ends the scan unless the stream ends there too.
+    """
+    remaining = MAX_USAGE_STREAM_BYTES
+    while remaining > 0:
+        line = stream.readline(min(MAX_USAGE_LINE_BYTES + 1, remaining))
+        if not line:
+            return
+        remaining -= len(line)
+        if remaining == 0 and not line.endswith(b"\n") and stream.read(1) != b"":
+            return
+        if len(line) <= MAX_USAGE_LINE_BYTES:
+            yield line
+        else:
+            remaining = skip_line_rest(stream, line, remaining)
+
+
+def skip_line_rest(stream, line: bytes, remaining: int) -> int:
+    """Consume the rest of an oversized line within the budget; return what is left."""
+    while line and not line.endswith(b"\n") and remaining > 0:
+        line = stream.readline(min(MAX_USAGE_LINE_BYTES + 1, remaining))
+        remaining -= len(line)
+    return remaining
 
 
 def read_tail(path: Path, limit: int = MAX_STDERR_SCAN_BYTES) -> str:
@@ -393,15 +419,13 @@ def master_contract_fields(receipt: dict, *, stopped: str | None, trace: Path, e
     table in docs/muse-subscription.md.
     """
     provider_code = receipt["exit_code"]
-    code = provider_code or (0 if receipt["status"] == "completed" else 2)
-    receipt["exit_code"] = code
     if stopped:
         receipt["stop_reason"] = stopped
         receipt["status"] = "failed"
-    # Only a nonzero exit from the provider itself can mean blocked_quota; the
-    # normalized fallback code (2) for a zero exit without a terminal stays failed.
-    quota = (stopped not in ("timed_out", "startup_failed") and bool(provider_code)
-             and quota_exhausted(read_tail(errors)))
+    # Only the provider's own nonzero exit can mean blocked_quota. A timeout, a
+    # failed start or a cancellation keeps its stop reason, and the normalized
+    # fallback code (2) for a zero exit without a terminal stays failed.
+    quota = stopped is None and bool(provider_code) and quota_exhausted(read_tail(errors))
     if quota:
         receipt["status"] = "blocked_quota"
     if receipt["status"] != "completed":
@@ -409,9 +433,21 @@ def master_contract_fields(receipt: dict, *, stopped: str | None, trace: Path, e
     usage = usage_from_events(trace)
     if usage is not None:
         receipt.update(provider_usage=usage, subscription_plan=usage["tier"], subscription_usage_available=True)
-    if receipt["status"] == "completed":
+    code = master_exit_code(receipt["status"], stopped, provider_code)
+    if provider_code is not None and provider_code < 0:
+        receipt["provider_signal"] = -provider_code
+    # The receipt records the exit code the process actually returns.
+    receipt["exit_code"] = code
+    return code
+
+
+def master_exit_code(status: str, stopped: str | None, provider_code: int | None) -> int:
+    """Process exit code under the master contract; a signal death (negative) exits 2."""
+    if status == "completed":
         return 0
-    return {"timed_out": 124, "startup_failed": 127}.get(stopped) or (code if code > 0 else 2)
+    if stopped in ("timed_out", "startup_failed"):
+        return {"timed_out": 124, "startup_failed": 127}[stopped]
+    return provider_code if provider_code and provider_code > 0 else 2
 
 
 def reusable_result(output: Path, identity: dict) -> dict | None:
@@ -581,21 +617,41 @@ def run(args, env: dict[str, str]) -> int:
 def blocked_auth(args, reason: str) -> int:
     """Master-contract report for a refused setup: a ``blocked_auth`` receipt.
 
-    A dry run only prints it. A real run saves it unless this operation
-    directory already holds a receipt, which is never overwritten.
+    A dry run only prints it. A real run saves it only in an operation
+    directory it creates itself, claimed exclusively as a run claims its own, so
+    it never writes beside or over another invocation's receipt. When it is not
+    saved, the printed report says so with ``receipt_saved: false``.
     """
     receipt = {"version": 1, "operation_id": args.operation_id, "runtime_provider": "muse_code",
                "transport": "native_cli", "billing_mode": "subscription", "allow_usage_priced_api": False,
                "started_at": datetime.now(UTC).isoformat(), "status": "blocked_auth", "auth_check": reason,
                "model": getattr(args, "model", None) or MODEL, "reasoning_effort": args.reasoning_effort,
                "subscription_plan": None, "subscription_usage_available": False}
-    output = args.output_dir.resolve()
-    if not args.dry_run and not (output / "receipt.json").exists():
-        output.mkdir(parents=True, exist_ok=True)
-        output.chmod(0o700)
-        protected_write(output / "receipt.json", json.dumps(receipt, indent=2) + "\n")
-    print(json.dumps(receipt))
+    report = receipt
+    if not args.dry_run:
+        problem = save_refusal(args.output_dir.resolve(), receipt)
+        if problem:
+            report = {**receipt, "receipt_saved": False, "receipt_error": problem}
+    print(json.dumps(report))
     return 2
+
+
+def save_refusal(output: Path, receipt: dict) -> str | None:
+    """Save a refusal receipt in a newly claimed directory; return why it was not saved."""
+    try:
+        output.mkdir(parents=True, mode=0o700)
+    except FileExistsError:
+        return "operation directory already exists; refusal receipt not saved"
+    except OSError as exc:
+        return f"refusal receipt not saved: {exc.strerror or type(exc).__name__}"
+    try:
+        output.chmod(0o700)
+        fd = os.open(output / "receipt.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(receipt, indent=2) + "\n")
+    except OSError as exc:
+        return f"refusal receipt not saved: {exc.strerror or type(exc).__name__}"
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:

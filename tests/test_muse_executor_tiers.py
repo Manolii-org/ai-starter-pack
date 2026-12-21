@@ -102,6 +102,19 @@ def test_oversized_profile_file_is_refused(tmp_path):
         muse.load_tier_profiles(path)
 
 
+def test_deeply_nested_profile_file_is_a_usage_error(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "nested.json"
+    # The decoder's depth limit varies by Python version (~1,500 on 3.9, ~20,000 on 3.13).
+    path.write_text('{"allowed_models":' + "[" * 30000 + "0" + "]" * 30000 + "}")
+    assert path.stat().st_size < muse.MAX_PROFILE_BYTES  # small, but too deep for the decoder
+    with pytest.raises(ValueError, match="nested too deeply"):
+        muse.load_tier_profiles(path)
+    monkeypatch.setattr(os, "environ", support.fake_cli(tmp_path, "success.jsonl"))
+    with pytest.raises(SystemExit) as exited:
+        muse.main(cli_args(tmp_path, "--task-tier", "light", "--tier-profiles", str(path)))
+    assert exited.value.code == 2 and "nested too deeply" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("tier", "model", "effort"), [
     ("light", "muse-test-a-1.0", "medium"), ("standard", "muse-test-a-1.0", "high"),
     ("heavy", "muse-test-b-1.0", "xhigh")])
@@ -257,6 +270,13 @@ def test_completed_probe_is_not_reused_for_another_schema_or_a_plain_run(tmp_pat
         muse.run(*_parsed(tmp_path, monkeypatch))
 
 
+def test_completed_probe_is_not_reused_for_a_read_only_run(tmp_path, monkeypatch):
+    # A probe implies --read-only, so here `probe` is the only identity field that differs.
+    assert main(tmp_path, monkeypatch, "--probe", fixture="probe_served.jsonl") == 0
+    with pytest.raises(ValueError, match="reconciliation"):
+        muse.run(*_parsed(tmp_path, monkeypatch, "--read-only"))
+
+
 def test_completed_plain_run_is_not_reused_for_a_probe(tmp_path, monkeypatch):
     assert main(tmp_path, monkeypatch) == 0
     with pytest.raises(ValueError, match="reconciliation"):
@@ -338,6 +358,8 @@ def test_provider_killed_by_a_signal_is_a_positive_failure_code(tmp_path, monkey
     code = muse.main(cli_args(tmp_path, "--status-contract", "master"))
     saved = receipt(tmp_path)
     assert code == 2 and saved["status"] == "failed" and saved["stop_reason"] == "interrupted"
+    # The receipt records the exit code the process returns, and keeps the signal.
+    assert (saved["exit_code"], saved["provider_signal"]) == (2, 15)
 
 
 def test_usage_frames_populate_provider_usage_only_under_the_master_contract(tmp_path, monkeypatch):
@@ -476,3 +498,88 @@ def test_this_module_is_executable_as_a_script_with_help():
     done = subprocess.run([sys.executable, str(support.SCRIPT), "--help"], capture_output=True, text=True, check=False,
         timeout=60)
     assert done.returncode == 0 and "--task-tier" in done.stdout and "--status-contract" in done.stdout
+
+
+# --- review round 4 regressions ------------------------------------------------
+
+def test_usage_record_cut_by_the_stream_budget_is_not_parsed(tmp_path, monkeypatch):
+    first = _usage_frame(1000, 10) + "\n"
+    cut = _usage_frame(9000, 99)
+    path = tmp_path / "usage.jsonl"
+    # The budget ends just after the newer frame's closing brace plus whitespace, so
+    # the prefix alone would decode as a valid usage frame.
+    path.write_text(first + cut + "  trailing-bytes-the-budget-never-reaches\n")
+    monkeypatch.setattr(muse, "MAX_USAGE_STREAM_BYTES", len(first) + len(cut) + 2)
+    usage = muse.usage_from_events(path)
+    assert usage["observedAtMs"] == 1000
+
+
+def test_complete_final_record_without_a_newline_is_still_read(tmp_path, monkeypatch):
+    last = _usage_frame(2000, 20)
+    path = tmp_path / "usage.jsonl"
+    path.write_text(_usage_frame(1000, 10) + "\n" + last)
+    monkeypatch.setattr(muse, "MAX_USAGE_STREAM_BYTES", path.stat().st_size)
+    assert muse.usage_from_events(path)["observedAtMs"] == 2000
+
+
+@pytest.mark.parametrize("receipt_text", [None, '{"status": "completed"}'])
+def test_refusal_never_writes_into_a_directory_another_invocation_claimed(tmp_path, receipt_text):
+    # run() refuses an existing directory before setup checks, so this guards the
+    # window where another invocation claims the directory after that check.
+    output = tmp_path / "artifacts"
+    output.mkdir()
+    if receipt_text is not None:
+        (output / "receipt.json").write_text(receipt_text)
+    problem = muse.save_refusal(output, {"status": "blocked_auth"})
+    assert problem == "operation directory already exists; refusal receipt not saved"
+    if receipt_text is None:
+        assert not (output / "receipt.json").exists()
+    else:
+        assert (output / "receipt.json").read_text() == receipt_text
+
+
+def test_blocked_auth_reports_an_unsaved_receipt(tmp_path, monkeypatch, capsys):
+    env = support.fake_cli(tmp_path, "success.jsonl")
+    env.pop("MUSE_CODE_SUBSCRIPTION_KEY")
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(muse, "save_refusal", lambda output, receipt: "refusal receipt not saved: Read-only file system")
+    assert muse.main(cli_args(tmp_path, "--status-contract", "master")) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "blocked_auth" and report["receipt_saved"] is False
+    assert report["receipt_error"] == "refusal receipt not saved: Read-only file system"
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="POSIX permissions; root ignores them")
+def test_blocked_auth_reports_a_receipt_it_cannot_save(tmp_path, monkeypatch, capsys):
+    env = support.fake_cli(tmp_path, "success.jsonl")
+    env.pop("MUSE_CODE_SUBSCRIPTION_KEY")
+    monkeypatch.setattr(os, "environ", env)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        args = cli_args(tmp_path, "--status-contract", "master")
+        args[args.index("--output-dir") + 1] = str(locked / "artifacts")
+        assert muse.main(args) == 2
+    finally:
+        locked.chmod(0o700)
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "blocked_auth" and report["receipt_saved"] is False
+    assert report["receipt_error"].startswith("refusal receipt not saved")
+
+
+def test_save_refusal_reports_an_unwritable_location_without_raising(tmp_path, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(Path, "mkdir", refuse)
+    problem = muse.save_refusal(tmp_path / "artifacts", {"status": "blocked_auth"})
+    assert problem == "refusal receipt not saved: Permission denied"
+
+
+def test_cancellation_is_never_reported_as_blocked_quota(tmp_path):
+    trace, errors = tmp_path / "events.jsonl", tmp_path / "stderr.txt"
+    trace.write_text("")
+    errors.write_text((FIXTURES / "quota_exhausted.stderr.txt").read_text())
+    saved = {"status": "interrupted", "exit_code": 143}
+    code = muse.master_contract_fields(saved, stopped="interrupted", trace=trace, errors=errors)
+    assert (code, saved["status"], saved["stop_reason"], saved["exit_code"]) == (143, "failed", "interrupted", 143)

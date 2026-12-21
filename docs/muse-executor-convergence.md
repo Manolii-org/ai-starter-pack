@@ -59,21 +59,41 @@ The fixtures are built from the documented envelope, not captured from a live CL
 
    Two invocation paths, since `--task-tier` and `--model` are mutually exclusive:
 
-   - **Tier path** — when the caller did not request a specific model: pass
-     `--task-tier T --tier-profiles FILE --status-contract master`
-     (`--read-only` becomes `--probe`; `--output-schema` passes through).
-   - **Override path** — when the caller requests a specific model: pass
-     `--model M` with `--reasoning-effort E` (omit `--task-tier`, which would
-     collide with `--model` in the parser's mutually exclusive group). Include
-     `--tier-profiles` only when the model is not the standard model and the
-     adapter needs the file's allow-list to authorize it. `--output-schema`
-     passes through; `--read-only` still becomes `--probe` when the request is
-     a probe.
+   Both paths pass `--status-contract master`; without it the Pack reports its own
+   statuses and exit codes (`blocked` with no receipt, `failed` instead of
+   `blocked_quota`, no `provider_usage`).
 
-   The adapter keeps its own CLI so no workflow changes.
+   - **Tier path** — when the caller did not request a specific model: pass
+     `--task-tier T --tier-profiles FILE --status-contract master`.
+   - **Override path** — when the caller requests a specific model: pass
+     `--model M --reasoning-effort E --status-contract master` (omit `--task-tier`,
+     which would collide with `--model` in the parser's mutually exclusive group).
+     Include `--tier-profiles` only when the model is not the standard model and
+     the adapter needs the file's allow-list to authorize it.
+
+   On both paths `--read-only` becomes `--probe`. `--output-schema` passes through
+   only with `--probe`, because the Pack rejects a schema on any other run. Master's
+   worker already accepts a schema only with `--read-only`, so every schema it
+   accepts today reaches the Pack on a probe. The adapter keeps its own CLI so no
+   workflow changes.
 3. Vendor or pin the Pack script (SHA-pinned like other Pack components) and its fixtures;
-   run `muse-executor-parity.py --require-master` in master CI.
-4. Check receipt consumers: the canary asserts `served_model`, `billing_mode`,
-   `runtime_provider` and `allow_usage_priced_api`, all preserved; `task_tier` is new.
-5. Delete the duplicated parser, probe and usage code from master once parity is green;
-   keep `scripts/tests/test_muse_subscription_key.py` for the adapter.
+   run `muse-executor-parity.py --require-master` in master CI **before** cutover.
+   Parity imports the worker's own parser, probe and usage helpers, so it can only
+   run while they exist: it compares parsing and tier outcomes, not the adapter.
+4. Check the adapter's externally visible results separately. Its tests assert
+   statuses, exit codes and receipt fields against the recorded fixtures in
+   `tests/fixtures/muse/expected.json`, which outlive the worker. The canary asserts
+   `served_model`, `billing_mode`, `runtime_provider` and `allow_usage_priced_api`,
+   all preserved; `task_tier` is new.
+5. Delete the duplicated parser, probe and usage code from master once parity is green
+   and the adapter tests pass. At the same time, retire the parity job, or point it
+   at the recorded fixtures. Keep `scripts/tests/test_muse_subscription_key.py` for
+   the adapter.
+
+## Rollback
+
+An older executor does not know the probe, schema, tier or status-contract
+markers in a receipt. It could reuse an opt-in run's directory as an ordinary
+result. Before rolling back to a release without them, delete (or move aside)
+every output directory written with `--probe`, `--output-schema`, `--task-tier`
+or `--status-contract master`. Use new operation IDs for any re-run.
