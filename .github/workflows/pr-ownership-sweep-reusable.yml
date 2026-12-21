@@ -1,0 +1,73 @@
+name: PR Ownership Sweep (Reusable)
+
+# Label-only sweep of agent PRs keyed on the `follow-through-owner:v1`
+# declaration. The caller owns `on:` (typically a schedule plus
+# workflow_dispatch). Report mode is the default; labels change only when the
+# caller passes apply: true. Never closes, comments on or re-owns a PR.
+
+on:
+  workflow_call:
+    inputs:
+      pack_ref:
+        type: string
+        required: true
+        description: Full release commit SHA matching the uses pin.
+      branch_prefixes:
+        type: string
+        default: 'claude/,codex/,cursor/,devin/,managed/,muse/'
+        description: Comma-separated agent branch prefixes in scope.
+      owner_hours:
+        type: number
+        default: 4
+        description: Hours a ready agent PR may lack an owner declaration before needs-owner.
+      park_days:
+        type: number
+        default: 7
+        description: Idle days before a draft agent PR is labelled parked.
+      close_days:
+        type: number
+        default: 30
+        description: Idle days before a parked draft is listed as a close candidate (never closed).
+      apply:
+        type: boolean
+        default: false
+        description: Apply label changes. False keeps the sweep report-only.
+      runs_on:
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: PR ownership sweep
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Hydrate sweep from the pinned pack
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: Manolii-org/ai-starter-pack
+          ref: ${{ inputs.pack_ref }}
+          path: .pr-ownership-pack
+          sparse-checkout: scripts/ci/pr_ownership_sweep.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Sweep agent PR ownership
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIXES: ${{ inputs.branch_prefixes }}
+          OWNER_HOURS: ${{ inputs.owner_hours }}
+          PARK_DAYS: ${{ inputs.park_days }}
+          CLOSE_DAYS: ${{ inputs.close_days }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          args=(--prefixes "$PREFIXES" --owner-hours "$OWNER_HOURS" --park-days "$PARK_DAYS" --close-days "$CLOSE_DAYS")
+          if [ "$APPLY" = "true" ]; then args+=(--apply); fi
+          python3 -I .pr-ownership-pack/scripts/ci/pr_ownership_sweep.py "${args[@]}"

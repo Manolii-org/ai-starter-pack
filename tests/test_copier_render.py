@@ -293,22 +293,22 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
     ("flags", "expected"),
     [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 46, "Docs": 45}),
+              "Scripts": 71, "Husky": 3, "CI": 48, "Docs": 46}),
         ({flag: "true" for flag in FEATURE_FLAGS},
          {"Hooks": 5, "Commands": 54, "Skills": 50, "Agents": 28,
-              "Scripts": 70, "Husky": 3, "CI": 46, "Docs": 47}),
+              "Scripts": 71, "Husky": 3, "CI": 48, "Docs": 48}),
         ({"cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 45, "Docs": 45}),
+              "Scripts": 71, "Husky": 3, "CI": 47, "Docs": 46}),
         ({"codex_review": "false"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 40, "Docs": 45}),
+              "Scripts": 71, "Husky": 3, "CI": 41, "Docs": 46}),
         ({"isolation_profile": "strict"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 67, "Husky": 3, "CI": 36, "Docs": 45}),
+              "Scripts": 68, "Husky": 3, "CI": 37, "Docs": 46}),
         ({"isolation_profile": "strict", "cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 67, "Husky": 3, "CI": 36, "Docs": 45}),
+              "Scripts": 68, "Husky": 3, "CI": 37, "Docs": 46}),
     ],
 )
 def test_rendered_readme_counts_match_rendered_tree(flags, expected):
@@ -1077,6 +1077,7 @@ STRICT_EXCLUDED = {
     ".github/workflows/codex-review-recovery.yml",
     ".github/workflows/codex-automation-request.yml",
     ".github/workflows/codex-automation-worker.yml",
+    ".github/workflows/codex-review-requeue.yml",
     "scripts/ci/codex-automation-worker.json",
     "scripts/ci/codex-automation-runtime/Dockerfile",
     ".github/workflows/setup-env-secret.yml",
@@ -1188,7 +1189,8 @@ def test_strict_readme_does_not_point_at_unrendered_proxy_assets(strict_render, 
 
 def test_standard_keeps_codex_review_unless_opted_out(default_render, tmp_path):
     codex = {".github/workflows/codex-pr-review.yml", ".github/workflows/codex-security-diff-scan.yml",
-             ".github/workflows/codex-review-worker.yml", ".github/workflows/codex-review-recovery.yml"}
+             ".github/workflows/codex-review-worker.yml", ".github/workflows/codex-review-recovery.yml",
+             ".github/workflows/codex-review-requeue.yml"}
     codex.add("tests/test_codex_review_workflows.py")
     codex.add("tests/test_codex_automation_request.py")
     # The subscription automation producer/controller depend on the review runtime.
