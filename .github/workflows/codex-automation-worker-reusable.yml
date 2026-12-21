@@ -10,6 +10,23 @@ name: Codex Automation Worker (reusable)
 # and agent definitions come from the pinned pack commit, not the consumer.
 on:
   workflow_call:
+    outputs:
+      # Muse Code hand-off. Set only when this head's review ended blocked_quota
+      # because the Codex subscription is low; the caller then runs
+      # muse-fallback-review-reusable.yml at the same pinned pack commit with
+      # codex_unavailable: true (docs/muse-pr-review.md).
+      muse_fallback:
+        description: "'true' when Codex was out of capacity for this head and Muse may stand in"
+        value: ${{ jobs.execute.outputs.muse_fallback }}
+      muse_pr_number:
+        description: Pull request number for the Muse fallback
+        value: ${{ jobs.execute.outputs.muse_pr_number }}
+      muse_head_sha:
+        description: Head commit for the Muse fallback
+        value: ${{ jobs.execute.outputs.muse_head_sha }}
+      muse_base_sha:
+        description: Base commit Codex admitted; pass as base_sha so Muse reviews the same comparison
+        value: ${{ jobs.execute.outputs.muse_base_sha }}
     inputs:
       pack_sha:
         description: "Full commit SHA of the pack release this caller pins (same as the uses: ref)"
@@ -66,6 +83,10 @@ jobs:
       pr_number: ${{ steps.worker.outputs.pr_number }}
       expected_head: ${{ steps.worker.outputs.expected_head }}
       head_ref: ${{ steps.worker.outputs.head_ref }}
+      muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
+      muse_pr_number: ${{ steps.worker.outputs.muse_pr_number }}
+      muse_head_sha: ${{ steps.worker.outputs.muse_head_sha }}
+      muse_base_sha: ${{ steps.worker.outputs.muse_base_sha }}
     steps:
       - name: Validate pinned pack revision
         env:

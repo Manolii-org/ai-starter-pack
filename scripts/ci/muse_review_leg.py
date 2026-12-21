@@ -30,6 +30,15 @@ publisher (never by the model), not prose alone:
 and, for a clean verdict, a line that OPENS with CLEAN_PHRASE (model text is
 rendered on single list lines, so it cannot supply that line).
 
+Each review also records the comparison it covered:
+
+  <!-- muse-pr-review-comparison <base sha>...<head sha> -->
+
+A consumer that passes the PR's current base commit (`--base-sha`) accepts a
+clean review only when it records that exact comparison, so a PR retargeted
+after the review is not satisfied by a review of the old base. A veto blocks
+whatever base it covered. Without `--base-sha` the leg is head-bound, as before.
+
 Reads the PR reviews JSON array (`GET /pulls/{n}/reviews`) on stdin and prints
 exactly one verdict. Malformed input -> `none`. Exit 0 always.
 """
@@ -42,6 +51,7 @@ import sys
 
 MARKER = "<!-- muse-pr-review:v1 -->"
 PUBLICATION_PREFIX = "<!-- muse-pr-review-publication-v1 "
+COMPARISON_PREFIX = "<!-- muse-pr-review-comparison "
 CLEAN_PHRASE = "Muse Code found no blocking issues on this commit."
 AUTHOR = "github-actions[bot]"
 AUTHOR_ID = 41898282
@@ -78,6 +88,20 @@ def publication(body: str) -> dict | None:
     if not isinstance(data, dict) or set(data) != _PUBLICATION_KEYS or not _valid_fields(data):
         return None
     return data
+
+
+def comparison_line(base: str, head: str) -> str:
+    """The publisher-rendered record of the exact comparison a Muse review covered."""
+    return f"{COMPARISON_PREFIX}{base}...{head} -->"
+
+
+def covers(body: str, base: str, head: str) -> bool:
+    """True when the body records exactly this base...head comparison on a line of its own.
+
+    Model text is flattened onto lines that start with `>` or `-`, so only a
+    line the publisher rendered can carry the record.
+    """
+    return isinstance(body, str) and comparison_line(base, head) in body.splitlines()
 
 
 def _has_clean_line(body: str) -> bool:
@@ -121,33 +145,45 @@ def _blocks(review: dict) -> bool:
     return review.get("state") == "CHANGES_REQUESTED" or bool(data and data["verdict"] == "blocking")
 
 
-def _clean(review: dict, head_sha: str) -> bool:
+def _clean(review: dict, head_sha: str, base_sha: str) -> bool:
     data = publication(review["body"])
     return bool(review.get("state") in ("COMMENTED", "APPROVED") and data and data["head"] == head_sha
-                and data["verdict"] == "clean" and _has_clean_line(review["body"]))
+                and data["verdict"] == "clean" and _has_clean_line(review["body"])
+                and (not base_sha or covers(review["body"], base_sha, head_sha)))
 
 
-def muse_verdict(reviews, head_sha: str) -> str:
-    """Classify the PR's reviews for one exact head; see the module docstring."""
-    if not isinstance(reviews, list) or not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+def _is_sha(value) -> bool:
+    return isinstance(value, str) and bool(_SHA.fullmatch(value))
+
+
+def _valid_request(reviews, head_sha, base_sha) -> bool:
+    """A reviews list, a head commit, and either no base or a base commit."""
+    return isinstance(reviews, list) and _is_sha(head_sha) and (base_sha == "" or _is_sha(base_sha))
+
+
+def muse_verdict(reviews, head_sha: str, base_sha: str = "") -> str:
+    """Classify the PR's reviews for one exact head (and, if given, base); see the module docstring."""
+    if not _valid_request(reviews, head_sha, base_sha):
         return "none"
     candidates, ambiguous = _candidates(reviews, head_sha)
     if any(_blocks(review) for review in candidates):
-        return "block"  # A veto wins over any clean review and over malformed peers.
+        return "block"  # A veto wins over any clean review, any base, and malformed peers.
     if ambiguous:
         return "none"
-    return "satisfy" if any(_clean(review, head_sha) for review in candidates) else "none"
+    return "satisfy" if any(_clean(review, head_sha, base_sha) for review in candidates) else "none"
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--head-sha", required=True)
+    parser.add_argument("--base-sha", default="",
+                        help="the PR's current base commit; binds a clean review to that comparison")
     args = parser.parse_args(argv)
     try:
         reviews = json.load(sys.stdin)
     except (ValueError, RecursionError):
         reviews = None
-    print(muse_verdict(reviews, args.head_sha))
+    print(muse_verdict(reviews, args.head_sha, args.base_sha))
     return 0
 
 
