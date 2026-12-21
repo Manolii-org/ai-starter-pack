@@ -316,20 +316,28 @@ def _installer_code():
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
-def test_installer_runs_only_the_pinned_launcher_and_never_auto_updates():
+def test_installer_runs_only_the_pinned_release_binary_and_never_auto_updates():
     import re
     code = _installer_code()
-    assert re.search(r'^MUSE_LAUNCHER_SHA256="[0-9a-f]{64}"$', code, re.MULTILINE)
-    assert 'MUSE_LAUNCHER_URL="https://api.meta.ai/muse-launcher.sh"' in code
-    # Meta's install.sh would run whatever launcher the server returns.
-    assert "install.sh" not in code
+    assert re.search(r'^MUSE_VERSION="\d+\.\d+\.\d+-R\d+\.\d+"$', code, re.MULTILINE)
+    digests = re.findall(r'muse_sha256="([0-9a-f]{64})"', code)
+    assert len(digests) == 2 and len(set(digests)) == 2  # one reviewed digest per architecture
+    # No installer or launcher script is fetched or run.
+    assert "install.sh" not in code and "launcher" not in code and "bash -n" not in code
     # The checksum gate sits between the download and the first execution.
-    assert code.index("curl ") < code.index('!= "$MUSE_LAUNCHER_SHA256"') < code.index("MUSE_LAUNCHER_INSTALL=1")
+    assert code.index("curl ") < code.index('!= "$muse_sha256"') < code.index('install -m 0755')
+    assert code.index('install -m 0755') < code.index('"$MUSE_INSTALL_DIR/muse" --version')
     assert 'echo "MUSE_NO_AUTO_UPDATE=1"' in code and "export MUSE_NO_AUTO_UPDATE=1" in code
     assert "MUSE_NO_AUTO_UPDATE" in worker._muse_runtime().RUNTIME_ENV
 
 
-def test_installer_fails_closed_on_an_unreviewed_launcher(tmp_path):
+def test_installer_pin_meets_the_worker_minimum():
+    import re
+    version = re.search(r'^MUSE_VERSION="(\d+)\.(\d+)\.(\d+)-', _installer_code(), re.MULTILINE)
+    assert tuple(map(int, version.groups())) >= worker.MIN_CLI
+
+
+def test_installer_fails_closed_on_an_unpinned_binary(tmp_path):
     import subprocess
     fake = tmp_path / "fakebin"
     fake.mkdir()
@@ -345,8 +353,9 @@ def test_installer_fails_closed_on_an_unreviewed_launcher(tmp_path):
     result = subprocess.run(["bash", str(ROOT / "scripts/ci/install-muse-cli.sh")], env=env,
                             capture_output=True, text=True, check=False, timeout=60)
     assert result.returncode != 0
-    assert "Muse launcher changed upstream" in result.stderr
+    assert "does not match its pinned sha256" in result.stderr
     assert not marker.exists() and not (runner / "muse-bin/muse").exists()
+    assert not (runner / "muse.download").exists()
     assert not (tmp_path / "env").exists()
 
 

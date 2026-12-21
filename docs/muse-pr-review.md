@@ -92,16 +92,20 @@ and the tenant's own secret differ.
 framework. It:
 
 - drops every credential before it downloads anything;
-- downloads Meta's launcher directly, never `install.sh`, and stops unless its
-  sha256 equals the reviewed `MUSE_LAUNCHER_SHA256`;
-- lets the pinned launcher fetch the `muse-stable` binary, which the launcher
-  checks against the sha256 in Meta's release manifest;
+- downloads one exact Muse release binary (`MUSE_VERSION`) and stops unless its
+  sha256 equals the reviewed digest for the runner's architecture. No
+  installer or launcher script runs, and `install.sh` is never used;
+- uses the same release and digests as every other workflow that installs
+  Muse, such as the `actions-runner-fleet` Codex review fallback, so every
+  organisation runs one reviewed Muse version;
 - sets `MUSE_NO_AUTO_UPDATE=1`, which the worker passes through to `muse`, so
-  neither the launcher nor the binary is replaced during the run.
+  the binary is not replaced during the run.
 
-When Meta publishes a new launcher, installs fail closed with `Muse launcher
-changed upstream`. Review the new launcher, then update `MUSE_LAUNCHER_SHA256`
-in the script and its synced copies in one release.
+A download that does not match fails closed, with `does not match its pinned
+sha256`, and installs nothing. To move to a new release, take the version and
+per-architecture digests from Meta's official release manifest, review the
+release, and update the script and its synced copies in one change. The pinned
+version must stay at or above the worker's minimum Muse CLI version.
 
 ## Trust model
 
