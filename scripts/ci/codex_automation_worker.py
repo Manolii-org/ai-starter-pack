@@ -121,19 +121,41 @@ def _output(**values):
         stream.writelines(f"{key}={value}\n" for key, value in values.items())
 
 
-def muse_handoff(target, result):
+def muse_handoff(target, result, full_scope=True):
     """Step outputs that hand this head to the Muse Code fallback, or none.
 
     Only when the subscription is low on capacity: its quota is exhausted or
     every eligible profile is at its usage ceiling. A busy session, missing
-    credentials, a hold or a failure never hand off. The caller's Muse job runs
+    credentials, a hold or a failure never hand off. Nor does a repository whose
+    owner narrowed the review scope (``review_exclude_paths``): Muse reviews a
+    whole comparison, so it would see paths the owner kept out of model review.
+    The admitted base travels with the head, so Muse reviews exactly the
+    comparison Codex admitted. The caller's Muse job runs
     muse-fallback-review-reusable.yml with these values (docs/muse-pr-review.md).
     """
-    if (result.get("state") != "blocked_quota" or result.get("reason") not in MUSE_LOW_CAPACITY
-            or not re.fullmatch(r"[0-9a-f]{40}", str(target.get("head_sha") or ""))):
+    sha = re.compile(r"[0-9a-f]{40}")
+    if (not full_scope or result.get("state") != "blocked_quota"
+            or result.get("reason") not in MUSE_LOW_CAPACITY
+            or not sha.fullmatch(str(target.get("head_sha") or ""))
+            or not sha.fullmatch(str(target.get("base_sha") or ""))):
         return {}
     return {"muse_fallback": "true", "muse_pr_number": str(int(target["pull_request"])),
-            "muse_head_sha": target["head_sha"]}
+            "muse_head_sha": target["head_sha"], "muse_base_sha": target["base_sha"]}
+
+
+def full_review_scope():
+    """True only when the owner's policy reads cleanly and excludes no path."""
+    try:
+        return not review_exclusions(policy())
+    except (Incomplete, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def run_muse_handoff(target, result):
+    """The run entry's hand-off: reads the owner's review scope only for a quota block."""
+    if result.get("state") != "blocked_quota":
+        return {}
+    return muse_handoff(target, result, full_scope=full_review_scope())
 
 
 def _state_dir():
@@ -975,7 +997,7 @@ def main(argv):
                       f"(`{coverage['reason']}`, review scope `{coverage.get('review_scope', 'full')}`, "
                       f"{len(coverage.get('excluded_paths') or [])} file(s) excluded). Missing roles: "
                       + ("selection unavailable" if missing is None else ", ".join(missing) or "none"), file=stream)
-        _output(state=result["state"], **muse_handoff(target, result))
+        _output(state=result["state"], **run_muse_handoff(target, result))
         if (state / "packet").is_dir():
             _output(packet=f"codex-automation-packet-{target['pull_request']}-{target['head_sha']}",
                     pr_number=str(int(target["pull_request"])), expected_head=target["head_sha"],

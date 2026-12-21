@@ -24,6 +24,9 @@ on:
       muse_head_sha:
         description: Head commit for the Muse fallback
         value: ${{ jobs.execute.outputs.muse_head_sha }}
+      muse_base_sha:
+        description: Base commit Codex admitted; pass as base_sha so Muse reviews the same comparison
+        value: ${{ jobs.execute.outputs.muse_base_sha }}
     inputs:
       pack_sha:
         description: "Full commit SHA of the pack release this caller pins (same as the uses: ref)"
@@ -83,6 +86,7 @@ jobs:
       muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
       muse_pr_number: ${{ steps.worker.outputs.muse_pr_number }}
       muse_head_sha: ${{ steps.worker.outputs.muse_head_sha }}
+      muse_base_sha: ${{ steps.worker.outputs.muse_base_sha }}
     steps:
       - name: Validate pinned pack revision
         env:

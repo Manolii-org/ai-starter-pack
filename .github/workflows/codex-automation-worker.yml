@@ -41,6 +41,7 @@ jobs:
       muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
       muse_pr_number: ${{ steps.worker.outputs.muse_pr_number }}
       muse_head_sha: ${{ steps.worker.outputs.muse_head_sha }}
+      muse_base_sha: ${{ steps.worker.outputs.muse_base_sha }}
     steps:
       - name: Check out trusted controller revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -119,6 +120,7 @@ jobs:
     with:
       pr_number: ${{ needs.execute.outputs.muse_pr_number }}
       head_sha: ${{ needs.execute.outputs.muse_head_sha }}
+      base_sha: ${{ needs.execute.outputs.muse_base_sha }}
       codex_unavailable: true
       model: ${{ vars.MUSE_REVIEW_MODEL }}
       runs_on: ${{ vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"' }}

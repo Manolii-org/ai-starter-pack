@@ -25,6 +25,12 @@ BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_step_output(monkeypatch):
+    # Under Actions, never append this suite's step outputs to the real job.
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+
 def test_handoff_accepts_the_codex_workers_pr_and_head():
     assert worker.handoff("5", HEAD) == (5, HEAD)
 
@@ -269,10 +275,67 @@ def test_enabled_fallback_reviews_exactly_the_handed_off_head(monkeypatch):
                         "GITHUB_REPOSITORY": REPO}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("MUSE_REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     seen = []
-    monkeypatch.setattr(worker, "review", lambda args, *rest: seen.append(rest) or 0)
+    monkeypatch.setattr(worker, "review", lambda args, *rest, **kw: seen.append((rest, kw)) or 0)
     assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 0
-    assert seen == [(REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL)]
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD, "--base", OLD]) == 0
+    assert seen == [((REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL), {"base": ""}),
+                    ((REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL), {"base": OLD})]
+
+
+@pytest.mark.parametrize("base", ["main", "abc", OLD.upper(), OLD + "\n"])
+def test_fallback_refuses_a_malformed_admitted_base(monkeypatch, base):
+    for name, value in {"MUSE_FALLBACK_ENABLED": "true", "GH_TOKEN": "t", "MUSE_CODE_SUBSCRIPTION_KEY": "k",
+                        "GITHUB_REPOSITORY": REPO}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setattr(worker, "review", lambda *a, **k: pytest.fail("reviewed with a malformed base"))
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD, "--base", base]) == 2
+
+
+def _reviewed_output(monkeypatch, tmp_path):
+    path = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(path))
+    return lambda: [line for line in path.read_text().splitlines() if line.startswith("reviewed=")][-1]
+
+
+def test_reviewed_is_true_only_when_a_muse_review_covers_the_head(monkeypatch, tmp_path):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    worker._step_output(reviewed="false")
+    run_review(monkeypatch, FakeGitHub([HEAD, HEAD]))
+    assert last() == "reviewed=true"
+    _, body = worker.render(CLEAN, HEAD, "muse-spark-1.3")
+    worker._step_output(reviewed="false")
+    monkeypatch.setattr(worker, "_api", FakeGitHub(
+        [HEAD, HEAD], [{"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}]))
+    worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert last() == "reviewed=true"
+
+
+@pytest.mark.parametrize("heads,limit", [([OLD], 400_000), ([HEAD], 4), ([HEAD, OLD], 400_000)])
+def test_reviewed_stays_false_when_muse_skips(monkeypatch, tmp_path, heads, limit):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    worker._step_output(reviewed="false")
+    monkeypatch.setattr(worker, "MAX_DIFF_BYTES", limit)
+    run_review(monkeypatch, FakeGitHub(heads))
+    assert last() == "reviewed=false"
+
+
+def test_run_reports_not_reviewed_when_skipped_for_configuration(monkeypatch, tmp_path):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    monkeypatch.delenv("MUSE_FALLBACK_ENABLED", raising=False)
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 0
+    assert last() == "reviewed=false"
+
+
+def test_admitted_base_binds_the_comparison(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
+    worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=OLD)
+    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
 
 
 def workflow(name):
@@ -332,9 +395,20 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert call["inputs"]["codex_unavailable"]["type"] == "boolean"
     assert call["inputs"]["codex_unavailable"]["default"] is False
     assert classify["env"]["HANDOFF"] == "${{ inputs.codex_unavailable && 'true' || 'false' }}"
-    assert review["needs"] == "decide" and review["if"] == "needs.decide.outputs.fallback == 'true'"
+    assert review["needs"] == "decide" and review["if"] == "needs.decide.outputs.selected == 'true'"
     assert review["permissions"] == {"contents": "read", "pull-requests": "write"}
+    # One run per PR head across every caller; a started paid run is never cancelled.
+    assert review["concurrency"] == {
+        "group": "muse-fallback-${{ github.repository }}-${{ inputs.pr_number }}-${{ inputs.head_sha }}",
+        "cancel-in-progress": False}
+    # Selection is a decision; only `reviewed` reports a review covering the head.
+    outputs = call["outputs"]
+    assert "fallback" not in outputs
+    assert outputs["selected"]["value"] == "${{ jobs.decide.outputs.selected }}"
+    assert outputs["reviewed"]["value"] == "${{ jobs.review.outputs.reviewed }}"
+    assert review["outputs"]["reviewed"] == "${{ steps.review.outputs.reviewed }}"
     pack, install, run = review["steps"]
+    assert run["id"] == "review"
     assert pack["with"]["ref"] == "${{ needs.decide.outputs.pack_ref }}"
     assert pack["with"]["persist-credentials"] is False
     # The CLI is installed before any credential is present; the key reaches only the review step.
@@ -342,7 +416,8 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert run["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
     assert run["env"]["MUSE_KEY_DOPPLER_TOKEN"] == "${{ secrets.MUSE_KEY_DOPPLER_TOKEN }}"
     assert run["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
-    assert run["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"')
+    assert run["env"]["BASE_SHA"] == "${{ inputs.base_sha }}"
+    assert run["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA"')
     assert "secrets." not in str(pack) + str(install)
 
 
@@ -383,17 +458,22 @@ def test_codex_unavailable_reads_only_the_error_tail(tmp_path):
     # Review text that discusses auth or quotas, then a crash: a Codex failure.
     "Reviewing authentication middleware\nthread panicked at index out of bounds\n",
     "The usage limit check looks wrong.\n401 handling is missing.\nsegmentation fault\n",
-    # An error-looking line inside the review, followed by more output, is not terminal.
-    "ERROR: rate limit handling is wrong in api.ts\n" + "finding\n" * worker.CODEX_LAST_LINES,
+    # An error-looking line inside the review, followed by any more output, is not terminal.
+    "ERROR: rate limit handling is wrong in api.ts\n" + "finding\n" * 5,
+    "ERROR: rate limit handling is wrong in api.ts\nsegmentation fault\n",
+    "ERROR: 401 handling is missing in auth.ts\nthread panicked\n\n",
 ])
 def test_codex_unavailable_ignores_review_text_and_classifies_only_the_terminal_error(tmp_path, text):
     assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
 
 
-def test_codex_unavailable_uses_the_last_error_line(tmp_path):
+def test_codex_unavailable_uses_only_the_final_line(tmp_path):
     text = "ERROR: usage limit reached\nretrying\nERROR: thread panicked\n"
     assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
-    text = "ERROR: transient stream error\nERROR: You've hit your usage limit\n"
+    text = "ERROR: You've hit your usage limit\nretrying\n"
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == ""
+    # Trailing blank lines and colour codes do not move the terminal line.
+    text = "ERROR: transient stream error\n\x1b[31mERROR: You've hit your usage limit\x1b[0m\n\n  \n"
     assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == "quota"
 
 
@@ -403,13 +483,13 @@ def test_codex_unavailable_without_output_is_not_unavailability(tmp_path):
 
 
 @pytest.mark.parametrize("argv,expected", [
-    (["--handoff", "true"], "fallback=true\nreason=codex_worker\n"),
-    (["--rc", "1", "--output", "{out}"], "fallback=true\nreason=codex_quota\n"),
-    (["--rc", "0", "--output", "{out}"], "fallback=false\nreason=\n"),
-    (["--handoff", "false", "--rc", "124", "--output", "{out}"], "fallback=false\nreason=\n"),
-    (["--rc", "1"], "fallback=false\nreason=\n"),
+    (["--handoff", "true"], "selected=true\nreason=codex_worker\n"),
+    (["--rc", "1", "--output", "{out}"], "selected=true\nreason=codex_quota\n"),
+    (["--rc", "0", "--output", "{out}"], "selected=false\nreason=\n"),
+    (["--handoff", "false", "--rc", "124", "--output", "{out}"], "selected=false\nreason=\n"),
+    (["--rc", "1"], "selected=false\nreason=\n"),
 ])
-def test_classify_writes_the_fallback_decision(tmp_path, monkeypatch, argv, expected):
+def test_classify_writes_the_selection_decision(tmp_path, monkeypatch, argv, expected):
     out = _codex_output(tmp_path, "Error: usage limit reached")
     github_output = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))

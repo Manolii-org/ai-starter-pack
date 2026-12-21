@@ -123,9 +123,9 @@ Codex job:
 
 - **Decide.** A credential-free job reads only the last 16 KB of the caller's
   already-redacted Codex output (`muse_review_worker.py classify`), and of that
-  only the CLI's own terminal error diagnostic (an `ERROR:` line among the last
-  five lines). Review text that discusses authentication or quotas never
-  counts. Muse stands in only for a non-zero, non-timeout Codex exit whose error names a usage,
+  only the CLI's own terminal error diagnostic (an `ERROR:` line that is the
+  last non-empty line). Review text that discusses authentication or quotas
+  never counts, nor does an `ERROR:`-looking line followed by any other output. Muse stands in only for a non-zero, non-timeout Codex exit whose error names a usage,
   plan or rate limit (`codex_quota`) or a refused sign-in (`codex_auth`). A
   crash, a timeout, a withheld or missing output, or a clean run never hands
   off.
@@ -146,8 +146,11 @@ The hosted Codex automation (`codex-automation-worker-reusable.yml`) reports a
 head whose review ended `blocked_quota` because the subscription is low
 (`subscription_quota_exhausted` or `profile_capacity_exhausted`; a busy
 session never counts) as the workflow outputs `muse_fallback`,
-`muse_pr_number` and `muse_head_sha`. The caller hands them to the same
-fallback, pinned to the same pack commit as its worker:
+`muse_pr_number`, `muse_head_sha` and `muse_base_sha`. The caller hands them
+to the same fallback, pinned to the same pack commit as its worker. Muse then
+reviews exactly the `base...head` comparison Codex admitted. A repository whose
+owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
+comparison and would see the paths kept out of model review.
 
 ```yaml
   muse_fallback:
@@ -160,6 +163,7 @@ fallback, pinned to the same pack commit as its worker:
     with:
       pr_number: ${{ needs.automation.outputs.muse_pr_number }}
       head_sha: ${{ needs.automation.outputs.muse_head_sha }}
+      base_sha: ${{ needs.automation.outputs.muse_base_sha }}
       codex_unavailable: true
     secrets:
       MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
@@ -168,6 +172,25 @@ fallback, pinned to the same pack commit as its worker:
 The Muse job runs only when Codex was out of capacity, so a normal run costs
 no extra runner. The rendered local `codex-automation-worker.yml` carries the
 same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
+
+## Outputs, one run per head, and recovery
+
+- **Outputs.** `selected` and `reason` are the decision only (Muse was
+  eligible). `reviewed` is `'true'` only when a Muse review now covers the head,
+  published by this run or already present; a skip (no key, oversized diff,
+  moved head) or a failure leaves it `'false'` or empty. Evidence of review is
+  the formal GitHub review itself, which the merge gate reads; never treat
+  `selected` as a completed review.
+- **One run per head.** The review job's concurrency group is keyed by
+  repository, PR and head, shared by every caller. A second caller for the same
+  head waits, then finds the first review and skips. A started run is never
+  cancelled.
+- **Recovery.** A Muse job that failed or was cancelled after the hand-off is
+  retried with **Re-run failed jobs** on the same run: GitHub keeps the
+  successful Codex job's outputs, so the hand-off is reused without reopening
+  Codex. A run interrupted before it emitted the hand-off leaves that head with
+  no Muse review; the Codex claim still fences it, so the next pushed head is
+  the recovery path. The merge gate stays closed meanwhile (fail closed).
 
 ## Installer
 

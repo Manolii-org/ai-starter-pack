@@ -1045,15 +1045,39 @@ def test_muse_handoff_only_when_the_subscription_is_low(result, handoff):
     outputs = worker.muse_handoff(TARGET, result)
     if handoff:
         assert outputs == {"muse_fallback": "true", "muse_pr_number": str(TARGET["pull_request"]),
-                           "muse_head_sha": TARGET["head_sha"]}
+                           "muse_head_sha": TARGET["head_sha"], "muse_base_sha": TARGET["base_sha"]}
     else:
         assert outputs == {}
 
 
-def test_muse_handoff_needs_an_exact_head_commit():
+def test_muse_handoff_needs_exact_head_and_base_commits():
     low = {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}
-    for head in ("", "abc", "A" * 40, "a" * 40 + "\n"):
-        assert worker.muse_handoff({**TARGET, "head_sha": head}, low) == {}
+    for sha in ("", "abc", "A" * 40, "a" * 40 + "\n"):
+        assert worker.muse_handoff({**TARGET, "head_sha": sha}, low) == {}
+        assert worker.muse_handoff({**TARGET, "base_sha": sha}, low) == {}
+
+
+def test_muse_handoff_never_crosses_an_owner_reduced_review_scope():
+    low = {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}
+    assert worker.muse_handoff(TARGET, low, full_scope=False) == {}
+
+
+@pytest.mark.parametrize("policy,full", [
+    (lambda: {"review_exclude_paths": []}, True),
+    (lambda: {}, True),
+    (lambda: {"review_exclude_paths": ["docs/**"]}, False),
+    (lambda: (_ for _ in ()).throw(worker.Incomplete("controller_policy_invalid")), False),
+    (lambda: (_ for _ in ()).throw(OSError("missing")), False),
+])
+def test_run_muse_handoff_reads_the_owner_scope(monkeypatch, policy, full):
+    monkeypatch.setattr(worker, "policy", policy)
+    low = {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}
+    assert bool(worker.run_muse_handoff(TARGET, low)) is full
+
+
+def test_run_muse_handoff_reads_no_policy_unless_quota_blocked(monkeypatch):
+    monkeypatch.setattr(worker, "policy", lambda: pytest.fail("policy read without a quota block"))
+    assert worker.run_muse_handoff(TARGET, {"state": "completed", "reason": "adjudicated"}) == {}
 
 
 def test_run_entry_publishes_the_muse_handoff_with_the_state(tmp_path, monkeypatch):
@@ -1069,21 +1093,24 @@ def test_run_entry_publishes_the_muse_handoff_with_the_state(tmp_path, monkeypat
     (worker._state_dir() / "target.json").write_text(json.dumps(TARGET))
     monkeypatch.setattr(worker, "execute", lambda *a, **k: (
         {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}, []))
+    monkeypatch.setattr(worker, "policy", lambda: {"review_exclude_paths": []})
     assert worker.main(["worker", "run"]) == 0
     lines = (tmp_path / "outputs").read_text().splitlines()
     assert "state=blocked_quota" in lines and "muse_fallback=true" in lines
     assert f"muse_head_sha={TARGET['head_sha']}" in lines
+    assert f"muse_base_sha={TARGET['base_sha']}" in lines
 
 
 def test_automation_workflows_expose_the_muse_handoff():
     for filename in ("codex-automation-worker.yml", "codex-automation-worker-reusable.yml"):
         data = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
         outputs = data["jobs"]["execute"]["outputs"]
-        for name in ("muse_fallback", "muse_pr_number", "muse_head_sha"):
+        for name in ("muse_fallback", "muse_pr_number", "muse_head_sha", "muse_base_sha"):
             assert outputs[name] == f"${{{{ steps.worker.outputs.{name} }}}}"
     reusable = yaml.safe_load((ROOT / ".github/workflows/codex-automation-worker-reusable.yml").read_text())
     exported = reusable[True]["workflow_call"]["outputs"]
-    assert exported["muse_fallback"]["value"] == "${{ jobs.execute.outputs.muse_fallback }}"
+    for name in ("muse_fallback", "muse_pr_number", "muse_head_sha", "muse_base_sha"):
+        assert exported[name]["value"] == f"${{{{ jobs.execute.outputs.{name} }}}}"
     # Muse runs in the caller's own job, never inside the Codex automation job.
     assert set(reusable["jobs"]) == {"execute", "publish_fix"}
     template = yaml.safe_load((ROOT / ".github/workflows/codex-automation-worker.yml").read_text())
@@ -1092,5 +1119,7 @@ def test_automation_workflows_expose_the_muse_handoff():
     assert job["needs"] == "execute" and "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
     assert job["with"]["codex_unavailable"] is True
+    # Muse reviews exactly the comparison Codex admitted.
+    assert job["with"]["base_sha"] == "${{ needs.execute.outputs.muse_base_sha }}"
     assert job["with"]["pack_ref"] == "${{ github.workflow_sha }}"
     assert "MUSE_CODE_SUBSCRIPTION_KEY" not in str(template["jobs"]["execute"])

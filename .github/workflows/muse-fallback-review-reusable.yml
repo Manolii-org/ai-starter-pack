@@ -36,6 +36,10 @@ on:
         description: The exact head commit the Codex review ran on (40 hex characters).
         type: string
         required: true
+      base_sha:
+        description: "Optional base commit the Codex review admitted (40 hex characters). When set, Muse reviews exactly base_sha...head_sha instead of the PR's live base branch."
+        type: string
+        default: ""
       codex_unavailable:
         description: "true when the caller has already decided that Codex could not review this head (the trusted worker, the hosted automation, or an inline review that classifies its own Codex events)."
         type: boolean
@@ -84,12 +88,15 @@ on:
         description: Read-only Doppler service token for key_doppler_project/key_doppler_config.
         required: false
     outputs:
-      fallback:
-        description: "'true' when Muse stood in for Codex on this head."
-        value: ${{ jobs.decide.outputs.fallback }}
+      selected:
+        description: "'true' when Muse was eligible to stand in for Codex on this head (a decision, not a review)."
+        value: ${{ jobs.decide.outputs.selected }}
       reason:
-        description: Why Muse stood in (codex_worker, codex_quota or codex_auth); empty otherwise.
+        description: Why Muse was selected (codex_worker, codex_quota or codex_auth); empty otherwise.
         value: ${{ jobs.decide.outputs.reason }}
+      reviewed:
+        description: "'true' only when a Muse review now covers this head (published by this run or already present). 'false' or empty when Muse was not selected, skipped (no key, oversized diff, moved head) or failed."
+        value: ${{ jobs.review.outputs.reviewed }}
 
 permissions: {}
 
@@ -101,7 +108,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      fallback: ${{ steps.decide.outputs.fallback }}
+      selected: ${{ steps.decide.outputs.selected }}
       reason: ${{ steps.decide.outputs.reason }}
       pack_ref: ${{ steps.pack.outputs.ref }}
     steps:
@@ -147,12 +154,20 @@ jobs:
   review:
     name: Muse Code fallback review (Codex unavailable)
     needs: decide
-    if: needs.decide.outputs.fallback == 'true'
+    if: needs.decide.outputs.selected == 'true'
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 20
+    # One Muse run per PR head across every caller (inline review, trusted
+    # worker, hosted automation): the second waits, then finds the first's
+    # review and skips. Never cancelled, so a started paid run publishes.
+    concurrency:
+      group: muse-fallback-${{ github.repository }}-${{ inputs.pr_number }}-${{ inputs.head_sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: write
+    outputs:
+      reviewed: ${{ steps.review.outputs.reviewed }}
     steps:
       - name: Check out the pack's Muse scripts
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -165,6 +180,7 @@ jobs:
       - name: Install Muse CLI before any credential is present
         run: bash pack/scripts/ci/install-muse-cli.sh
       - name: Review the exact head and publish one formal Muse review
+        id: review
         env:
           GH_TOKEN: ${{ github.token }}
           # Being called is the opt-in; callers gate their calling job.
@@ -176,4 +192,7 @@ jobs:
           MUSE_KEY_DOPPLER_CONFIG: ${{ inputs.key_doppler_config }}
           PR_NUMBER: ${{ inputs.pr_number }}
           HEAD_SHA: ${{ inputs.head_sha }}
-        run: python3 -I pack/scripts/ci/muse_review_worker.py fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: >-
+          python3 -I pack/scripts/ci/muse_review_worker.py fallback
+          --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA"
