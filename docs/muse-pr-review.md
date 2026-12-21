@@ -125,10 +125,13 @@ Codex job:
   already-redacted Codex output (`muse_review_worker.py classify`), and of that
   only the CLI's own terminal error diagnostic (an `ERROR:` line that is the
   last non-empty line). Review text that discusses authentication or quotas
-  never counts, nor does an `ERROR:`-looking line followed by any other output. Muse stands in only for a non-zero, non-timeout Codex exit whose error names a usage,
-  plan or rate limit (`codex_quota`) or a refused sign-in (`codex_auth`). A
-  crash, a timeout, a withheld or missing output, or a clean run never hands
-  off.
+  never counts, nor does an `ERROR:`-looking line followed by any other output.
+  Muse stands in only for the Codex CLI's own error exit (code 1, which writes
+  the CLI's `Error:` diagnostic last) whose error names a usage, plan or rate
+  limit (`codex_quota`) or a refused sign-in (`codex_auth`). Pass the raw CLI
+  exit code. A crash or signal kill (128+, such as 137), a timeout (124), any
+  other code, a withheld or missing output, or a clean run never hands off:
+  their output can end in the model's own review text.
 - **Review.** The same review as the worker's: pinned installer before any
   credential, one formal head-bound review, counted by `muse_review_leg.py`.
 - **Key.** Pass `MUSE_CODE_SUBSCRIPTION_KEY` as a secret, or a read-only

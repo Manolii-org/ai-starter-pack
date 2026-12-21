@@ -431,7 +431,12 @@ def _codex_output(tmp_path, text):
     ("1", "ERROR: You've hit your usage limit. Upgrade to Pro", "quota"),
     ("1", "ERROR: stream error: exceeded retry limit, last status: 429 rate_limit_exceeded", "quota"),
     ("1", "[2026-12-21T12:00:00] ERROR: Quota exceeded for this plan", "quota"),
-    ("2", "\x1b[31mError:\x1b[0m Quota exceeded for this plan", "quota"),
+    ("1", "\x1b[31mError:\x1b[0m Quota exceeded for this plan", "quota"),
+    # Only the CLI's own error exit carries the diagnostic's provenance.
+    ("2", "Error: Quota exceeded for this plan", ""),
+    ("137", "ERROR: rate limit handling is wrong in api.ts", ""),  # SIGKILL after review text
+    ("143", "ERROR: usage limit", ""),
+    ("01", "ERROR: usage limit", ""),
     ("1", "error: unexpected status 401 Unauthorized: token expired", "auth"),
     ("1", "ERROR: Authentication failed; sign in again", "auth"),
     ("1", "Quota exceeded for this plan", ""),  # not the CLI's error diagnostic

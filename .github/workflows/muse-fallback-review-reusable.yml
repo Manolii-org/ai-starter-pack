@@ -45,7 +45,7 @@ on:
         type: boolean
         default: false
       codex_rc:
-        description: The caller's Codex CLI exit code. Muse stands in only for a non-zero, non-timeout exit whose error names a quota or sign-in problem.
+        description: "The caller's raw Codex CLI exit code. Muse stands in only for the CLI's own error exit (1) whose terminal error names a quota or sign-in problem; a timeout (124) or signal kill (128+) never qualifies."
         type: string
         default: ""
       codex_output_artifact:

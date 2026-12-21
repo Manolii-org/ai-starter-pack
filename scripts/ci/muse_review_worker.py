@@ -73,6 +73,7 @@ CODEX_AUTH = re.compile(r"\b401\b|unauthori[sz]ed|invalid[\s_-]*(api[\s_-]*)?key
 # `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
 CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+CODEX_ERROR_EXIT = "1"
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -373,14 +374,19 @@ def _config() -> tuple[str, str, str] | str:
 def codex_unavailable(rc: str, output: Path | None) -> str:
     """Why a caller's Codex review could not review the head, or '' when Muse must not stand in.
 
-    'quota' when the Codex CLI exited with an error that names a usage, plan or
-    rate limit; 'auth' when it names a refused sign-in. Only the CLI's own
-    terminal error diagnostic (an `ERROR:` line that is the last non-empty line
-    of the caller's already-redacted output) is matched against these closed
-    patterns; review text never is. A clean exit, a timeout (124), a missing output or any
-    other failure is a Codex failure, never a reason for a substitute review.
+    'quota' when the Codex CLI exited through its own error exit (code 1) with an
+    error that names a usage, plan or rate limit; 'auth' when it names a refused
+    sign-in. Only the CLI's own terminal error diagnostic (an `ERROR:` line that
+    is the last non-empty line of the caller's already-redacted output) is
+    matched against these closed patterns; review text never is. A clean exit, a
+    timeout (124), a signal kill (128+), a missing output or any other failure is
+    a Codex failure, never a reason for a substitute review.
     """
-    if not re.fullmatch(r"[0-9]{1,3}", rc or "") or int(rc) in (0, 124) or output is None:
+    # Exit code 1 is the CLI's own fatal-error exit, which writes its `Error:`
+    # diagnostic last. Any other code is not that provenance: 0 is a clean
+    # run, 124 a timeout, 128+ a signal kill (137 = SIGKILL) whose output can
+    # end in the model's own review text.
+    if rc != CODEX_ERROR_EXIT or output is None:
         return ""
     try:
         with output.open("rb") as stream:
