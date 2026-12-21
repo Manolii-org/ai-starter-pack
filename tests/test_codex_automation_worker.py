@@ -1088,7 +1088,7 @@ def test_automation_workflows_expose_the_muse_handoff():
     assert set(reusable["jobs"]) == {"execute", "publish_fix"}
     template = yaml.safe_load((ROOT / ".github/workflows/codex-automation-worker.yml").read_text())
     job = template["jobs"]["muse_fallback"]
-    assert job["uses"] == "./.github/workflows/muse-fallback-review-reusable.yml"
+    assert job["uses"] == "$/.github/workflows/muse-fallback-review-reusable.yml"
     assert job["needs"] == "execute" and "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
     assert job["with"]["codex_unavailable"] is True

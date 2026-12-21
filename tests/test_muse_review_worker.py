@@ -300,7 +300,7 @@ def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
     assert "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
     assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
     assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
-    assert job["uses"] == f"./.github/workflows/{REUSABLE}"
+    assert job["uses"] == f"$/.github/workflows/{REUSABLE}"
     assert job["with"]["codex_unavailable"] is True
     assert job["with"]["head_sha"] == "${{ needs.execute.outputs.head_sha }}"
     # Runs from this trusted revision of this repository, as before.

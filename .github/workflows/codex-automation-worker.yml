@@ -115,7 +115,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: ./.github/workflows/muse-fallback-review-reusable.yml
+    uses: $/.github/workflows/muse-fallback-review-reusable.yml
     with:
       pr_number: ${{ needs.execute.outputs.muse_pr_number }}
       head_sha: ${{ needs.execute.outputs.muse_head_sha }}
