@@ -92,9 +92,10 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
-    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None):
+    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",)):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
         self.bases, self.labels, self.policy = list(bases), list(labels), policy
+        self.base_refs = list(base_refs)
 
     @staticmethod
     def _next(values):
@@ -115,7 +116,7 @@ class FakeGitHub:
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
-                    "base": {"ref": "main", "sha": self._next(self.bases)},
+                    "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
                     "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
 
@@ -461,7 +462,55 @@ def test_malformed_policy_fails_closed(monkeypatch, policy):
     monkeypatch.setattr(worker, "_api", fake)
     with pytest.raises(ValueError):
         worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+BASE_POLICY = {**HOLD_POLICY, "allowed_bases": ["main"]}
+
+
+def test_base_branch_outside_the_policy_is_refused_before_the_diff(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["release"])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("out-of-policy base sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_same_commit_retarget_during_the_review_publishes_nothing(monkeypatch):
+    # The base commit is unchanged, so only the branch name shows the retarget.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["main", "release"])
+    assert _review_with(monkeypatch, fake) == 0
     assert not _posts(fake)
+
+
+@pytest.mark.parametrize("policy", [HOLD_POLICY, None])
+def test_no_allowed_bases_leaves_the_base_unrestricted(monkeypatch, policy):
+    fake = FakeGitHub([HEAD, HEAD], policy=policy, base_refs=["release"])
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_allowed_base_is_reviewed(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": ["main", "master"]})
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("bases", [[], "main", [""], [7], ["main", None]])
+def test_malformed_allowed_bases_fail_closed(monkeypatch, bases):
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": bases})
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse with an unreadable base policy"))
+    monkeypatch.setattr(worker, "_api", fake)
+    with pytest.raises(ValueError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+
+
+def test_long_allowed_bases_list_is_accepted_as_the_codex_lane_does(monkeypatch):
+    bases = [f"release/{n}" for n in range(40)] + ["main"]
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": bases})
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
 
 
 def test_unreadable_policy_fails_closed(monkeypatch):
@@ -647,6 +696,23 @@ def test_codex_unavailable_uses_only_the_final_line(tmp_path):
     # Trailing blank lines and colour codes do not move the terminal line.
     text = "ERROR: transient stream error\n\x1b[31mERROR: You've hit your usage limit\x1b[0m\n\n  \n"
     assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == "quota"
+
+
+@pytest.mark.parametrize("text,expected", [
+    # The CLI's usage footer after its error does not hide the error.
+    ("reviewing\nERROR: You've hit your usage limit\ntokens used\n12,345\n", "quota"),
+    ("ERROR: You've hit your usage limit\n\x1b[2mtokens used\x1b[0m\n987\n\n", "quota"),
+    ("ERROR: Authentication failed; sign in again\ntokens used: 4,021\n", "auth"),
+    # A footer without its count is not the CLI's footer.
+    ("ERROR: You've hit your usage limit\ntokens used\n", ""),
+    # Only the exact footer is removed: anything after it, or a crash before it, is a Codex failure.
+    ("ERROR: You've hit your usage limit\ntokens used\n12,345\nsegfault\n", ""),
+    ("ERROR: thread panicked\ntokens used\n12,345\n", ""),
+    ("ERROR: You've hit your usage limit\ntokens used by tests\n", ""),
+    ("ERROR: You've hit your usage limit\n12,345\n", ""),
+])
+def test_codex_unavailable_looks_past_the_usage_footer(tmp_path, text, expected):
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == expected
 
 
 def test_codex_unavailable_without_output_is_not_unavailability(tmp_path):
