@@ -238,6 +238,9 @@ def hold_labels(policy) -> frozenset[str]:
     return frozenset({REVIEW_OPT_OUT, *(name.casefold() for name in held)})
 
 
+BASE_SCOPE_POLICY, BASE_SCOPE_CALLER = "policy", "caller"
+
+
 def allowed_bases(policy) -> frozenset[str] | None:
     """The base branches the Codex lane may review, or None when the policy sets none.
 
@@ -621,7 +624,12 @@ def _live_refusal(pr: dict, repo: str, head: str, admitted: str,
 
 def review(args, repo: str, number: int, head: str, token: str, key: str, model: str, base: str = "") -> int:
     policy = repository_policy(repo, token)
-    holds, bases = hold_labels(policy), allowed_bases(policy)
+    # allowed_bases is the hosted Codex worker's admission list. A caller that
+    # admits PRs itself (an inline Codex review) passes base_scope=caller, so
+    # Muse covers exactly the bases its Codex caller reviews; holds still apply.
+    scope = getattr(args, "base_scope", BASE_SCOPE_POLICY)
+    holds = hold_labels(policy)
+    bases = allowed_bases(policy) if scope == BASE_SCOPE_POLICY else None
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
     if (skip := _live_refusal(pr, repo, head, base, holds, bases)):
         print(f"Skipped: {skip}.")
@@ -660,6 +668,9 @@ def main(argv=None) -> int:
     fallback.add_argument("--pr", required=True, help="PR number handed off by the Codex review")
     fallback.add_argument("--head", required=True, help="head commit handed off by the Codex review")
     fallback.add_argument("--base", default="", help="base commit the Codex review admitted (optional)")
+    fallback.add_argument("--base-scope", dest="base_scope", default=BASE_SCOPE_POLICY,
+                          choices=(BASE_SCOPE_POLICY, BASE_SCOPE_CALLER),
+                          help="'policy' enforces the policy's allowed_bases; 'caller' when the caller admitted the base")
     fallback.add_argument("--timeout", type=int, default=900)
     decide = commands.add_parser("classify", help="decide whether Muse stands in for a Codex run")
     decide.add_argument("--handoff", default="", help="'true' when the trusted Codex worker already decided")

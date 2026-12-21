@@ -50,7 +50,11 @@ Codex review.
    run, and a policy without it leaves the base unrestricted. Muse always reads
    the standard `.github/codex-automation.json`: a repository whose hosted Codex
    worker uses another `policy_path` must keep the holds and bases it wants Muse
-   to obey in the standard file too. When the caller handed
+   to obey in the standard file too. `allowed_bases` is the hosted worker's
+   admission list, so a caller that admits PRs itself, such as an inline Codex
+   review that also covers stacked PRs, passes `base_scope: caller`: Muse then
+   covers the same bases as its Codex caller, and hold labels, the live head
+   and the admitted base commit are still checked. When the caller handed
    off the base commit Codex admitted (`base_sha`), the PR's live base must
    still be that commit: a PR retargeted since admission is skipped, not
    reviewed against the old comparison.
