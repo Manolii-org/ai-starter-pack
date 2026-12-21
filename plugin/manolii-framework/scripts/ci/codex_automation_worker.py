@@ -952,7 +952,8 @@ def main(argv):
             with open(summary, "a", encoding="utf-8") as stream:
                 print(f"Review coverage for PR #{target['pull_request']} at "
                       f"`{target['base_sha']}...{target['head_sha']}`: **{coverage['status']}** "
-                      f"(`{coverage['reason']}`). Missing roles: "
+                      f"(`{coverage['reason']}`, review scope `{coverage.get('review_scope', 'full')}`, "
+                      f"{len(coverage.get('excluded_paths') or [])} file(s) excluded). Missing roles: "
                       + ("selection unavailable" if missing is None else ", ".join(missing) or "none"), file=stream)
         _output(state=result["state"])
         if (state / "packet").is_dir():

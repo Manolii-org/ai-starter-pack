@@ -20,8 +20,10 @@ MAX_GLOBS = 32
 MAX_GLOB_CHARS = 200
 # Never excluded, whatever the owner's globs say: CI, agent and instruction
 # surfaces stay in front of the reviewers and the classifier's deployment floor.
-PROTECTED_PREFIXES = (".github/", ".claude/", ".ai/", ".cursor/", ".codex/", ".agents/")
-PROTECTED_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "CODEOWNERS", ".coderabbit.yaml", ".mcp.json"})
+PROTECTED_PREFIXES = (".github/", ".claude/", ".ai/", ".cursor/", ".codex/", ".agents/", ".gemini/",
+                      ".windsurf/")
+PROTECTED_NAMES = frozenset({"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md",
+                             ".cursorrules", "CODEOWNERS", ".coderabbit.yaml", ".mcp.json"})
 PROTECTED_DIRS = frozenset(prefix.rstrip("/") for prefix in PROTECTED_PREFIXES)
 
 

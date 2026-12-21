@@ -424,8 +424,9 @@ only after admission.
 
 The changed files are read with bounded, paginated GETs of `/pulls/{n}/files`
 through the existing trusted client (cap 3000 files). The listing must be
-provably complete: the PR is still at the admitted head, the count equals the
-PR's `changed_files` and is below 3000. A partial, capped, failed or empty
+provably complete: the PR is still at the admitted base and head when the
+listing is read again after paging, the count equals the PR's `changed_files`
+and is below 3000. A partial, capped, failed or empty
 listing never skips; the PR is assessed as usual. Absent or an empty list is
 off. Example: `"skip_paths": ["docs/**", "**/*.md"]`.
 
@@ -441,9 +442,13 @@ and end it with `diff_too_large`.
   change its own review scope. Globs are printable ASCII without `"` or `\`,
   so the largest accepted policy always fits the guest's 16 KiB context.
 - Protected paths are always reviewed, at any directory level, whatever the
-  globs say: `.github/`, `.claude/`, `.ai/`, `.cursor/`, `.codex/`, `.agents/`
-  (a bare file or link with one of those names included), and files named
-  `AGENTS.md`, `CLAUDE.md`, `CODEOWNERS`, `.coderabbit.yaml` or `.mcp.json`.
+  globs say: `.github/`, `.claude/`, `.ai/`, `.cursor/`, `.codex/`, `.agents/`,
+  `.gemini/`, `.windsurf/` (a bare file or link with one of those names
+  included), and files named `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`,
+  `CLAUDE.local.md`, `GEMINI.md`, `.cursorrules`, `CODEOWNERS`,
+  `.coderabbit.yaml` or `.mcp.json`. The list is closed: other files CI runs
+  (for example shell scripts) are protected only if the owner's globs leave
+  them out.
 - Each side of a rename is judged separately, so moving a file into an
   excluded tree still shows its removal from the old path. A name that is
   not valid UTF-8 is never excluded. A changed path that is also the parent of
@@ -466,7 +471,8 @@ and end it with `diff_too_large`.
 - Once the assessment pass completes, `review-coverage.json` lists every
   excluded path as `excluded_paths` and sets `review_scope` to `reduced`
   (`full` when nothing was excluded), so a `complete` status always states
-  the scope the reviewers saw. These values are kept if a later pass, such
+  the scope the reviewers saw. The job summary line repeats the scope and the
+  number of excluded files. These values are kept if a later pass, such
   as the Judge, holds or fails; the status is then not `complete`. A run
   that stops before the assessment pass completes, including the early
   `review_excluded_all_paths` hold, has no assessment output:

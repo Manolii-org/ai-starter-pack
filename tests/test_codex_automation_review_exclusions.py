@@ -6,6 +6,7 @@ in the advisory comment, and a PR with nothing left to review is held.
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +48,12 @@ def _repo(tmp_path, base, head, renames=(), removes=()):
     for name in removes:
         git("rm", "-q", name)
     for name, text in head.items():
+        if isinstance(name, bytes):  # a raw, possibly non-UTF-8, file name
+            raw = os.path.join(os.fsencode(src), name)
+            os.makedirs(os.path.dirname(raw), exist_ok=True)
+            with open(raw, "wb") as stream:
+                stream.write(text.encode())
+            continue
         (src / name).parent.mkdir(parents=True, exist_ok=True)
         (src / name).write_text(text)
     git("add", "-A")
@@ -101,7 +108,9 @@ def test_without_exclusions_the_diff_is_byte_identical_to_the_plain_git_diff(exc
 @pytest.mark.parametrize("protected", [
     ".github/workflows/deploy.yml", ".github/CODEOWNERS", "AGENTS.md", "pkg/AGENTS.md", "CLAUDE.md",
     ".claude/agents/a.md", ".ai/guards.json", "svc/.github/actions/x/action.yml", ".mcp.json",
-    ".coderabbit.yaml", ".cursor/rules/a.mdc", ".codex/config.toml", "CODEOWNERS",
+    ".coderabbit.yaml", ".cursor/rules/a.mdc", ".codex/config.toml", "CODEOWNERS", ".agents/skills/s.md",
+    "AGENTS.override.md", "svc/CLAUDE.local.md", "GEMINI.md", ".cursorrules", ".gemini/settings.json",
+    ".windsurf/rules/r.md",
 ])
 def test_protected_paths_are_never_excluded_even_by_a_catch_all_glob(excluded_sandbox, monkeypatch, protected):
     value = excluded_sandbox({protected: "a: 1\n", "gen/out.txt": "1\n"},
@@ -197,6 +206,26 @@ def test_the_reported_size_of_exclusions_is_bounded(excluded_sandbox, monkeypatc
     assert guest.assessment(value)["excluded_paths"] == []
     diff = (guest.STATE / "work/pr.diff").read_text()
     assert all(f"{i}.txt" in diff for i in range(4)) and "src/a.py" in diff
+
+
+def test_a_name_that_is_not_utf8_is_never_excluded(excluded_sandbox, monkeypatch):
+    raw = b"gen/\xff.json"
+    value = excluded_sandbox({"gen/ok.txt": "1\n"}, {"gen/ok.txt": "2\n", raw: "2\n"}, ["**"])
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    assert guest.assessment(value)["excluded_paths"] == ["gen/ok.txt"]
+    assert b"gen/\\377.json" in (guest.STATE / "work/pr.diff").read_bytes()  # Git quotes the raw byte
+
+
+@pytest.mark.parametrize("name", ["gen/a[1].json", "gen/*.json", "gen/:(top)x.json"])
+def test_pathspec_significant_names_are_excluded_literally(excluded_sandbox, monkeypatch, name):
+    value = excluded_sandbox({name: "1\n", "gen/b.json": "1\n", ".github/w.yml": "a\n"},
+                             {name: "2\n", "gen/b.json": "2\n", ".github/w.yml": "b\n"}, ["gen/**"])
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    assert guest.assessment(value)["excluded_paths"] == sorted([name, "gen/b.json"])
+    diff = (guest.STATE / "work/pr.diff").read_text()
+    assert ".github/w.yml" in diff and "gen/b.json" not in diff
 
 
 @pytest.mark.parametrize("sep, wrap", [("/", str), (b"/", lambda v: v.encode())])
