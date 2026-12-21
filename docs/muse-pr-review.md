@@ -1,27 +1,42 @@
-# Muse Code PR review
+# Muse Code fallback review
 
-Muse Code reviews each ready pull request on a tenant-owned Muse Code
-subscription and posts one formal review per head commit. An auto-merge gate
-can count that review as its qualifying review through
-`scripts/ci/muse_review_leg.py`.
+PR review is one function: the Codex review lane. Codex reviews each ready pull
+request first. When the Codex subscription is low on capacity, the same trusted
+worker hands that head's code review to Muse Code, which reviews it on a
+tenant-owned Muse Code subscription and posts one formal review for that head
+commit. An auto-merge gate can count that review as its qualifying review
+through `scripts/ci/muse_review_leg.py`. It is never labelled or counted as a
+Codex review.
 
 ## How it runs
 
-1. `Muse PR Review` (`.github/workflows/muse-pr-review.yml`) runs on
-   `pull_request` for non-draft PRs. It holds no credentials and only echoes a
-   request.
-2. When it completes, the default-branch `Muse Trusted Review Worker`
-   (`.github/workflows/muse-review-worker.yml`) checks out the trusted
-   `workflow_sha`, installs the official Muse CLI before any credential is
-   present, then runs `scripts/ci/muse_review_worker.py run`.
-3. The worker admits only:
-   - the exact request workflow;
-   - a same-repository head (fork PRs are skipped);
-   - exactly one open, non-draft PR whose live head still equals the requested
-     head.
-4. It skips a head that already has a Muse review, so each head gets at most one
+1. `Codex PR Review (advisory)` requests the review exactly as before. Muse
+   adds no request workflow, trigger or admission of its own. It inherits the
+   Codex lane's switches, the non-draft and same-repository checks, and the
+   `skip-ai-review` opt-out.
+2. The default-branch `Codex Trusted Review Worker`
+   (`.github/workflows/codex-review-worker.yml`, run name
+   `Codex Trusted Review [pr=N sha=<head>]`) runs Codex for the admitted head.
+3. Only if the code lane ends `blocked_quota` because the Codex account is low
+   does the worker hand off. That covers:
+   - a usage window at the admission ceiling;
+   - a reached spend control or rate limit;
+   - quota exhausted mid-run.
+
+   A busy session, missing credentials, a scan failure or the security lane
+   never hand off. The trusted Codex step publishes the hand-off as job outputs
+   (`muse_fallback`, `pr_number`, `head_sha`; `codex_review_worker.result_outputs`).
+4. The separate `muse_fallback` job then:
+   - checks out the trusted `workflow_sha`;
+   - installs the official Muse CLI before any credential is present;
+   - runs `scripts/ci/muse_review_worker.py fallback --pr N --head SHA`.
+
+   The Muse key is only in that job, never next to the Codex credentials.
+5. The fallback re-reads the PR and proceeds only while it is an open,
+   non-draft, same-repository PR whose live head is still the handed-off head.
+6. It skips a head that already has a Muse review, so each head gets at most one
    paid run. It also skips a diff over 400 KB.
-5. It reads the head commit's diff through the API, from the immutable
+7. It reads the head commit's diff through the API, from the immutable
    `base...head` comparison, and passes it to `muse exec` as delimited,
    untrusted data:
    - no tools: `--preset empty` with shell and writes disabled;
@@ -30,30 +45,34 @@ can count that review as its qualifying review through
    - an empty workspace.
 
    PR code is never checked out or executed.
-6. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
+8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
-7. Before publishing, the worker re-checks the live head.
-8. It posts one review on that commit:
-   - `COMMENT` when clean;
-   - `REQUEST_CHANGES` when blocking.
-9. Only after that, and only while the same head is still live, it dismisses
-   its own earlier request-changes reviews on superseded heads. A run that
-   skips because this head already has a Muse review does the same cleanup. A
-   run that ends without a verdict for this head (oversized diff, model error,
-   moved head) leaves the older veto in place; a failed run shows red in the
-   Actions tab.
+9. Before publishing, the fallback re-checks the live head.
+10. It posts one review on that commit:
+    - `COMMENT` when clean;
+    - `REQUEST_CHANGES` when blocking.
+11. Only after that, and only while the same head is still live, it dismisses
+    its own earlier request-changes reviews on superseded heads. A run that
+    skips because this head already has a Muse review does the same cleanup. A
+    run that ends without a verdict for this head (oversized diff, model error,
+    moved head) leaves the older veto in place; a failed run shows red in the
+    Actions tab.
+
+The `Codex review coverage` check still reports that Codex did not review the
+head; the Muse review is what the auto-merge gate counts.
 
 ## Turning it on
 
 | Setting | Kind | Required | Purpose |
 |---|---|---|---|
-| `MUSE_REVIEW_ENABLED` | variable | yes, `true` | Opt-in; both workflows are skipped (no runner minutes) otherwise |
+| `MUSE_FALLBACK_ENABLED` | variable | yes, `true` | Lets Muse stand in when Codex is low; the fallback job is skipped (no runner minutes) otherwise |
 | `MUSE_CODE_SUBSCRIPTION_KEY` | secret | yes | Tenant-owned Muse Code subscription key |
 | `MUSE_REVIEW_MODEL` | variable | no | `muse-spark-1.3` (default), `muse-ember-1.1` or `muse-wonder-1.0` |
 | `MUSE_REVIEW_RUNNER` | variable | no | JSON runner label; defaults to `"ubuntu-24.04"` |
 
-The worker only runs from the default branch. After merging the pack update,
-set the variable and secret. The next ready PR push requests a review.
+The Codex review lane must already be enabled; the fallback only runs from the
+default branch, inside its worker. After merging the pack update, set the
+variable and secret.
 
 ## Trust model
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """muse_review_leg.py — Muse Code PR review as an auto-merge reviewer leg.
 
-The trusted Muse review worker (`scripts/ci/muse_review_worker.py`, run by the
-default-branch `Muse Trusted Review Worker` workflow) posts ONE formal PR review
-per head commit as `github-actions[bot]`:
+Muse Code is the fallback reviewer of the Codex review function: when the
+default-branch `Codex Trusted Review Worker` finds the Codex subscription low on
+capacity, its Muse fallback job (`scripts/ci/muse_review_worker.py`) posts ONE
+formal PR review per head commit as `github-actions[bot]`:
 
   * `event=COMMENT` with a `clean` publication when Muse found nothing blocking;
   * `event=REQUEST_CHANGES` with a `blocking` publication otherwise.

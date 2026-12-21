@@ -1,4 +1,4 @@
-"""Trusted Muse review worker: admission, freshness, parsing and publication."""
+"""Muse Code fallback for the Codex review function: hand-off, freshness, parsing and publication."""
 
 import importlib.util
 import io
@@ -25,34 +25,29 @@ BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
 
 
-def event(**run):
-    base = {"path": worker.REQUEST_WORKFLOW, "event": "pull_request", "conclusion": "success",
-            "head_sha": HEAD, "head_repository": {"full_name": REPO}, "pull_requests": [{"number": 5}]}
-    base.update(run)
-    return {"workflow_run": base}
+def test_handoff_accepts_the_codex_workers_pr_and_head():
+    assert worker.handoff("5", HEAD) == (5, HEAD)
 
 
-def test_admits_exact_same_repository_request():
-    assert worker.admit(event(), REPO) == (5, HEAD)
-
-
-@pytest.mark.parametrize("change", [
-    {"path": ".github/workflows/other.yml"},
-    {"event": "pull_request_target"},
-    {"conclusion": "failure"},
-    {"head_repository": {"full_name": "fork/repo"}},
-    {"pull_requests": []},
-    {"pull_requests": [{"number": 1}, {"number": 2}]},
-    {"head_sha": "abc"},
+@pytest.mark.parametrize("pr,head", [
+    ("", HEAD), ("0", HEAD), ("05", HEAD), ("-5", HEAD), ("5 6", HEAD), ("5\n", HEAD),
+    ("5", ""), ("5", "abc"), ("5", HEAD.upper()), ("5", HEAD + "\n"),
 ])
-def test_rejects_other_runs_forks_and_ambiguity(change):
-    assert isinstance(worker.admit(event(**change), REPO), str)
+def test_handoff_rejects_anything_but_a_pr_number_and_commit(pr, head):
+    with pytest.raises(ValueError):
+        worker.handoff(pr, head)
 
 
-def test_live_head_requires_open_ready_pr():
-    assert worker.live_head({"state": "open", "draft": False, "head": {"sha": HEAD}}) == HEAD
-    assert worker.live_head({"state": "closed", "draft": False, "head": {"sha": HEAD}}) is None
-    assert worker.live_head({"state": "open", "draft": True, "head": {"sha": HEAD}}) is None
+def pr_payload(state="open", draft=False, repo=REPO, sha=HEAD):
+    return {"state": state, "draft": draft, "head": {"sha": sha, "repo": {"full_name": repo}}}
+
+
+def test_live_head_requires_open_ready_same_repository_pr():
+    assert worker.live_head(pr_payload(), REPO) == HEAD
+    assert worker.live_head(pr_payload(state="closed"), REPO) is None
+    assert worker.live_head(pr_payload(draft=True), REPO) is None
+    assert worker.live_head(pr_payload(repo="fork/repo"), REPO) is None
+    assert worker.live_head({"state": "open", "draft": False, "head": {"sha": HEAD}}, REPO) is None
 
 
 @pytest.mark.parametrize("text", [
@@ -98,7 +93,8 @@ class FakeGitHub:
             return self.reviews
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
-            return {"state": "open", "draft": False, "head": {"sha": sha}, "base": {"ref": "main"}}
+            return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
+                    "base": {"ref": "main"}}
         return {}
 
 
@@ -233,11 +229,13 @@ def test_oversized_diff_skips_without_a_model_run(monkeypatch):
 
 @pytest.mark.parametrize("env,expected", [
     ({}, "disabled"),
-    ({"MUSE_REVIEW_ENABLED": "true"}, "needs GH_TOKEN"),
-    ({"MUSE_REVIEW_ENABLED": "true", "GH_TOKEN": "t"}, "needs GH_TOKEN"),
+    ({"MUSE_REVIEW_ENABLED": "true", "GH_TOKEN": "t", "MUSE_CODE_SUBSCRIPTION_KEY": "k"}, "disabled"),
+    ({"MUSE_FALLBACK_ENABLED": "true"}, "needs GH_TOKEN"),
+    ({"MUSE_FALLBACK_ENABLED": "true", "GH_TOKEN": "t"}, "needs GH_TOKEN"),
 ])
 def test_config_skips_without_opt_in_or_credentials(monkeypatch, env, expected):
-    for name in ("MUSE_REVIEW_ENABLED", "GH_TOKEN", "MUSE_CODE_SUBSCRIPTION_KEY", "MUSE_REVIEW_MODEL"):
+    for name in ("MUSE_FALLBACK_ENABLED", "MUSE_REVIEW_ENABLED", "GH_TOKEN", "MUSE_CODE_SUBSCRIPTION_KEY",
+                 "MUSE_REVIEW_MODEL"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -245,7 +243,7 @@ def test_config_skips_without_opt_in_or_credentials(monkeypatch, env, expected):
 
 
 def test_config_rejects_unknown_model(monkeypatch):
-    monkeypatch.setenv("MUSE_REVIEW_ENABLED", "true")
+    monkeypatch.setenv("MUSE_FALLBACK_ENABLED", "true")
     monkeypatch.setenv("GH_TOKEN", "t")
     monkeypatch.setenv("MUSE_CODE_SUBSCRIPTION_KEY", "k")
     monkeypatch.setenv("MUSE_REVIEW_MODEL", "gpt-5")
@@ -255,37 +253,56 @@ def test_config_rejects_unknown_model(monkeypatch):
 
 def test_main_fails_safely(monkeypatch, capsys):
     monkeypatch.setattr(worker, "run", lambda args: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert worker.main(["run"]) == 2
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 2
     assert "failed safely" in capsys.readouterr().out
+
+
+def test_disabled_fallback_skips_before_validating_or_calling_github(monkeypatch, capsys):
+    monkeypatch.delenv("MUSE_FALLBACK_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "_api", lambda *a, **k: pytest.fail("disabled fallback reached GitHub"))
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 0
+    assert "Skipped: Muse fallback is disabled" in capsys.readouterr().out
+
+
+def test_enabled_fallback_reviews_exactly_the_handed_off_head(monkeypatch):
+    for name, value in {"MUSE_FALLBACK_ENABLED": "true", "GH_TOKEN": "t", "MUSE_CODE_SUBSCRIPTION_KEY": "k",
+                        "GITHUB_REPOSITORY": REPO}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("MUSE_REVIEW_MODEL", raising=False)
+    seen = []
+    monkeypatch.setattr(worker, "review", lambda args, *rest: seen.append(rest) or 0)
+    assert worker.main(["fallback", "--pr", "5", "--head", HEAD]) == 0
+    assert seen == [(REPO, 5, HEAD, "t", "k", worker.DEFAULT_MODEL)]
 
 
 def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
 
 
-def test_request_workflow_has_no_credentials_and_is_opt_in():
-    data = workflow("muse-pr-review.yml")
-    assert data["name"] == "Muse PR Review"
-    assert data["permissions"] == {"contents": "read"}
-    job = data["jobs"]["request"]
-    assert "vars.MUSE_REVIEW_ENABLED == 'true'" in job["if"] and "draft != true" in job["if"]
-    assert "secrets." not in (ROOT / ".github/workflows/muse-pr-review.yml").read_text()
+def test_there_is_one_review_function_and_no_separate_muse_lane():
+    for name in ("muse-pr-review.yml", "muse-review-worker.yml"):
+        assert not (ROOT / ".github/workflows" / name).exists()
+    texts = [path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml")]
+    assert sum("muse_review_worker.py" in text for text in texts) == 1
 
 
-def test_worker_runs_trusted_revision_only_and_installs_before_the_secret():
-    text = (ROOT / ".github/workflows/muse-review-worker.yml").read_text()
-    data = workflow("muse-review-worker.yml")
-    assert data[True]["workflow_run"]["workflows"] == ["Muse PR Review"]
-    gate, *steps = data["jobs"]["review"]["steps"]
-    assert gate["id"] == "gate" and "secrets." not in str(gate)
-    assert '"$WR_HEAD_REPO_ID" != "$REPO_ID"' in gate["run"]
-    assert all(step["if"] == "steps.gate.outputs.skip != 'true'" for step in steps)
-    assert steps[0]["with"]["ref"] == "${{ github.workflow_sha }}"
-    assert steps[0]["with"]["persist-credentials"] is False
-    assert "env" not in steps[1] and "install-muse-cli.sh" in steps[1]["run"]
-    assert steps[2]["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
-    assert text.count("secrets.") == 1 and "head_sha }}\n" not in steps[0]["with"]["ref"]
-    assert data["permissions"] == {"contents": "read", "pull-requests": "write"}
+def test_muse_runs_only_as_the_codex_workers_low_capacity_fallback():
+    data = workflow("codex-review-worker.yml")
+    execute, job = data["jobs"]["execute"], data["jobs"]["muse_fallback"]
+    assert execute["outputs"]["muse_fallback"] == "${{ steps.worker.outputs.muse_fallback }}"
+    assert job["needs"] == "execute"
+    assert "needs.execute.outputs.muse_fallback == 'true'" in job["if"]
+    assert "vars.MUSE_FALLBACK_ENABLED == 'true'" in job["if"]
+    assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
+    checkout, install, review = job["steps"]
+    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert "env" not in install and "install-muse-cli.sh" in install["run"]
+    assert review["env"]["MUSE_CODE_SUBSCRIPTION_KEY"] == "${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}"
+    assert review["env"]["HEAD_SHA"] == "${{ needs.execute.outputs.head_sha }}"
+    assert review["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"')
+    # The Muse key reaches only the Muse step; the Codex job never sees it.
+    assert "MUSE_CODE_SUBSCRIPTION_KEY" not in str(execute)
 
 
 def test_installer_drops_credentials_before_download():
@@ -347,8 +364,8 @@ def test_old_cli_is_refused_before_the_key_is_injected(fake_muse, monkeypatch):
 
 
 def test_worker_run_name_carries_the_pr_scope_the_gate_followup_parses():
-    data = workflow("muse-review-worker.yml")
-    assert data["run-name"] == ("Muse Trusted Review [pr=${{ github.event.workflow_run.pull_requests[0].number }} "
+    data = workflow("codex-review-worker.yml")
+    assert data["run-name"] == ("Codex Trusted Review [pr=${{ github.event.workflow_run.pull_requests[0].number }} "
                                 "sha=${{ github.event.workflow_run.head_sha }}]")
 
 

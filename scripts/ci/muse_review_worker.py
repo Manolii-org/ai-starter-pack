@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Trusted Muse Code PR review worker (default-branch `workflow_run` only).
+"""Muse Code fallback reviewer for the Codex review function.
 
-The PR-side `Muse PR Review` workflow carries no credentials; when it completes,
-the default-branch `Muse Trusted Review Worker` runs this file from the trusted
-workflow revision. It:
+Codex is the primary reviewer. The default-branch `Codex Trusted Review Worker`
+runs this file (from its trusted revision, in a separate job) only when its own
+trusted Codex run reported the code lane for an admitted head blocked because
+the Codex subscription is low on capacity (`codex_review_worker.result_outputs`).
+Muse inherits that admission: the same request workflow, enable switches,
+same-repository and non-draft checks and `skip-ai-review` opt-out. It:
 
-1. admits only a same-repository, non-draft, open PR whose live head still
-   equals the requesting run's head, from the exact request workflow file;
+1. re-reads the PR and proceeds only while it is an open, non-draft,
+   same-repository PR whose live head is still the handed-off head;
 2. skips a head that already has a trusted Muse review (one paid run per head);
 3. fetches the diff of the admitted head commit through the API, from the
    immutable `base...head` comparison (PR code is never checked out or run);
@@ -45,7 +48,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import muse_review_leg as leg
 
-REQUEST_WORKFLOW = ".github/workflows/muse-pr-review.yml"
 MODELS = ("muse-spark-1.3", "muse-ember-1.1", "muse-wonder-1.0")
 DEFAULT_MODEL = "muse-spark-1.3"
 MAX_DIFF_BYTES = 400_000
@@ -137,26 +139,11 @@ def _reviews(repo: str, number: int, token: str) -> list:
         page += 1
 
 
-def _request_problem(run: dict, repo: str) -> str | None:
-    head_repo = (run.get("head_repository") or {}).get("full_name")
-    problems = (
-        (run.get("path") != REQUEST_WORKFLOW or run.get("event") != "pull_request",
-         "not the Muse review request workflow"),
-        (run.get("conclusion") != "success", "request run did not succeed"),
-        (head_repo != repo or len(run.get("pull_requests") or []) != 1,
-         "fork or ambiguous pull request; Muse reviews same-repository PRs only"),
-        (not leg._SHA.fullmatch(str(run.get("head_sha") or "")), "request run has no head commit"),
-    )
-    return next((reason for failed, reason in problems if failed), None)
-
-
-def admit(event: dict, repo: str) -> tuple[int, str] | str:
-    """(pr number, head sha) for an admissible request run, else a skip reason."""
-    run = event.get("workflow_run") or {}
-    problem = _request_problem(run, repo)
-    if problem:
-        return problem
-    return int(run["pull_requests"][0]["number"]), run["head_sha"]
+def handoff(pr: str, head: str) -> tuple[int, str]:
+    """The PR number and head commit the Codex worker handed off, validated."""
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", pr or "") or not leg._SHA.fullmatch(head or ""):
+        raise ValueError("Codex hand-off needs a PR number and a 40-character head commit")
+    return int(pr), head
 
 
 def head_diff_path(repo: str, pr: dict, head: str) -> str:
@@ -167,10 +154,14 @@ def head_diff_path(repo: str, pr: dict, head: str) -> str:
     return f"/repos/{repo}/compare/{urllib.parse.quote(base, safe='/')}...{head}"
 
 
-def live_head(pr: dict) -> str | None:
+def live_head(pr: dict, repo: str) -> str | None:
+    """The live head of an open, non-draft, same-repository PR; otherwise None."""
     if pr.get("state") != "open" or pr.get("draft"):
         return None
-    return (pr.get("head") or {}).get("sha")
+    head = pr.get("head") or {}
+    if (head.get("repo") or {}).get("full_name") != repo:
+        return None
+    return head.get("sha")
 
 
 def already_reviewed(reviews: list, head: str) -> bool:
@@ -293,11 +284,11 @@ def _run_muse(runtime, text: str, model: str, key: str, timeout: int) -> str:
 
 def _config() -> tuple[str, str, str] | str:
     """(GitHub token, subscription key, model), or a skip reason."""
-    if os.environ.get("MUSE_REVIEW_ENABLED") != "true":
-        return "Muse review is disabled (vars.MUSE_REVIEW_ENABLED != 'true')"
+    if os.environ.get("MUSE_FALLBACK_ENABLED") != "true":
+        return "Muse fallback is disabled (vars.MUSE_FALLBACK_ENABLED != 'true')"
     token, key = os.environ.get("GH_TOKEN", ""), os.environ.get("MUSE_CODE_SUBSCRIPTION_KEY", "").strip()
     if not token or not key:
-        return "Muse review needs GH_TOKEN and the MUSE_CODE_SUBSCRIPTION_KEY secret"
+        return "Muse fallback needs GH_TOKEN and the MUSE_CODE_SUBSCRIPTION_KEY secret"
     model = os.environ.get("MUSE_REVIEW_MODEL") or DEFAULT_MODEL
     if model not in MODELS:
         raise ValueError(f"MUSE_REVIEW_MODEL must be one of {', '.join(MODELS)}")
@@ -306,15 +297,12 @@ def _config() -> tuple[str, str, str] | str:
 
 def run(args) -> int:
     config = _config()
-    repo = os.environ["GITHUB_REPOSITORY"]
-    admitted = config if isinstance(config, str) else admit(
-        json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()), repo)
-    if isinstance(admitted, str):
-        print(f"Skipped: {admitted}.")
+    if isinstance(config, str):
+        print(f"Skipped: {config}.")
         return 0
     token, key, model = config
-    number, head = admitted
-    return review(args, repo, number, head, token, key, model)
+    number, head = handoff(args.pr, args.head)
+    return review(args, os.environ["GITHUB_REPOSITORY"], number, head, token, key, model)
 
 
 def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
@@ -324,7 +312,7 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
     after listing, so a newer head's veto published meanwhile is never dismissed.
     """
     reviews = _reviews(repo, number, token)
-    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token)) != head:
+    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo) != head:
         print("Skipped cleanup: the PR moved to a newer head.")
         return
     for stale in stale_blocking(reviews, head):
@@ -336,8 +324,8 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
 
 def review(args, repo: str, number: int, head: str, token: str, key: str, model: str) -> int:
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    if live_head(pr) != head:
-        print("Skipped: the PR is closed, a draft, or has a newer head.")
+    if live_head(pr, repo) != head:
+        print("Skipped: the PR is closed, a draft, from a fork, or has a newer head.")
         return 0
     if already_reviewed(_reviews(repo, number, token), head):
         print("Skipped: Muse already reviewed this head.")
@@ -350,7 +338,7 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
     event, body = render(result, head, model)
-    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token)) != head:
+    if live_head(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo) != head:
         print("Skipped publish: the head moved during the review.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
@@ -362,7 +350,9 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("run",))
+    parser.add_argument("command", choices=("fallback",))
+    parser.add_argument("--pr", required=True, help="PR number handed off by the Codex worker")
+    parser.add_argument("--head", required=True, help="head commit handed off by the Codex worker")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args(argv)
     try:
