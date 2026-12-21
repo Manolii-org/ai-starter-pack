@@ -33,6 +33,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import codex_automation_context as automation_context
 import codex_automation_custody as custody
 import codex_automation_hosted as hosted
 import codex_automation_receipts as receipts
@@ -58,6 +59,7 @@ MAX_PR_TITLE_BYTES = 1024
 MAX_PR_BODY_BYTES = 64 * 1024
 # Demand shaping (opt-in `skip_paths`): fixed reason, never PR-derived text.
 DEMAND_SKIPPED_PATHS = "demand_skipped_paths"
+REVIEW_EXCLUDED_ALL_PATHS = "review_excluded_all_paths"
 MAX_SKIP_GLOBS = 32
 MAX_GLOB_CHARS = 200
 MAX_PATH_CHARS = 1024
@@ -83,6 +85,7 @@ def policy():
     """Controller policy: a pure local read (no network), validated before admission."""
     value = _policy_document()
     _demand_policy(value)
+    review_exclusions(value)
     return value
 
 
@@ -199,6 +202,7 @@ def context_document(target, config, role, run_id, run_attempt, roles=None):
         "controller_run_id": run_id,
         "controller_run_attempt": run_attempt,
         "selected_roles": sorted(config["roster"] if roles is None else roles),
+        "review_exclude_paths": list(review_exclusions(config)),
     }
 
 
@@ -360,7 +364,7 @@ def independence_hold(github, target, config, pr_meta):
 
 
 def _valid_glob(glob):
-    return isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS and not any(c in glob for c in "\x00\n\r")
+    return automation_context.valid_glob(glob)
 
 
 def _demand_policy(value):
@@ -374,46 +378,18 @@ def _demand_policy(value):
     return tuple(globs)
 
 
-def _segment_match(pattern, text):
-    """``*`` and ``?`` within one path segment; iterative, no regex backtracking
-    (the matched names are attacker-chosen)."""
-    p = t = 0
-    star = mark = -1
-    while t < len(text):
-        if p < len(pattern) and pattern[p] == "*":
-            star, mark = p, t
-            p += 1
-        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == text[t]):
-            p += 1
-            t += 1
-        elif star >= 0:
-            mark += 1
-            t, p = mark, star + 1
-        else:
-            return False
-    return not pattern[p:].strip("*")
+def review_exclusions(value):
+    """Validated opt-in ``review_exclude_paths`` (pure; called from ``policy()``).
+
+    At most 32 distinct glob strings; absent or empty is off. Protected CI,
+    agent and instruction paths are never excluded, whatever the globs say."""
+    globs = value.get("review_exclude_paths", [])
+    if not automation_context.valid_globs(globs):
+        raise Incomplete("controller_policy_invalid")
+    return tuple(globs)
 
 
-def _advance(segment, last, reach, parts):
-    """``reach[j]``: the pattern so far matches the first ``j`` path segments.
-    ``**`` is zero or more segments, but at least one when it ends the glob
-    (``docs/**`` is the tree below ``docs``, not a file named ``docs``)."""
-    if segment != "**":
-        return [False] + [reach[j - 1] and _segment_match(segment, parts[j - 1]) for j in range(1, len(parts) + 1)]
-    out, seen = [], False
-    for ok in reach:
-        before, seen = seen, seen or ok
-        out.append(before if last else seen)
-    return out
-
-
-def glob_matches(glob, path):
-    parts = path.split("/")
-    reach = [True] + [False] * len(parts)
-    segments = glob.split("/")
-    for index, segment in enumerate(segments):
-        reach = _advance(segment, index == len(segments) - 1, reach, parts)
-    return reach[-1]
+glob_matches = automation_context.glob_matches
 
 
 def _listed_names(rows):
@@ -462,15 +438,26 @@ def demand_hold(github, target, config):
 
     Runs only after admission, spends no model work and claims no custody. Any
     doubt (no opt-in, API error, partial or oversized listing) means: assess."""
-    globs = _demand_policy(config)
-    if not globs:
+    globs, excluded = _demand_policy(config), review_exclusions(config)
+    if not globs and not excluded:
         return None
     try:
         paths = changed_paths(github, target)
     except (Incomplete, OSError, ValueError):
         return None
-    if paths and all(len(p) <= MAX_PATH_CHARS and any(glob_matches(g, p) for g in globs) for p in paths):
-        return {"state": "held", "reason": DEMAND_SKIPPED_PATHS}
+    if not paths or any(len(p) > MAX_PATH_CHARS for p in paths):
+        return None
+    reason = _path_hold_reason(paths, globs, excluded)
+    return {"state": "held", "reason": reason} if reason else None
+
+
+def _path_hold_reason(paths, globs, excluded):
+    """Fixed hold reason for a complete, bounded listing, else None."""
+    if globs and all(any(glob_matches(g, p) for g in globs) for p in paths):
+        return DEMAND_SKIPPED_PATHS
+    # Nothing would be left for the reviewers: never report that as reviewed.
+    if all(automation_context.review_excluded(excluded, p) for p in paths):
+        return REVIEW_EXCLUDED_ALL_PATHS
     return None
 
 
@@ -757,8 +744,32 @@ def write_packet(target, directory, output):
             "summary": output.get("summary", ""), "packet_dir": str(packet)}
 
 
+MAX_REPORTED_EXCLUSIONS = 1000
+
+
+def reported_exclusions(result):
+    """The assessment's owner-excluded paths: a sorted list, or None if malformed."""
+    value = (result.get("passes", {}).get("assessment") or {}).get("excluded_paths", [])
+    if (not isinstance(value, list) or len(value) > MAX_REPORTED_EXCLUSIONS
+            or any(not isinstance(n, str) or not 0 < len(n) <= MAX_PATH_CHARS for n in value)):
+        return None
+    return sorted(set(value))
+
+
 def revision_coverage(target, result, run_id, run_attempt):
-    """Summarize one admitted execution. Never used for publication or custody."""
+    """Summarize one admitted execution. Never used for publication or custody.
+
+    Paths the owner's ``review_exclude_paths`` left out are listed, so a
+    complete status always states the scope the reviewers actually saw."""
+    coverage = _revision_coverage(target, result, run_id, run_attempt)
+    excluded = reported_exclusions(result)
+    if excluded is None:
+        coverage.update(status="incomplete", reason="excluded_paths_invalid")
+    coverage["excluded_paths"] = excluded or []
+    return coverage
+
+
+def _revision_coverage(target, result, run_id, run_attempt):
     binding = {k: target[k] for k in ("repository", "pull_request", "base_sha", "head_sha")}
     binding.update(controller_run_id=run_id, controller_run_attempt=run_attempt)
     passes = result.get("passes", {})
@@ -833,8 +844,18 @@ def comment_body(target, result):
             lines.append(f"**Advisory:** {_safe(item.get('detail', ''), 500)}")
         elif item.get("action") == "no_findings":
             lines.append("**Judge verdict:** no surviving findings")
+    lines += _exclusion_lines(result)
     lines += ["", "_Advisory only; never a required check. Held roles are missing coverage, not a pass._"]
     return "\n".join(lines)
+
+
+def _exclusion_lines(result):
+    """A count only: excluded names are PR-derived and stay in review-coverage.json."""
+    excluded = reported_exclusions(result)
+    if not excluded:
+        return []
+    return ["", f"**Not reviewed (owner policy `review_exclude_paths`):** {len(excluded)} changed file(s); "
+                "listed in the run's review-coverage.json."]
 
 
 def _publish(github, target, result):

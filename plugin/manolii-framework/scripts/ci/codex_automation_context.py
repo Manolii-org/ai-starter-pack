@@ -12,6 +12,79 @@ FIELDS = frozenset({"schema", "repository", "pull_request", "base_sha", "head_sh
                     "data_sensitivity", "reasoning_effort", "controller_run_id",
                     "controller_run_attempt", "selected_roles"})
 ROLES = frozenset({"assessment", "triage", "critic", "judge", "implementation", "autofix"})
+# Optional: owner-declared paths left out of the model-reviewed diff. Absent
+# means none, so hosts that predate it stay valid.
+OPTIONAL_FIELDS = frozenset({"review_exclude_paths"})
+MAX_GLOBS = 32
+MAX_GLOB_CHARS = 200
+# Never excluded, whatever the owner's globs say: CI, agent and instruction
+# surfaces stay in front of the reviewers and the classifier's deployment floor.
+PROTECTED_PREFIXES = (".github/", ".claude/", ".ai/", ".cursor/", ".codex/", ".agents/")
+PROTECTED_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "CODEOWNERS", ".coderabbit.yaml", ".mcp.json"})
+
+
+def valid_glob(glob):
+    return isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS and not any(c in glob for c in "\x00\n\r")
+
+
+def valid_globs(globs):
+    return (isinstance(globs, list) and len(globs) <= MAX_GLOBS
+            and all(valid_glob(g) for g in globs) and len(set(globs)) == len(globs))
+
+
+def _segment_match(pattern, text):
+    """``*`` and ``?`` within one path segment; iterative, no regex backtracking
+    (the matched names are attacker-chosen)."""
+    p = t = 0
+    star = mark = -1
+    while t < len(text):
+        if p < len(pattern) and pattern[p] == "*":
+            star, mark = p, t
+            p += 1
+        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == text[t]):
+            p += 1
+            t += 1
+        elif star >= 0:
+            mark += 1
+            t, p = mark, star + 1
+        else:
+            return False
+    return not pattern[p:].strip("*")
+
+
+def _advance(segment, last, reach, parts):
+    """``reach[j]``: the pattern so far matches the first ``j`` path segments.
+    ``**`` is zero or more segments, but at least one when it ends the glob
+    (``docs/**`` is the tree below ``docs``, not a file named ``docs``)."""
+    if segment != "**":
+        return [False] + [reach[j - 1] and _segment_match(segment, parts[j - 1]) for j in range(1, len(parts) + 1)]
+    out, seen = [], False
+    for ok in reach:
+        before, seen = seen, seen or ok
+        out.append(before if last else seen)
+    return out
+
+
+def glob_matches(glob, path):
+    parts = path.split("/")
+    reach = [True] + [False] * len(parts)
+    segments = glob.split("/")
+    for index, segment in enumerate(segments):
+        reach = _advance(segment, index == len(segments) - 1, reach, parts)
+    return reach[-1]
+
+
+def review_protected(path):
+    """True for a path that must stay in the reviewed diff (any directory level)."""
+    parts = path.split("/")
+    if parts[-1] in PROTECTED_NAMES:
+        return True
+    return any("/".join(parts[i:]).startswith(PROTECTED_PREFIXES) for i in range(len(parts)))
+
+
+def review_excluded(globs, path):
+    """True when an owner glob matches ``path`` and it is not protected."""
+    return bool(globs) and not review_protected(path) and any(glob_matches(g, path) for g in globs)
 
 
 def _pairs(rows):
@@ -27,6 +100,14 @@ def _constant(_value):
     raise ValueError("subscription_context_unavailable")
 
 
+def _valid_lists(value):
+    roles = value["selected_roles"]
+    return (isinstance(roles, list) and len(roles) <= 100
+            and all(isinstance(v, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", v) for v in roles)
+            and len(set(roles)) == len(roles)
+            and valid_globs(value.get("review_exclude_paths", [])))
+
+
 def read_context(path=CONTEXT, environ=None):
     env = os.environ if environ is None else environ
     try:
@@ -40,7 +121,8 @@ def read_context(path=CONTEXT, environ=None):
     except (OSError, ValueError, RecursionError):
         raise ValueError("subscription_context_unavailable") from None
     if (
-        not isinstance(value, dict) or set(value) != FIELDS or value.get("schema") != SCHEMA
+        not isinstance(value, dict) or set(value) - OPTIONAL_FIELDS != FIELDS
+        or value.get("schema") != SCHEMA
         or not isinstance(value.get("repository"), str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value["repository"])
         or any(type(value.get(k)) is not int or value[k] <= 0
@@ -52,10 +134,7 @@ def read_context(path=CONTEXT, environ=None):
         or value.get("reasoning_effort") not in ("medium", "xhigh")
     ):
         raise ValueError("subscription_context_invalid")
-    roles = value["selected_roles"]
-    if (not isinstance(roles, list) or len(roles) > 100
-            or any(not isinstance(v, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", v) for v in roles)
-            or len(set(roles)) != len(roles)):
+    if not _valid_lists(value):
         raise ValueError("subscription_context_invalid")
     expected = {"repository": "GITHUB_REPOSITORY", "pull_request": "PR_NUMBER",
                 "base_sha": "PR_BASE_SHA", "head_sha": "PR_HEAD_SHA",

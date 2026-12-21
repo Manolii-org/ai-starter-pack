@@ -429,6 +429,34 @@ PR's `changed_files` and is below 3000. A partial, capped, failed or empty
 listing never skips; the PR is assessed as usual. Absent or an empty list is
 off. Example: `"skip_paths": ["docs/**", "**/*.md"]`.
 
+**Review exclusions (optional, off by default).** `skip_paths` decides whether
+a PR is assessed at all. `review_exclude_paths` (same glob syntax and limits:
+at most 32 distinct globs) decides which changed files are left out of the
+diff the classifier and the reviewers see. It is meant for generated output
+that is already reviewed at its source, for example a regenerated
+`docs/openapi.json`, which can push a large promotion PR over the input budget
+and end it with `diff_too_large`.
+
+- The globs come only from the trusted default-branch policy. A PR cannot
+  change its own review scope.
+- Protected paths are always reviewed, at any directory level, whatever the
+  globs say: `.github/`, `.claude/`, `.ai/`, `.cursor/`, `.codex/`, `.agents/`,
+  and files named `AGENTS.md`, `CLAUDE.md`, `CODEOWNERS`, `.coderabbit.yaml`
+  or `.mcp.json`.
+- Each side of a rename is judged separately, so moving a file into an
+  excluded tree still shows its removal from the old path. A name that is
+  not valid UTF-8 is never excluded.
+- The size check runs on the reduced diff.
+- When no changed file would be left to review, the run ends `held` with
+  `review_excluded_all_paths`, before consent, custody or model work. It is
+  never reported as reviewed.
+- More than 1000 excluded files hold with `review_exclusions_over_budget`.
+- `review-coverage.json` lists every excluded path as `excluded_paths`, so a
+  `complete` status always states the scope the reviewers saw. The advisory
+  comment gives only the count, because the names come from the PR.
+
+Example: `"review_exclude_paths": ["docs/openapi.json", "**/*.lock"]`.
+
 Not implemented, with the reason:
 
 - `skip_renovate_patch`: the shared Renovate preset (`default.json`) neither
