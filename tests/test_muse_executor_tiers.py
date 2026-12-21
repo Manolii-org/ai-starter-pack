@@ -416,6 +416,55 @@ def test_default_contract_still_reports_blocked_without_a_receipt(tmp_path, monk
     assert not (tmp_path / "artifacts").exists()
 
 
+@pytest.mark.parametrize("signal_number", [9, 15])
+def test_signal_death_is_never_blocked_quota_whatever_stderr_says(tmp_path, signal_number):
+    errors, trace = tmp_path / "stderr.txt", tmp_path / "trace.jsonl"
+    errors.write_text((FIXTURES / "quota_exhausted.stderr.txt").read_text())
+    trace.write_text("")
+    saved = {"status": "failed", "exit_code": -signal_number}
+    code = muse.master_contract_fields(saved, stopped=None, trace=trace, errors=errors)
+    assert (code, saved["status"], saved["exit_code"], saved["provider_signal"]) == (2, "failed", 2, signal_number)
+    assert saved["error"] != "subscription quota exhausted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="shebang interpreter lookup")
+@pytest.mark.parametrize("contract", ["master", "pack"])
+def test_cli_that_cannot_be_launched_is_a_setup_refusal(tmp_path, monkeypatch, capsys, contract):
+    env = support.fake_cli(tmp_path, "success.jsonl")
+    broken = tmp_path / "broken-bin"
+    broken.mkdir()
+    cli = broken / "muse"
+    cli.write_text("#!/nonexistent/interpreter\n")  # `which` finds it; exec cannot start it
+    cli.chmod(0o755)
+    env["PATH"] = str(broken)
+    monkeypatch.setattr(os, "environ", env)
+    extra = ("--status-contract", "master") if contract == "master" else ()
+    assert muse.main(cli_args(tmp_path, *extra)) == 2
+    printed = json.loads(capsys.readouterr().out)
+    # The master report carries the reason as auth_check; the default one as error.
+    assert "could not be started" in printed["auth_check" if contract == "master" else "error"]
+    if contract == "master":
+        assert printed["status"] == receipt(tmp_path)["status"] == "blocked_auth"
+    else:  # the default response is unchanged: blocked, no receipt
+        assert printed["status"] == "blocked" and not (tmp_path / "artifacts").exists()
+    assert not (tmp_path / "seen.json").exists()
+
+
+def test_refusal_that_cannot_finish_its_receipt_releases_its_claim(tmp_path, monkeypatch):
+    real_open = os.open
+
+    def refuse_receipt(path, *args, **kwargs):
+        if Path(path).name == "receipt.json":
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(muse.os, "open", refuse_receipt)
+    output = tmp_path / "attempt"
+    assert muse.save_refusal(output, {"status": "blocked_auth"}) == "refusal receipt not saved: Permission denied"
+    # The directory this refusal created is gone, so a corrected retry starts cleanly.
+    assert not output.exists()
+
+
 # --- fixtures ----------------------------------------------------------------
 
 @pytest.mark.parametrize("name", sorted(EXPECTED["quota"]))

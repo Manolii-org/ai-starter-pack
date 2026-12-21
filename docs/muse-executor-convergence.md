@@ -77,12 +77,17 @@ The fixtures are built from the documented envelope, not captured from a live CL
    accepts today reaches the Pack on a probe. The adapter keeps its own CLI so no
    workflow changes.
 3. Vendor or pin the Pack script (SHA-pinned like other Pack components) and its fixtures;
-   run `muse-executor-parity.py --require-master` in master CI **before** cutover.
+   run `muse-executor-parity.py --master-root <master checkout> --require-master` in
+   master CI **before** cutover (without `--master-root` it reports `skipped`).
    Parity imports the worker's own parser, probe and usage helpers, so it can only
    run while they exist: it compares parsing and tier outcomes, not the adapter.
-4. Check the adapter's externally visible results separately. Its tests assert
-   statuses, exit codes and receipt fields against the recorded fixtures in
-   `tests/fixtures/muse/expected.json`, which outlive the worker. The canary asserts
+4. Check the adapter's externally visible results separately. The recorded streams
+   in `tests/fixtures/muse/` outlive the worker, but `expected.json` holds only
+   parser, quota, usage and served-model expectations: the same stream gives a
+   different status for a different provider exit code. So each adapter test states
+   its provider exit code (or stop reason) as an input, and takes the expected
+   status, exit code and receipt fields from the master column of the
+   status-contract table in `docs/muse-subscription.md`. The canary asserts
    `served_model`, `billing_mode`, `runtime_provider` and `allow_usage_priced_api`,
    all preserved; `task_tier` is new.
 5. Delete the duplicated parser, probe and usage code from master once parity is green
@@ -94,6 +99,8 @@ The fixtures are built from the documented envelope, not captured from a live CL
 
 An older executor does not know the probe, schema, tier or status-contract
 markers in a receipt. It could reuse an opt-in run's directory as an ordinary
-result. Before rolling back to a release without them, delete (or move aside)
-every output directory written with `--probe`, `--output-schema`, `--task-tier`
-or `--status-contract master`. Use new operation IDs for any re-run.
+result. Before rolling back to a release without them, move every output
+directory written with `--probe`, `--output-schema`, `--task-tier` or
+`--status-contract master` out of the executor's output path. Keep them, because
+an incomplete paid run's receipt and trace are its reconciliation evidence;
+delete one only after it has been reconciled. Use new operation IDs for any re-run.

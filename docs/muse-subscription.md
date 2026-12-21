@@ -113,14 +113,14 @@ this executor unchanged:
 | --- | --- | --- |
 | Completed with verified terminal | `completed`, exit 0 | same |
 | Dry run | `dry_run`, exit 0 | same |
-| Forbidden env, missing key, CLI absent/old/unattested, model not allowed | stdout `{"status":"blocked"}`, no receipt, exit 2 | `blocked_auth` receipt saved in an operation directory it creates exclusively (only printed on `--dry-run`). If the directory already exists or cannot be written, nothing is saved and the printed report adds `receipt_saved: false` and `receipt_error`. Exit 2 |
+| Forbidden env, missing key, CLI absent/old/unattested or unable to start, model not allowed | stdout `{"status":"blocked"}`, no receipt, exit 2 | `blocked_auth` receipt saved in an operation directory it creates exclusively (only printed on `--dry-run`). If the directory already exists or cannot be written, nothing is saved and the printed report adds `receipt_saved: false` and `receipt_error`; a directory it created but could not finish writing is removed again. Exit 2 |
 | Other refused setup (empty prompt, workdir, unreconciled directory) | `blocked`, exit 2 | same as default |
 | Provider failed or no completed terminal | `failed`, exit 2 | `failed`, exit is the provider's positive code, else 2 |
-| Nonzero exit whose stderr names a quota, rate or plan limit | `failed`, exit 2 | `blocked_quota`, exit is the provider's code |
+| Positive exit whose stderr names a quota, rate or plan limit | `failed`, exit 2 | `blocked_quota`, exit is the provider's code |
 | Timeout | `timed_out` (receipt exit 124), exit 2 | `failed`, `stop_reason=timed_out`, exit 124 |
 | Provider cannot start after preflight | `startup_failed` (receipt 127), exit 2 | `failed`, `stop_reason=startup_failed`, exit 127 |
 | SIGINT/SIGTERM cancellation of the executor | `interrupted` (receipt 143), exit 2 | `failed`, `stop_reason=interrupted`, exit 143; never `blocked_quota` |
-| Provider killed by a signal | `interrupted` or `failed` (receipt holds the negative status), exit 2 | `failed`, receipt `exit_code` 2 plus `provider_signal`, exit 2 |
+| Provider killed by a signal | `interrupted` or `failed` (receipt holds the negative status), exit 2 | `failed` (never `blocked_quota`, whatever stderr says), receipt `exit_code` 2 plus `provider_signal`, exit 2 |
 
 Under the master contract the receipt also carries `auth_check` and
 `subscription_plan`, a failed receipt carries `error`, and a well-formed

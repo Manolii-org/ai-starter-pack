@@ -422,10 +422,12 @@ def master_contract_fields(receipt: dict, *, stopped: str | None, trace: Path, e
     if stopped:
         receipt["stop_reason"] = stopped
         receipt["status"] = "failed"
-    # Only the provider's own nonzero exit can mean blocked_quota. A timeout, a
-    # failed start or a cancellation keeps its stop reason, and the normalized
-    # fallback code (2) for a zero exit without a terminal stays failed.
-    quota = stopped is None and bool(provider_code) and quota_exhausted(read_tail(errors))
+    # Only the provider's own positive exit can mean blocked_quota. A timeout, a
+    # failed start or a cancellation keeps its stop reason, a signal death
+    # (negative status) stays failed, and so does the normalized fallback code (2)
+    # for a zero exit without a terminal.
+    quota = (stopped is None and provider_code is not None and provider_code > 0
+             and quota_exhausted(read_tail(errors)))
     if quota:
         receipt["status"] = "blocked_quota"
     if receipt["status"] != "completed":
@@ -494,22 +496,26 @@ def operation_identity(args, prompt: str, workdir: Path, model: str, schema_text
     return identity
 
 
+def run_preflight(command: list[str], clean: dict, label: str) -> subprocess.CompletedProcess:
+    """Run one preflight probe; a probe that cannot start or answer is a setup refusal."""
+    try:
+        return subprocess.run(command, env=clean, capture_output=True, text=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise SetupBlocked(f"Muse CLI {label} did not answer within 15 seconds") from exc
+    except OSError as exc:
+        # e.g. an executable script whose interpreter is missing: `which` finds it,
+        # but it cannot be launched.
+        raise SetupBlocked(f"Muse CLI {label} could not be started: {exc.strerror or type(exc).__name__}") from exc
+
+
 def preflight_cli(executable: str, clean: dict, receipt: dict) -> None:
     """Attest version and sandbox default before any credential is injected."""
-    try:
-        version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
-                                 text=True, timeout=15, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise SetupBlocked("Muse CLI --version did not answer within 15 seconds") from exc
+    version = run_preflight([executable, "--version"], clean, "--version")
     version_text = (version.stdout + version.stderr).strip()
     match = re.search(r"\bmuse(?:\s+code)?\s+(\d+)\.(\d+)\.(\d+)\b", version_text, re.IGNORECASE)
     if version.returncode or not match or tuple(map(int, match.groups())) < (1, 4, 9):
         raise SetupBlocked("Muse CLI 1.4.9 or newer is required before credential injection")
-    try:
-        help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
-                                     text=True, timeout=15, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise SetupBlocked("Muse CLI exec --help did not answer within 15 seconds") from exc
+    help_result = run_preflight([executable, "exec", "--help"], clean, "exec --help")
     help_text = help_result.stdout + help_result.stderr
     if help_result.returncode or "sandbox are ON by default" not in help_text:
         raise SetupBlocked("Installed CLI does not attest the expected sandbox default")
@@ -644,14 +650,31 @@ def save_refusal(output: Path, receipt: dict) -> str | None:
         return "operation directory already exists; refusal receipt not saved"
     except OSError as exc:
         return f"refusal receipt not saved: {exc.strerror or type(exc).__name__}"
+    receipt_path = output / "receipt.json"
     try:
         output.chmod(0o700)
-        fd = os.open(output / "receipt.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(receipt, indent=2) + "\n")
     except OSError as exc:
+        release_refusal_claim(output, receipt_path)
         return f"refusal receipt not saved: {exc.strerror or type(exc).__name__}"
     return None
+
+
+def release_refusal_claim(output: Path, receipt_path: Path) -> None:
+    """Undo a refusal's own partial claim so a corrected retry can start cleanly.
+
+    Only this invocation created the directory, and no provider turn ran, so
+    removing it discards nothing another run wrote. Best effort: a removal that
+    fails leaves an incomplete directory, which the next run reports for
+    reconciliation rather than reusing.
+    """
+    for remove in (receipt_path.unlink, output.rmdir):
+        try:
+            remove()
+        except OSError:
+            pass
 
 
 def build_parser() -> argparse.ArgumentParser:
