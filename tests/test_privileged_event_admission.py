@@ -787,6 +787,7 @@ def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) ->
     (tmp_path / scripts).mkdir(parents=True)
     for name in (
         "codex_automation_worker.py", "codex_automation_request.py", "codex_automation_hosted.py", "codex_review_worker.py",
+        "codex_automation_context.py",
     ):
         (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
     workflow = _load(WORKFLOWS / "codex-automation-worker.yml")
@@ -803,7 +804,8 @@ def test_unused_review_worker_guard_does_not_admit_automation(tmp_path: Path) ->
 def test_python_admission_precedes_privilege(mutation: str, tmp_path: Path) -> None:
     scripts = Path("scripts/ci")
     (tmp_path / scripts).mkdir(parents=True)
-    for name in ("codex_automation_worker.py", "codex_automation_request.py", "codex_automation_hosted.py"):
+    for name in ("codex_automation_worker.py", "codex_automation_request.py", "codex_automation_hosted.py",
+                 "codex_automation_context.py"):
         (tmp_path / scripts / name).write_bytes((ROOT / scripts / name).read_bytes())
     workflow = _load(WORKFLOWS / "codex-automation-worker.yml")
     assert violations(workflow, tmp_path) == []

@@ -163,7 +163,11 @@ selection — classification never established a selection, or a later
 specialist-stage failure left the worker without a completed assessment.
 It starts incomplete before model work so interruption leaves an
 honest checkpoint when Actions retains the artifact. Absence of an artifact is
-also unknown. An empty diff is not applicable. The Actions summary and report
+also unknown. An empty diff is not applicable. When the owner's
+`review_exclude_paths` left files out, `review_scope` is `reduced` and
+`excluded_paths` lists them: count that as completion of a reduced scope,
+never as full-diff completion. Artifacts without `review_scope` predate the
+field and reviewed the full diff. The Actions summary and report
 are advisory. Native publication, repair, required checks and both merge paths
 use their existing contracts. Consumers adopt this output by updating both
 pack pins through their normal release process.
