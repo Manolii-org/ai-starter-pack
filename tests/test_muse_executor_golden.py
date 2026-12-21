@@ -42,7 +42,8 @@ def fake_cli(tmp_path, fixture=None, *, stderr="", code=0, pause=0, version="mus
         "#!/usr/bin/env python3\nimport json, os, sys, time\n"
         f"if '--help' in sys.argv:\n print({HELP!r}); sys.exit(0)\n"
         f"if '--version' in sys.argv:\n print({version!r}); sys.exit(0)\n"
-        f"json.dump({{'argv': sys.argv, 'stdin_devnull': os.path.samestat(os.fstat(0), os.stat(os.devnull))}}, open({str(tmp_path / 'seen.json')!r}, 'w'))\n"
+        "schema = open(sys.argv[sys.argv.index('--output-schema') + 1]).read() if '--output-schema' in sys.argv else None\n"
+        f"json.dump({{'argv': sys.argv, 'schema': schema, 'stdin_devnull': os.path.samestat(os.fstat(0), os.stat(os.devnull))}}, open({str(tmp_path / 'seen.json')!r}, 'w'))\n"
         f"sys.stdout.buffer.write(open({str(tmp_path / 'replay.jsonl')!r}, 'rb').read()); sys.stdout.flush()\n"
         f"sys.stderr.write({stderr!r})\n"
         f"time.sleep({pause})\nsys.exit({code})\n")

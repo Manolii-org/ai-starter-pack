@@ -349,7 +349,8 @@ def read_tail(path: Path, limit: int = MAX_STDERR_SCAN_BYTES) -> str:
         return ""
 
 
-def build_command(executable: str, model: str, args, prompt_snapshot: Path, workdir: Path) -> list[str]:
+def build_command(executable: str, model: str, args, prompt_snapshot: Path, workdir: Path,
+                  schema_snapshot: Path | None = None) -> list[str]:
     probe = getattr(args, "probe", False)
     command = [executable, "exec", "--json", "--model", model, "--provider", "meta",
                "--reasoning-effort", args.reasoning_effort, "--contributor-mode", "off",
@@ -362,7 +363,9 @@ def build_command(executable: str, model: str, args, prompt_snapshot: Path, work
                 "--prompt-file", str(prompt_snapshot)]
     if probe:
         command += ["--preset", "empty", "--disable-shell", "--disable-write", "--no-session-log"]
-        if getattr(args, "output_schema", None):
+        if schema_snapshot is not None:
+            command += ["--output-schema", str(schema_snapshot)]
+        elif getattr(args, "output_schema", None):
             command += ["--output-schema", str(args.output_schema.resolve())]
         command += ["--workspace", str(workdir)]
     elif args.read_only:
@@ -434,7 +437,7 @@ def reusable_result(output: Path, identity: dict) -> dict | None:
 OPTIONAL_IDENTITY_KEYS = ("task_tier", "probe", "output_schema_sha256", "status_contract")
 
 
-def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
+def operation_identity(args, prompt: str, workdir: Path, model: str, schema_text: str | None = None) -> dict:
     identity = {"operation_id": args.operation_id, "prompt_sha256": digest(prompt),
                 "workdir": str(workdir), "read_only": args.read_only, "model": model,
                 "reasoning_effort": args.reasoning_effort, "max_model_steps": args.max_model_steps,
@@ -442,9 +445,11 @@ def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
     # Optional controls enter the reuse identity only when used, so a plain
     # invocation keeps the exact receipt it always had.
     schema = getattr(args, "output_schema", None)
+    if schema_text is None and schema:
+        schema_text = schema.read_text(encoding="utf-8")
     contract = getattr(args, "status_contract", "pack")
     for name, value in (("task_tier", getattr(args, "task_tier", None)), ("probe", getattr(args, "probe", False)),
-                        ("output_schema_sha256", digest(schema.read_text(encoding="utf-8")) if schema else None),
+                        ("output_schema_sha256", digest(schema_text) if schema_text is not None else None),
                         ("status_contract", contract if contract != "pack" else None)):
         if value:
             identity[name] = value
@@ -453,14 +458,20 @@ def operation_identity(args, prompt: str, workdir: Path, model: str) -> dict:
 
 def preflight_cli(executable: str, clean: dict, receipt: dict) -> None:
     """Attest version and sandbox default before any credential is injected."""
-    version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
-                             text=True, timeout=15, check=False)
+    try:
+        version = subprocess.run([executable, "--version"], env=clean, capture_output=True,
+                                 text=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise SetupBlocked("Muse CLI --version did not answer within 15 seconds") from exc
     version_text = (version.stdout + version.stderr).strip()
     match = re.search(r"\bmuse(?:\s+code)?\s+(\d+)\.(\d+)\.(\d+)\b", version_text, re.IGNORECASE)
     if version.returncode or not match or tuple(map(int, match.groups())) < (1, 4, 9):
         raise SetupBlocked("Muse CLI 1.4.9 or newer is required before credential injection")
-    help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
-                                 text=True, timeout=15, check=False)
+    try:
+        help_result = subprocess.run([executable, "exec", "--help"], env=clean, capture_output=True,
+                                     text=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise SetupBlocked("Muse CLI exec --help did not answer within 15 seconds") from exc
     help_text = help_result.stdout + help_result.stderr
     if help_result.returncode or "sandbox are ON by default" not in help_text:
         raise SetupBlocked("Installed CLI does not attest the expected sandbox default")
@@ -477,7 +488,11 @@ def run(args, env: dict[str, str]) -> int:
     model = getattr(args, "model", None) or MODEL
     allowed = getattr(args, "allowed_models", None) or {MODEL}
     contract = getattr(args, "status_contract", "pack")
-    identity = operation_identity(args, prompt, workdir, model)
+    # Read the output schema once: the digest bound to the receipt and the
+    # schema the provider receives are the same bytes.
+    schema = getattr(args, "output_schema", None)
+    schema_text = schema.read_text(encoding="utf-8") if schema else None
+    identity = operation_identity(args, prompt, workdir, model, schema_text)
     if output.is_relative_to(workdir):
         raise ValueError("Protected receipts must be outside the workspace (for example RUNNER_TEMP)")
     if output.exists() and not args.dry_run:
@@ -516,10 +531,14 @@ def run(args, env: dict[str, str]) -> int:
         # caller's source file changes after it was read and hashed.
         prompt_snapshot = Path(home) / "prompt.md"
         protected_write(prompt_snapshot, prompt)
+        schema_snapshot = None
+        if schema_text is not None:
+            schema_snapshot = Path(home) / "output-schema.json"
+            protected_write(schema_snapshot, schema_text)
         # Parent secrets and personal configuration never enter the provider
         # process. Only the explicitly named CLI subscription key is injected.
         clean["META_API_KEY"] = key
-        command = build_command(executable, model, args, prompt_snapshot, workdir)
+        command = build_command(executable, model, args, prompt_snapshot, workdir, schema_snapshot)
         trace, errors = output / "events.jsonl", output / "stderr.txt"
         with (
             os.fdopen(os.open(trace, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stdout,

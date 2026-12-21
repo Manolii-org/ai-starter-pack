@@ -183,7 +183,8 @@ def test_probe_passes_a_native_output_schema(tmp_path, monkeypatch):
     schema = tmp_path / "schema.json"
     schema.write_text("{}")
     assert main(tmp_path, monkeypatch, "--probe", "--output-schema", str(schema), fixture="probe_served.jsonl") == 0
-    assert flag(seen_argv(tmp_path), "--output-schema") == str(schema.resolve())
+    seen = json.loads((tmp_path / "seen.json").read_text())
+    assert seen["schema"] == "{}" and flag(seen["argv"], "--output-schema") != str(schema.resolve())
 
 
 @pytest.mark.parametrize("fixture", ["probe_served_wrong_calls.jsonl", "partial_output.jsonl", "usage_frames.jsonl"])
@@ -414,11 +415,60 @@ def test_served_model_outside_the_allow_list_is_ignored():
     assert muse.probe_served_model(FIXTURES / "probe_served.jsonl", {"muse-test-a-1.0"}) is None
 
 
+def _usage_frame(observed, used, pad=0):
+    params = {"observedAtMs": observed, "tier": "everyday",
+              "window": {"usedPercent": used, "resetsAtMs": 5000, "windowDurationMins": 300},
+              "weekly": {"usedPercent": used, "resetsAtMs": 90000}}
+    frame = {"method": "usage/changed", "params": params}
+    if pad:
+        frame["padding"] = "x" * pad
+    return json.dumps(frame)
+
+
 def test_oversized_usage_line_is_not_parsed_as_a_record(tmp_path):
     path = tmp_path / "usage.jsonl"
-    frame = json.dumps({"method": "usage/changed", "params": {}})
-    path.write_text(frame + "\n" + "x" * (muse.MAX_USAGE_LINE_BYTES * 2) + "\n")
-    assert muse.usage_from_events(path) is None
+    oversized = _usage_frame(9000, 99, pad=muse.MAX_USAGE_LINE_BYTES * 2)
+    assert json.loads(oversized)["method"] == "usage/changed"  # valid, only too large
+    path.write_text("\n".join([_usage_frame(1000, 10), oversized, _usage_frame(2000, 20)]) + "\n")
+    usage = muse.usage_from_events(path)
+    # The newer oversized frame is skipped whole, and scanning resumes after it.
+    assert usage["observedAtMs"] == 2000 and usage["window"]["usedPercent"] == 20
+
+
+@pytest.mark.parametrize("flag", ["--version", "--help"])
+def test_preflight_timeout_is_a_blocked_auth_receipt_under_the_master_contract(tmp_path, monkeypatch, capsys, flag):
+    monkeypatch.setattr(os, "environ", support.fake_cli(tmp_path, "success.jsonl"))
+    real_run = muse.subprocess.run
+
+    def stalled(argv, *args, **kwargs):
+        if flag in argv:
+            raise muse.subprocess.TimeoutExpired(argv, kwargs.get("timeout", 15))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(muse.subprocess, "run", stalled)
+    assert muse.main(cli_args(tmp_path, "--status-contract", "master")) == 2
+    saved = receipt(tmp_path)
+    assert saved["status"] == "blocked_auth" and "15 seconds" in saved["auth_check"]
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked_auth"
+    assert not (tmp_path / "seen.json").exists()
+
+
+def test_provider_receives_the_schema_snapshot_bound_to_the_receipt(tmp_path, monkeypatch):
+    schema = tmp_path / "schema.json"
+    original = json.dumps({"type": "object"})
+    schema.write_text(original)
+    real_preflight = muse.preflight_cli
+
+    def change_schema_during_preflight(*args, **kwargs):
+        real_preflight(*args, **kwargs)
+        schema.write_text(json.dumps({"type": "array"}))
+
+    monkeypatch.setattr(muse, "preflight_cli", change_schema_during_preflight)
+    assert main(tmp_path, monkeypatch, "--probe", "--output-schema", str(schema), fixture="probe_served.jsonl") == 0
+    seen = json.loads((tmp_path / "seen.json").read_text())
+    assert seen["schema"] == original
+    assert flag(seen["argv"], "--output-schema") != str(schema.resolve())
+    assert receipt(tmp_path)["output_schema_sha256"] == muse.digest(original)
 
 
 def test_this_module_is_executable_as_a_script_with_help():
