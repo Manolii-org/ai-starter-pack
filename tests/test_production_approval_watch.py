@@ -31,11 +31,12 @@ def pending(env="production", waited=timedelta(hours=2)):
 
 
 class FakeGitHub:
-    def __init__(self, runs, pending_by_run, compare=None, issues=(), comments=()):
+    def __init__(self, runs, pending_by_run, compare=None, issues=(), comments=(), status=None):
         self.runs, self.pending_by_run = runs, pending_by_run
         self.compare = compare or {}
         self.issues, self.comments = list(issues), list(comments)
-        self.writes = []
+        self.status = status or {}
+        self.writes, self.reads = [], []
 
     def call(self, route, *, method="GET", data=None):
         if method != "GET":
@@ -47,14 +48,17 @@ class FakeGitHub:
             return self.pending_by_run[int(route.split("/")[3])]
         if route.startswith("/compare/"):
             return {"status": self.compare.get(route.removeprefix("/compare/"), "diverged")}
+        if route.startswith("/actions/runs/"):
+            return {"status": self.status.get(int(route.split("/")[3]), "waiting")}
         raise AssertionError(route)
 
     def pages(self, route, key=None, limit=500):
+        self.reads.append(route)
         if route.startswith("/actions/workflows/"):
             return self.runs.get(route.split("/")[3], [])
         if route.startswith("/issues?"):
             return self.issues
-        if route.endswith("/comments"):
+        if "/comments?since=" in route:
             return self.comments
         raise AssertionError(route)
 
@@ -103,11 +107,35 @@ def test_other_environment_is_ignored():
     assert entries == []
 
 
-def superseding_fixture(status):
+def superseding_fixture(status, run_status=None):
     old, new = "a" * 40, "b" * 40
     runs = {"deploy.yml": [run(1, old, age=timedelta(hours=5)), run(2, new, age=timedelta(hours=1))]}
     pend = {1: pending(waited=timedelta(hours=5)), 2: pending(waited=timedelta(hours=1))}
-    return FakeGitHub(runs, pend, compare={f"{old}...{new}": status})
+    return FakeGitHub(runs, pend, compare={f"{old}...{new}": status}, status=run_status)
+
+
+@pytest.mark.parametrize("changed", [1, 2])
+def test_sweep_does_not_cancel_when_either_run_stopped_waiting(changed):
+    gh = superseding_fixture("ahead", run_status={changed: "in_progress"})
+    _, _, superseded = watch.watch(gh, args(sweep_superseded=True, apply=True, approvers=""), NOW)
+    assert len(superseded) == 1 and not [w for w in gh.writes if w[1].endswith("/cancel")]
+
+
+def test_untrusted_branch_and_environment_cannot_break_out_or_mention():
+    entry = {"run_id": 7, "workflow": "deploy.yml", "branch": "x`@victim`", "sha": "a" * 40,
+             "since": NOW - timedelta(hours=1), "environments": ["prod`@x"],
+             "url": "javascript:alert(1)"}
+    text = watch.notice_text(entry, [], NOW)
+    assert "on `x??victim?`" in text and "in `prod??x`" in text
+    assert "@" not in text and "javascript" not in text
+
+
+def test_notice_dedupe_reads_only_recent_comments():
+    issue = {"number": 9, "body": watch.MARKER}
+    gh = FakeGitHub({"deploy.yml": [run(1, "a" * 40)]}, {1: pending()}, issues=[issue])
+    watch.watch(gh, args(), NOW)
+    since = (NOW - timedelta(days=watch.NOTICE_LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert f"/issues/9/comments?since={since}" in gh.reads
 
 
 @pytest.mark.parametrize("status", ["ahead", "identical"])

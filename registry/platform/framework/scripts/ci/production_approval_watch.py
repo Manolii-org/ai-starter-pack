@@ -20,7 +20,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 MARKER = "<!-- production-approval-watch:v1 -->"
 RUN_MARKER = re.compile(r"<!-- production-approval-watch:v1 run=(\d+) -->")
@@ -32,6 +32,14 @@ SAFE_SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 SAFE_WORKFLOW = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml\Z")
 SAFE_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 CONTAINS = {"ahead", "identical"}
+UNSAFE_TEXT = re.compile(r"[^A-Za-z0-9._/-]")
+RUN_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/\d+")
+NOTICE_LOOKBACK_DAYS = 31  # GitHub expires a waiting deployment after 30 days
+
+
+def safe_text(value):
+    """Branch and environment names are untrusted: keep them inert in Markdown."""
+    return UNSAFE_TEXT.sub("?", value or "")[:120]
 
 
 def parse_time(value):
@@ -85,11 +93,12 @@ def notice_text(entry, approvers, now):
     hours = round((now - entry["since"]).total_seconds() / 3600, 1)
     mention = " ".join("@" + login for login in approvers)
     lead = (mention + ": ") if mention else ""
+    environments = ", ".join(safe_text(name) for name in entry["environments"]) or "an environment"
     return (
-        f"<!-- production-approval-watch:v1 run={entry['run_id']} -->\n"
-        f"{lead}`{entry['workflow']}` run {entry['run_id']} for `{entry['sha'][:7]}` on `{entry['branch']}` "
-        f"has waited {hours} h for approval in {', '.join(entry['environments']) or 'an environment'}.\n"
-        f"{entry['url']}\n"
+        f"<!-- production-approval-watch:v1 run={int(entry['run_id'])} -->\n"
+        f"{lead}`{entry['workflow']}` run {int(entry['run_id'])} for `{safe_text(entry['sha'][:7])}` "
+        f"on `{safe_text(entry['branch'])}` has waited {hours} h for approval in `{environments}`.\n"
+        f"{entry['url'] if RUN_URL.fullmatch(entry['url'] or '') else ''}\n"
     )
 
 
@@ -148,6 +157,10 @@ def contains(github, older_sha, newer_sha):
     return (github.call(route) or {}).get("status") in CONTAINS
 
 
+def still_waiting(github, entry):
+    return (github.call(f"/actions/runs/{int(entry['run_id'])}") or {}).get("status") == "waiting"
+
+
 def tracking_issue(github, create):
     issues = github.pages(f"/issues?state=open&labels={LABEL}", limit=100)
     for issue in issues:
@@ -164,13 +177,42 @@ def tracking_issue(github, create):
     return github.call("/issues", method="POST", data={"title": ISSUE_TITLE, "body": body, "labels": [LABEL]})["number"]
 
 
-def notified_runs(github, issue):
+def notified_runs(github, issue, now):
+    """Run ids already noticed. Only recent comments matter: a wait expires after 30 days."""
     if issue is None:
         return set()
+    since = (now - timedelta(days=NOTICE_LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     found = set()
-    for comment in github.pages(f"/issues/{issue}/comments", limit=500):
+    for comment in github.pages(f"/issues/{issue}/comments?since={since}", limit=500):
         found.update(int(m) for m in RUN_MARKER.findall(comment.get("body") or ""))
     return found
+
+
+def post_notices(github, entries, args, approvers, now):
+    """Return the runs due a notice; with --apply, post one comment for each."""
+    if not entries:
+        return []
+    issue = tracking_issue(github, create=False)
+    notified = notified_runs(github, issue, now)
+    due = [e for e in entries if notice_due(e, notified, now, args.notify_after_minutes)]
+    if args.apply and due:
+        issue = issue or tracking_issue(github, create=True)
+        for entry in due:
+            github.call(f"/issues/{issue}/comments", method="POST", data={"body": notice_text(entry, approvers, now)})
+    return due
+
+
+def sweep_superseded(github, entries, apply):
+    """Return verified superseded pairs; with apply, cancel each older run still waiting."""
+    superseded = []
+    for older, newer in superseded_candidates(entries):
+        if not contains(github, older["sha"], newer["sha"]):
+            continue
+        superseded.append((older, newer))
+        # Re-read both runs just before acting: either may have been approved meanwhile.
+        if apply and still_waiting(github, older) and still_waiting(github, newer):
+            github.call(f"/actions/runs/{int(older['run_id'])}/cancel", method="POST")
+    return superseded
 
 
 def watch(github, args, now):
@@ -179,22 +221,8 @@ def watch(github, args, now):
     if not workflows:
         raise SystemExit("at least one workflow file is required")
     entries = waiting_entries(github, workflows, args.environment)
-    due = []
-    if entries:
-        issue = tracking_issue(github, create=False)
-        notified = notified_runs(github, issue)
-        due = [e for e in entries if notice_due(e, notified, now, args.notify_after_minutes)]
-        if args.apply and due:
-            issue = issue or tracking_issue(github, create=True)
-            for entry in due:
-                github.call(f"/issues/{issue}/comments", method="POST", data={"body": notice_text(entry, approvers, now)})
-    superseded = []
-    if args.sweep_superseded:
-        for older, newer in superseded_candidates(entries):
-            if contains(github, older["sha"], newer["sha"]):
-                superseded.append((older, newer))
-                if args.apply:
-                    github.call(f"/actions/runs/{older['run_id']}/cancel", method="POST")
+    due = post_notices(github, entries, args, approvers, now)
+    superseded = sweep_superseded(github, entries, args.apply) if args.sweep_superseded else []
     return entries, due, superseded
 
 
