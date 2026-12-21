@@ -424,10 +424,65 @@ only after admission.
 
 The changed files are read with bounded, paginated GETs of `/pulls/{n}/files`
 through the existing trusted client (cap 3000 files). The listing must be
-provably complete: the PR is still at the admitted head, the count equals the
-PR's `changed_files` and is below 3000. A partial, capped, failed or empty
+provably complete: the PR is still at the admitted base and head when the
+listing is read again after paging, the count equals the PR's `changed_files`
+and is below 3000. A partial, capped, failed or empty
 listing never skips; the PR is assessed as usual. Absent or an empty list is
 off. Example: `"skip_paths": ["docs/**", "**/*.md"]`.
+
+**Review exclusions (optional, off by default).** `skip_paths` decides whether
+a PR is assessed at all. `review_exclude_paths` (same glob syntax and limits:
+at most 32 distinct globs) decides which changed files are left out of the
+diff the classifier and the reviewers see. It is meant for generated output
+that is already reviewed at its source, for example a regenerated
+`docs/openapi.json`, which can push a large promotion PR over the input budget
+and end it with `diff_too_large`.
+
+- The globs come only from the trusted default-branch policy. A PR cannot
+  change its own review scope. Globs are printable ASCII without `"` or `\`,
+  so the largest accepted policy always fits the guest's 16 KiB context.
+- Protected paths are always reviewed, at any directory level, whatever the
+  globs say: `.github/`, `.claude/`, `.ai/`, `.cursor/`, `.codex/`, `.agents/`,
+  `.gemini/`, `.windsurf/` (a bare file or link with one of those names
+  included), and files named `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`,
+  `CLAUDE.local.md`, `GEMINI.md`, `.cursorrules`, `CODEOWNERS`,
+  `.coderabbit.yaml` or `.mcp.json`. The list is closed: other files CI runs
+  (for example shell scripts) are protected only if the owner's globs leave
+  them out.
+- Each side of a rename is judged separately, so moving a file into an
+  excluded tree still shows its removal from the old path. A name that is
+  not valid UTF-8 is never excluded. A changed path that is also the parent of
+  another changed path (a file in one revision, a directory in the other) is
+  never excluded, because excluding it would also hide its descendants.
+- The size check runs on the reduced diff.
+- A PR with no changed file left to review is never reported as reviewed.
+  With a complete, usable GitHub file listing for the admitted base and head
+  (re-read after paging), the host holds it with `review_excluded_all_paths`
+  before consent, custody or model work, provided the excluded list fits the
+  exclusion budget in the next bullet. Without that
+  listing, the run can stop earlier for another reason (for example
+  `blocked_credentials` when consent is missing). If it reaches the guest,
+  the guest makes the same check on the admitted Git range, after consent and
+  possibly after custody was claimed, and holds with
+  `review_excluded_all_paths`. A list over that budget is never held: the full
+  diff is reviewed instead, as the next bullet says.
+- When execution reaches the guest's exclusion check, more than 1000 excluded
+  files, or a list longer than 256 KiB as escaped JSON, are too many to name
+  safely, so nothing is excluded: the reviewers see the full diff and
+  `review_scope` is `full` (the request-size budget still applies).
+- Once the assessment pass completes, `review-coverage.json` lists every
+  excluded path as `excluded_paths` and sets `review_scope` to `reduced`
+  (`full` when nothing was excluded), so a `complete` status always states
+  the scope the reviewers saw. The job summary line repeats the scope and the
+  number of excluded files. These values are kept if a later pass, such
+  as the Judge, holds or fails; the status is then not `complete`. A run
+  that stops before the assessment pass completes, including the early
+  `review_excluded_all_paths` hold, has no assessment output:
+  `excluded_paths` is then empty, `review_scope` is `full` and the status is
+  never `complete`, so it does not read as a reviewed scope. The advisory
+  comment gives only the count, because the names come from the PR.
+
+Example: `"review_exclude_paths": ["docs/openapi.json", "**/*.lock"]`.
 
 Not implemented, with the reason:
 
