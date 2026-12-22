@@ -138,3 +138,10 @@ def test_vendored_tier_selection_drift_is_a_mismatch(tmp_path):
     code, out, _ = parity("--master-root", str(root))
     assert code == 1
     assert any("heavy" in item for item in json.loads(out)["mismatches"])
+
+
+def test_different_record_limits_fail_even_if_both_oversized_streams_are_rejected(tmp_path):
+    root = adapter_root(tmp_path, drift="MAX_EVENT_RECORD_BYTES += 1")
+    code, out, _ = parity("--master-root", str(root))
+    assert code == 1
+    assert any(item.startswith("oversize limit:") for item in json.loads(out)["mismatches"])
