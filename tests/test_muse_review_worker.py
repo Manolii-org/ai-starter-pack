@@ -24,6 +24,7 @@ REPO = "Org/repo"
 HEAD = "a" * 40
 OLD = "b" * 40
 BASE = "d" * 40
+MERGE_BASE = "e" * 40
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
 
@@ -94,16 +95,19 @@ class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
     def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",),
-                 base_status="diverged"):
+                 base_status="diverged", merge_bases=None):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
-        self.base_status = base_status
+        self.base_status, self.merge_bases = base_status, dict(merge_bases or {})
         self.bases, self.labels, self.policy = list(bases), list(labels), policy
         self.base_refs = list(base_refs)
 
-    def _ancestry(self):
-        """The base-ancestry compare read: its status, or the configured failure."""
+    def _ancestry(self, path):
+        """A compare read: base ancestry status, or a merge base with the head."""
         if isinstance(self.base_status, Exception):
             raise self.base_status
+        older, newer = path.rsplit("/", 1)[1].split("?")[0].split("...")
+        if newer == HEAD:
+            return {"merge_base_commit": {"sha": self.merge_bases.get(older, MERGE_BASE)}}
         return {"status": self.base_status}
 
     @staticmethod
@@ -115,7 +119,7 @@ class FakeGitHub:
         if accept.endswith(".diff"):
             return b"diff --git a/x b/x\n+print(1)\n"
         if path.endswith("?per_page=1") and "/compare/" in path:
-            return self._ancestry()
+            return self._ancestry(path)
         if path.endswith(f"/contents/{worker.POLICY_PATH}"):
             if isinstance(self.policy, Exception):
                 raise self.policy
@@ -465,7 +469,24 @@ def test_base_that_did_not_move_forward_still_refuses(monkeypatch, status):
 @pytest.mark.parametrize("live", [None, "", "z" * 40, BASE.upper()])
 def test_base_advanced_rejects_an_unreadable_live_base(monkeypatch, live):
     monkeypatch.setattr(worker, "_api", lambda *a, **k: pytest.fail("read with a bad base"))
-    assert not worker.base_advanced(REPO, "t", OLD, live)
+    assert not worker.base_advanced(REPO, "t", OLD, live, HEAD)
+
+
+def test_base_that_absorbed_pr_commits_refuses(monkeypatch):
+    # The base moved forward but took in commits the PR carried (an earlier
+    # stacked change landed first): the PR's diff shrank, so a review of the
+    # admitted comparison would judge code that is no longer in it.
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE], base_status="ahead",
+                      merge_bases={OLD: MERGE_BASE, BASE: "f" * 40})
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("merge_bases", [{BASE: ""}, {OLD: ""}, {OLD: "x"}])
+def test_unreadable_merge_base_refuses(monkeypatch, merge_bases):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE], base_status="ahead", merge_bases=merge_bases)
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
 
 
 def test_opt_out_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
