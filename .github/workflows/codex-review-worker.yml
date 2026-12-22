@@ -88,33 +88,26 @@ jobs:
     name: Muse Code fallback review (Codex subscription low)
     # One review function: Codex reviews first. Only when the trusted Codex run
     # above reports this head's code lane blocked because the Codex account is
-    # low on capacity does Muse Code review the same admitted head. A separate
-    # job, so the Muse key never shares a job with the Codex credentials.
+    # low on capacity does Muse Code review the same admitted head. The one
+    # Muse fallback is muse-fallback-review-reusable.yml, which repositories'
+    # own Codex reviews call too; here it runs from this trusted revision. A
+    # separate job, so the Muse key never shares a job with the Codex
+    # credentials.
     needs: execute
     if: >-
       needs.execute.outputs.muse_fallback == 'true' &&
       vars.MUSE_FALLBACK_ENABLED == 'true'
-    runs-on: ${{ fromJSON(vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
-    steps:
-      - name: Check out trusted controller revision
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: trusted
-          persist-credentials: false
-          sparse-checkout: scripts
-      - name: Install Muse CLI before any credential is present
-        run: bash trusted/scripts/ci/install-muse-cli.sh
-      - name: Review the exact head and publish one formal Muse review
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MUSE_FALLBACK_ENABLED: ${{ vars.MUSE_FALLBACK_ENABLED }}
-          MUSE_REVIEW_MODEL: ${{ vars.MUSE_REVIEW_MODEL }}
-          MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
-          PR_NUMBER: ${{ needs.execute.outputs.pr_number }}
-          HEAD_SHA: ${{ needs.execute.outputs.head_sha }}
-        run: python3 -I trusted/scripts/ci/muse_review_worker.py fallback --pr "$PR_NUMBER" --head "$HEAD_SHA"
+    uses: $/.github/workflows/muse-fallback-review-reusable.yml
+    with:
+      pr_number: ${{ needs.execute.outputs.pr_number }}
+      head_sha: ${{ needs.execute.outputs.head_sha }}
+      codex_unavailable: true
+      model: ${{ vars.MUSE_REVIEW_MODEL }}
+      runs_on: ${{ vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"' }}
+      pack_repository: ${{ github.repository }}
+      pack_ref: ${{ github.workflow_sha }}
+    secrets:
+      MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}

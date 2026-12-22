@@ -196,6 +196,7 @@ _exclude:
   - tests/test_codex_review_isolation_probe.py
   - tests/test_codex_automation_adapter.py
   - tests/test_codex_automation_guest.py
+  - tests/test_codex_automation_review_exclusions.py
   - tests/test_codex_automation_patch.py
   - tests/test_codex_automation_receipts.py
   - tests/test_codex_automation_worker.py
@@ -281,6 +282,11 @@ _exclude:
   # (never a caller copy, since it holds the TypeSafe key).
   - scripts/jev_judge_shadow.py
   - tests/test_jev_judge_shadow.py
+  # Pack-only cross-repo check: compares this executor with master's Muse worker
+  # when both repositories are checked out; consumers have no such counterpart.
+  - scripts/muse-executor-parity.py
+  - tests/test_muse_executor_parity.py
+  - docs/muse-executor-convergence.md
   # Template-repo-only test (needs copier.yml + .brand; also carries brand
   # literals in assertions that would trip the unbranded brand-leak scan)
   - tests/test_copier_render.py
@@ -456,6 +462,9 @@ _exclude:
   - "{% if not codex_review %}.github/workflows/codex-pr-review.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-security-diff-scan.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-worker.yml{% endif %}"
+  # Rendered with the worker, which calls it locally; other repositories call
+  # the pack's copy by pinned SHA.
+  - "{% if not codex_review %}.github/workflows/muse-fallback-review-reusable.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-recovery.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-request.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-worker.yml{% endif %}"

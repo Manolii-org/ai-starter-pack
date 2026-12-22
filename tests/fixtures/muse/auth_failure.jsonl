@@ -1,0 +1,2 @@
+{"payload": {"command_id": "cmd-1", "kind": "run_started"}, "payload_type": "run.started", "record_type": "status", "schema_version": 1, "seq": 0}
+{"payload": {"kind": "run_terminal", "terminal": "failed", "text": "Authentication failed: the subscription key was rejected."}, "payload_type": "run.terminal.failed", "record_type": "event", "schema_version": 1, "seq": 0}

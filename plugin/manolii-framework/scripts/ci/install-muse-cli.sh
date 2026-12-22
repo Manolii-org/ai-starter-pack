@@ -56,4 +56,12 @@ rm -f "$download"
   echo "MUSE_NO_AUTO_UPDATE=1"
 } >> "$GITHUB_ENV"
 echo "$MUSE_INSTALL_DIR" >> "$GITHUB_PATH"
-timeout 30 "$MUSE_INSTALL_DIR/muse" --version
+# Version probe: scrub the environment and run with a scratch HOME so the
+# probe does not inherit the Actions command-file variables (GITHUB_ENV,
+# GITHUB_OUTPUT, GITHUB_PATH, etc.). The scratch HOME is removed on exit.
+probe_home="$RUNNER_TEMP/muse-probe-home"
+rm -rf "$probe_home"
+install -d -m 700 "$probe_home"
+trap 'rm -rf "$probe_home"' EXIT
+env -i PATH="$PATH" HOME="$probe_home" MUSE_NO_AUTO_UPDATE=1 MUSE_NO_MODIFY_PATH=1 \
+  timeout 30 "$MUSE_INSTALL_DIR/muse" --version
