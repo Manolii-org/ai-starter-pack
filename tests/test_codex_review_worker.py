@@ -789,10 +789,49 @@ def test_credential_broker_failures_leave_zero_inference_receipt(metadata, tmp_p
     assert result["successful_provider_turns"] == 0
 
 
-def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("descriptor,disabled", [
+    ({"enabled": False}, True),
+    ({"enabled": True}, False),
+    ({"enabled": "false"}, False),
+    ({}, False),
+])
+def test_prepare_failure_explains_only_explicit_disable(tmp_path, descriptor, disabled):
+    steps = yaml.safe_load((ROOT / worker.WORKFLOW).read_text())["jobs"]["execute"]["steps"]
+    prepare = next(index for index, step in enumerate(steps) if step.get("id") == "prepare")
+    assert steps[prepare]["run"] == "python3 -I trusted/scripts/ci/codex_review_worker.py prepare"
+    explain = steps[prepare + 1]
+    assert explain.get("if") == "failure() && steps.prepare.outcome == 'failure'"
+    assert "env" not in explain and "uses" not in explain
+    trusted = tmp_path / "trusted/scripts/ci"
+    trusted.mkdir(parents=True)
+    (trusted / "codex-review-worker.json").write_text(json.dumps(descriptor))
+    summary = tmp_path / "summary"
+    run = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", explain["run"]], cwd=tmp_path,
+        env={"GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True, check=True,
+    )
+    if disabled:
+        assert "operator_disabled" in run.stdout
+        assert "blocked_credentials" in summary.read_text()
+    else:
+        assert not run.stdout and not summary.exists()
+
+
+@pytest.mark.parametrize("security_only", [False, True])
+def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch, security_only):
     github = FakeGitHub()
+    if security_only:
+        path = ".github/workflows/codex-security-diff-scan.yml"
+        github.data["/actions/runs/3"]["path"] = path
+        github.data["/actions/workflows/codex-security-diff-scan.yml"] = {
+            "id": REQUEST["workflow_id"], "path": path,
+        }
     monkeypatch.setattr(worker, "GitHub", lambda *_: github)
     monkeypatch.setattr(worker, "native_proof", lambda *_: False)
+    monkeypatch.setattr(worker, "HERE", tmp_path)
+    (tmp_path / "codex-review-worker.json").write_text('{"enabled":true}')
+    monkeypatch.setattr(worker.profiles, "select", lambda *a, **k: pytest.fail("profile selection"))
+    monkeypatch.setattr(worker, "scoped_subscription", lambda *a: pytest.fail("OIDC lookup"))
     event = tmp_path / "event.json"
     event.write_text('{"workflow_run":{"id":3}}')
     output = tmp_path / "output"
@@ -805,11 +844,12 @@ def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch):
         "GITHUB_WORKFLOW_REF": REPO + "/" + worker.WORKFLOW + "@refs/heads/main",
         "RUNNER_TEMP": str(tmp_path),
         "GITHUB_OUTPUT": str(output),
-        "CODEX_REVIEW_ENABLED": "false",
+        "CODEX_REVIEW_ENABLED": "" if security_only else "false",
+        "CODEX_SECURITY_ENABLED": "false" if security_only else "",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(sys, "argv", ["worker", "prepare"])
-    with pytest.raises(worker.Incomplete, match="operator_disabled"):
+    with pytest.raises(worker.Incomplete, match="^operator_disabled$"):
         worker.main()
     assert not output.exists() and not (tmp_path / "codex-trusted-attempt").exists()
 
