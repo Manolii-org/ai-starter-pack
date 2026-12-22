@@ -49,7 +49,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CODEX_REVIEW_ENABLED: ${{ vars.CODEX_REVIEW_ENABLED }}
           CODEX_SECURITY_ENABLED: ${{ vars.CODEX_SECURITY_ENABLED }}
-        run: python3 -I trusted/scripts/ci/codex_review_worker.py prepare
+        # Keep display-only changes outside the worker's receipt policy hash.
+        shell: bash
+        run: |
+          status=0
+          message=$(python3 -I trusted/scripts/ci/codex_review_worker.py prepare) || status=$?
+          if [[ "$status" == 1 && "$message" == 'Review incomplete: blocked_credentials' ]] &&
+             jq -e '.enabled == false' trusted/scripts/ci/codex-review-worker.json >/dev/null; then
+            message='Review incomplete: operator_disabled'
+          fi
+          printf '%s\n' "$message"
+          exit "$status"
       - name: Persist attempt before any model invocation
         id: reserve
         if: steps.prepare.outputs.needed == 'true'

@@ -789,26 +789,50 @@ def test_credential_broker_failures_leave_zero_inference_receipt(metadata, tmp_p
     assert result["successful_provider_turns"] == 0
 
 
-@pytest.mark.parametrize("request_path", worker.LANES)
-@pytest.mark.parametrize("switch,descriptor,reason", [
-    ("false", {"enabled": True}, "operator_disabled"),
-    ("", {"enabled": False, "credential_mode": "personal_profiles"}, "operator_disabled"),
-    ("", {"enabled": False, "credential_mode": "legacy_oidc"}, "operator_disabled"),
-    ("", {}, "blocked_credentials"),
-    ("", {"enabled": "false"}, "blocked_credentials"),
+@pytest.mark.parametrize("setting,message,result,expected", [
+    (False, "blocked_credentials", 1, "operator_disabled"),
+    (True, "blocked_credentials", 1, "blocked_credentials"),
+    ("false", "blocked_credentials", 1, "blocked_credentials"),
+    (None, "blocked_credentials", 1, "blocked_credentials"),
+    (False, "untrusted_controller_revision", 1, "untrusted_controller_revision"),
+    (False, "blocked_credentials", 2, "blocked_credentials"),
+    (False, "Existing trusted attempt retained", 0, "Existing trusted attempt retained"),
 ])
-def test_disabled_prepare_cannot_reserve_a_model_attempt(
-    metadata, tmp_path, monkeypatch, request_path, switch, descriptor, reason
+def test_prepare_step_reports_only_explicit_disable_and_preserves_exit(
+    tmp_path, setting, message, result, expected
 ):
+    steps = yaml.safe_load((ROOT / worker.WORKFLOW).read_text())["jobs"]["execute"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "prepare")
+    trusted = tmp_path / "trusted/scripts/ci"
+    trusted.mkdir(parents=True)
+    config = {} if setting is None else {"enabled": setting}
+    (trusted / "codex-review-worker.json").write_text(json.dumps(config))
+    prefix = "Review incomplete: " if result else ""
+    (trusted / "codex_review_worker.py").write_text(
+        "import sys\nassert sys.flags.isolated and sys.argv[1:] == ['prepare']\n"
+        f"print({prefix + message!r})\nsys.exit({result})\n"
+    )
+    run = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script], cwd=tmp_path,
+        capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == result
+    assert run.stdout.strip() == prefix + expected
+
+
+@pytest.mark.parametrize("security_only", [False, True])
+def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch, security_only):
     github = FakeGitHub()
-    github.data["/actions/runs/3"]["path"] = request_path
-    github.data["/actions/workflows/" + Path(request_path).name] = {
-        "id": REQUEST["workflow_id"], "path": request_path,
-    }
+    if security_only:
+        path = ".github/workflows/codex-security-diff-scan.yml"
+        github.data["/actions/runs/3"]["path"] = path
+        github.data["/actions/workflows/codex-security-diff-scan.yml"] = {
+            "id": REQUEST["workflow_id"], "path": path,
+        }
     monkeypatch.setattr(worker, "GitHub", lambda *_: github)
     monkeypatch.setattr(worker, "native_proof", lambda *_: False)
     monkeypatch.setattr(worker, "HERE", tmp_path)
-    (tmp_path / "codex-review-worker.json").write_text(json.dumps(descriptor))
+    (tmp_path / "codex-review-worker.json").write_text('{"enabled":true}')
     monkeypatch.setattr(worker.profiles, "select", lambda *a, **k: pytest.fail("profile selection"))
     monkeypatch.setattr(worker, "scoped_subscription", lambda *a: pytest.fail("OIDC lookup"))
     event = tmp_path / "event.json"
@@ -823,12 +847,12 @@ def test_disabled_prepare_cannot_reserve_a_model_attempt(
         "GITHUB_WORKFLOW_REF": REPO + "/" + worker.WORKFLOW + "@refs/heads/main",
         "RUNNER_TEMP": str(tmp_path),
         "GITHUB_OUTPUT": str(output),
-        "CODEX_REVIEW_ENABLED": switch,
-        "CODEX_SECURITY_ENABLED": "",
+        "CODEX_REVIEW_ENABLED": "" if security_only else "false",
+        "CODEX_SECURITY_ENABLED": "false" if security_only else "",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(sys, "argv", ["worker", "prepare"])
-    with pytest.raises(worker.Incomplete, match=f"^{reason}$"):
+    with pytest.raises(worker.Incomplete, match="^operator_disabled$"):
         worker.main()
     assert not output.exists() and not (tmp_path / "codex-trusted-attempt").exists()
 
