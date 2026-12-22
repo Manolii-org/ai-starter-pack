@@ -114,8 +114,8 @@ jobs:
       max_successful_fixes: ${{ inputs.max_successful_fixes }}
       trusted_agent_bots: ${{ inputs.trusted_agent_bots }}
     secrets:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      LITELLM_MASTER_KEY: ${{ secrets.LITELLM_MASTER_KEY }}
+      ANTHROPIC_API_KEY: ${{ inputs.provider_mode == 'anthropic' && secrets.ANTHROPIC_API_KEY || '' }}
+      LITELLM_MASTER_KEY: ${{ inputs.provider_mode == 'proxy' && secrets.LITELLM_MASTER_KEY || '' }}
       GH_PAT: ${{ secrets.GH_PAT }}
       GH_AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}
       CODEX_SUBSCRIPTION_AUTH_JSON: ${{ inputs.provider_mode == 'subscription_first' && secrets.CODEX_SUBSCRIPTION_AUTH_JSON || '' }}
