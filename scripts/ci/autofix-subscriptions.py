@@ -175,8 +175,17 @@ def codex(prompt, key, root, tools):
     events = [json.loads(line) for line in result.stdout.splitlines()]
     if result.returncode:
         failure = events[-1] if events else {}
-        if (failure.get("type") == "turn.failed"
-                and failure.get("error", {}).get("code") in {"usage_limit_reached", "insufficient_quota", "invalid_auth"}):
+        # Codex 0.170.0 emits ThreadErrorEvent { message } for turn.failed.
+        # Only a terminal refusal before any item can release this attempt.
+        error = failure.get("error", {})
+        message = error.get("message", "") if isinstance(error, dict) else ""
+        refused = isinstance(message, str) and (
+            message == "Quota exceeded. Check your plan and billing details."
+            or message.startswith(("You’ve hit your usage limit.", "You’ve hit your usage limit for ",
+                                   "unexpected status 401 Unauthorized:"))
+        )
+        if (failure.get("type") == "turn.failed" and refused and not final.exists()
+                and all(e.get("type") in {"thread.started", "turn.started", "error"} for e in events[:-1])):
             return None
         raise ValueError("uncertain Codex result")
     if not events or events[-1].get("type") != "turn.completed":

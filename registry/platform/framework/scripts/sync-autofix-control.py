@@ -21,7 +21,10 @@ EDITOR_CONDITIONS = {
 CAPTURE_CONDITION = "always() && steps.claude.outcome != 'skipped' && steps.claude.outcome != ''"
 ROUTE_CONDITION = EDITOR_CONDITIONS["reusable"] + " && inputs.provider_mode == 'subscription_first'"
 EDITOR_CONDITIONS["reusable"] += " && inputs.provider_mode != 'subscription_first'"
-REUSABLE_CAPTURE = CAPTURE_CONDITION + " || (always() && steps.verify_exec.outcome == 'success')"
+REUSABLE_CAPTURE = CAPTURE_CONDITION + " || (always() && (" + " || ".join(
+    f"steps.{stage}.outcome == '{status}'"
+    for stage in ("codex", "muse", "openrouter") for status in ("success", "failure")
+) + "))"
 ADMISSIONS = {
     'standalone': "${{ steps.lock.outputs.go == 'true' && steps.custody_publish.outputs.skip == 'false' }}",
     'reusable': "${{ steps.ref.outputs.skip == 'false' && steps.pr.outputs.skip == 'false' && steps.budget.outputs.skip == 'false' && steps.custody_publish.outputs.skip == 'false' }}",

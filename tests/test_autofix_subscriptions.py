@@ -39,7 +39,7 @@ def test_workflow_preserves_custody_and_separates_secrets():
     assert "github.repository_id == vars.AUTOFIX_OPENROUTER_REPOSITORY_ID" in str(steps["openrouter"])
     assert "vars.AUTOFIX_OPENROUTER_ENABLED == 'true'" in str(steps["openrouter"])
     assert "steps.openrouter.outputs.state" in steps["verify_exec"]["if"]
-    assert "steps.verify_exec.outcome" in steps["prepare"]["if"]
+    assert "steps.verify_exec.outcome" in job["outputs"]["activation"]
     assert SOURCE.read_text().rstrip() in steps["route-source"]["run"]
 
 
@@ -158,3 +158,48 @@ def test_muse_must_verify_its_tool_free_completion(router, monkeypatch, tmp_path
     else:
         expected = None if result == "blocked_quota" else '{"edits":[]}'
         assert router.muse("request", "synthetic", tmp_path, tmp_path) == expected
+
+
+def test_candidate_capture_survives_missing_editor_output_without_publication():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pr-autofix-execution-reusable.yml").read_text())
+    editor = workflow["jobs"]["reusable_editor"]
+    steps = {s.get("id"): s for s in editor["steps"]}
+    assert "timeout -k 5 30 gh api" in steps["trusted-base"]["run"]
+    capture = steps["prepare"]["if"]
+    assert "always()" in capture
+    for stage in ("codex", "muse", "openrouter"):
+        assert f"steps.{stage}.outcome == 'failure'" in capture
+        assert f"steps.{stage}.outcome == 'success'" in capture
+    assert "steps.verify_exec.outcome == 'success'" in editor["outputs"]["activation"]
+    publisher = workflow["jobs"]["reusable_publisher"]
+    assert "needs.reusable_editor.result == 'success'" in publisher["if"]
+    assert "needs.reusable_editor.outputs.activation == 'active'" in publisher["if"]
+
+
+@pytest.mark.parametrize("message,partial,decline", [
+    ("Quota exceeded. Check your plan and billing details.", False, True),
+    ("You’ve hit your usage limit. Try again later.", False, True),
+    ("You’ve hit your usage limit for GPT. Switch to another model now, or retry.", False, True),
+    ("unexpected status 401 Unauthorized: expired", False, True),
+    ("Quota exceeded. Check your plan and billing details.", True, False),
+    ("unknown network error", False, False),
+    ("model says: You’ve hit your usage limit.", False, False),
+])
+def test_codex_message_only_terminal_refusal(router, monkeypatch, tmp_path, message, partial, decline):
+    import base64
+    import time
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "codex").touch()
+    expiry = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 800}).encode()).decode()
+    login = json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": f"sample.{expiry}.fixture"}})
+    events = [{"type": "thread.started"}, {"type": "turn.started"}]
+    if partial:
+        events.append({"type": "item.completed"})
+    events.extend([{"type": "error", "message": message}, {"type": "turn.failed", "error": {"message": message}}])
+    monkeypatch.setattr(router.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 1, "\n".join(map(json.dumps, events))))
+    if decline:
+        assert router.codex("request", login, tmp_path, tmp_path) is None
+    else:
+        with pytest.raises(ValueError, match="uncertain"):
+            router.codex("request", login, tmp_path, tmp_path)

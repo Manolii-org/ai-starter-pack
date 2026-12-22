@@ -1641,7 +1641,7 @@ jobs:
         EXPECTED_HEAD: ${{ steps.ref.outputs.head_sha }}
       run: |-
         set -euo pipefail
-        read -r head base < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.head.sha, .base.sha] | @tsv')
+        read -r head base < <(timeout -k 5 30 gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.head.sha, .base.sha] | @tsv')
         [[ "$head" == "$EXPECTED_HEAD" && "$base" =~ ^[a-f0-9]{40}$ ]]
         echo "base_sha=$base" >> "$GITHUB_OUTPUT"
     - id: route-source
@@ -1831,8 +1831,17 @@ jobs:
             events = [json.loads(line) for line in result.stdout.splitlines()]
             if result.returncode:
                 failure = events[-1] if events else {}
-                if (failure.get("type") == "turn.failed"
-                        and failure.get("error", {}).get("code") in {"usage_limit_reached", "insufficient_quota", "invalid_auth"}):
+                # Codex 0.170.0 emits ThreadErrorEvent { message } for turn.failed.
+                # Only a terminal refusal before any item can release this attempt.
+                error = failure.get("error", {})
+                message = error.get("message", "") if isinstance(error, dict) else ""
+                refused = isinstance(message, str) and (
+                    message == "Quota exceeded. Check your plan and billing details."
+                    or message.startswith(("You’ve hit your usage limit.", "You’ve hit your usage limit for ",
+                                           "unexpected status 401 Unauthorized:"))
+                )
+                if (failure.get("type") == "turn.failed" and refused and not final.exists()
+                        and all(e.get("type") in {"thread.started", "turn.started", "error"} for e in events[:-1])):
                     return None
                 raise ValueError("uncertain Codex result")
             if not events or events[-1].get("type") != "turn.completed":
@@ -2041,7 +2050,9 @@ jobs:
         echo "Agent executed (execution file present)."
     - name: Capture candidate as inert Git data
       id: prepare
-      if: always() && steps.claude.outcome != 'skipped' && steps.claude.outcome != '' || (always() && steps.verify_exec.outcome == 'success')
+      if: always() && steps.claude.outcome != 'skipped' && steps.claude.outcome != '' || (always() && (steps.codex.outcome == 'success' || steps.codex.outcome
+        == 'failure' || steps.muse.outcome == 'success' || steps.muse.outcome == 'failure' || steps.openrouter.outcome == 'success' || steps.openrouter.outcome
+        == 'failure'))
       env:
         AUTOFIX_MODE: prepare
         PR_NUMBER: ${{ steps.ref.outputs.pr_number }}
