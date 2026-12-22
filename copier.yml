@@ -196,10 +196,12 @@ _exclude:
   - tests/test_codex_review_isolation_probe.py
   - tests/test_codex_automation_adapter.py
   - tests/test_codex_automation_guest.py
+  - tests/test_codex_automation_review_exclusions.py
   - tests/test_codex_automation_patch.py
   - tests/test_codex_automation_receipts.py
   - tests/test_codex_automation_worker.py
   - tests/test_codex_automation_hosted.py
+  - tests/test_review_independence.py
   # Pack-only product docs and contract tests: they describe and test this
   # repository (copier.yml, schemas/), which never renders into an instance.
   - /SECURITY.md
@@ -214,6 +216,12 @@ _exclude:
   # Pack-only: consumers call these reusables by pinned SHA, never a local copy.
   - .github/workflows/codex-automation-request-reusable.yml
   - .github/workflows/codex-automation-worker-reusable.yml
+  # Pack-only: the complexity advisory reusable checks out its script and
+  # pinned requirements from the pack at pack_ref, never a caller copy.
+  - .github/workflows/complexity-advisory-reusable.yml
+  - scripts/ci/complexity_advisory.py
+  - config/complexity-advisory-requirements.txt
+  - tests/test_complexity_advisory.py
   # The pack's own leaf context manifest (master context governance); a rendered
   # instance must author its own, never inherit the template's identity.
   - /.ai/repo-context.yaml
@@ -257,6 +265,7 @@ _exclude:
   # Pack-only release docs and the opt-in pack-patch preset (WS3).
   - pack-patch-automerge.json
   - docs/release-identity.md
+  - config/workflow-owner-approvals.json
   - docs/plugin-identity.md
   - pack.manifest.yml
   - .brand
@@ -273,6 +282,11 @@ _exclude:
   # (never a caller copy, since it holds the TypeSafe key).
   - scripts/jev_judge_shadow.py
   - tests/test_jev_judge_shadow.py
+  # Pack-only cross-repo check: compares this executor with master's Muse worker
+  # when both repositories are checked out; consumers have no such counterpart.
+  - scripts/muse-executor-parity.py
+  - tests/test_muse_executor_parity.py
+  - docs/muse-executor-convergence.md
   # Template-repo-only test (needs copier.yml + .brand; also carries brand
   # literals in assertions that would trip the unbranded brand-leak scan)
   - tests/test_copier_render.py
@@ -448,9 +462,13 @@ _exclude:
   - "{% if not codex_review %}.github/workflows/codex-pr-review.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-security-diff-scan.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-worker.yml{% endif %}"
+  # Rendered with the worker, which calls it locally; other repositories call
+  # the pack's copy by pinned SHA.
+  - "{% if not codex_review %}.github/workflows/muse-fallback-review-reusable.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-review-recovery.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-request.yml{% endif %}"
   - "{% if not codex_review %}.github/workflows/codex-automation-worker.yml{% endif %}"
+  - "{% if not codex_review %}.github/workflows/codex-review-requeue.yml{% endif %}"
   - "{% if not codex_review %}scripts/ci/codex-automation-worker.json{% endif %}"
   - "{% if not codex_review %}scripts/ci/codex-automation-runtime{% endif %}"
   - "{% if not codex_review %}tests/test_codex_review_workflows.py{% endif %}"

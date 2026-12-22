@@ -83,10 +83,40 @@ def test_oversized_assessment_holds_before_invoking_classifier(sandbox, monkeypa
     fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
 
     assert guest.main() == 3
-    assert json.loads(capsys.readouterr().out) == {
-        "status": "held", "reason": "subscription_text_input_exhausted",
-    }
+    assert json.loads(capsys.readouterr().out) == {"status": "held", "reason": "diff_too_large"}
     assert calls == []
+
+
+def _diff_chars(sandbox):
+    return len(guest._diff(guest._context(), guest._workspace()).read_text())
+
+
+def test_diff_that_fits_alone_but_not_with_prompt_headroom_holds(sandbox, monkeypatch):
+    size = _diff_chars(sandbox)
+    # The diff itself is under the transport limit; only the reserved prompt space overflows it.
+    monkeypatch.setattr(guest, "MAX_REQUEST_CHARS", size + 10)
+    monkeypatch.setattr(guest, "PROMPT_HEADROOM_CHARS", 11)
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    with pytest.raises(guest.GuestHold, match="^diff_too_large$"):
+        guest.assessment(guest._context())
+    assert calls == []
+
+
+def test_diff_that_fits_with_the_headroom_still_runs_the_classifier(sandbox, monkeypatch):
+    size = _diff_chars(sandbox)
+    monkeypatch.setattr(guest, "MAX_REQUEST_CHARS", size + 10)
+    monkeypatch.setattr(guest, "PROMPT_HEADROOM_CHARS", 10)
+    calls = []
+    fake_stages(monkeypatch, {"invoke_skills": [], "invoke_agents": []}, calls)
+    assert guest.assessment(guest._context())["pass"] == "assessment"
+    assert [c[0] for c in calls] == ["run-pr-classifier.py"]
+
+
+def test_prompt_headroom_covers_the_observed_classifier_prompt():
+    # Buro measured ~7.8k characters of classifier prompt on top of the diff.
+    assert guest.PROMPT_HEADROOM_CHARS >= 12000
+    assert guest.MAX_REQUEST_CHARS - guest.PROMPT_HEADROOM_CHARS > 150000
 
 
 @pytest.mark.parametrize("manifest", [
@@ -141,19 +171,51 @@ def test_judge_pass_runs_unchanged_decision_logic_and_captures_publication(sandb
         "source": "systems-consistency", "first_party": False,
         "findings": [{"file": "policy.py", "line": 3, "severity": "ERROR",
                       "message": "Origin 'null' is accepted.", "fix": "Reject `null` in `policy.py:3`."}]})
+    sibling = module._policy_module.bind_review_candidate({
+        "source": "scope-adherence", "first_party": False, "findings": []})
     inbox = guest.CANDIDATES_IN
     inbox.mkdir()
     (inbox / "systems-consistency.json").write_text(json.dumps(candidate))
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
+
+    finding_id = "131ce1cb9465"  # sha256("systems-consistency|policy.py|3|Origin 'null' is accepted.")[:12]
+    evidence = "715280b5f20385d3"  # sha256("policy.py|3")[:16]
+    valid_disposition = {"text": json.dumps({
+        "version": 2, "investigations": [],
+        "decisions": [{"finding_id": finding_id, "decision": "keep", "gate": "passed",
+                       "reason": "Source-grounded explanation.", "evidence_ids": [evidence]}]})}
     calls = []
 
     def respond(system, user, **kwargs):
         calls.append(kwargs["role"])
-        return {"text": json.dumps({"decisions": [], "investigations": []})}
+        return valid_disposition
     monkeypatch.setattr(adapter.transport, "invoke", respond)
     result = guest.judge(guest._context(), module=module)
     assert result["pass"] == "judge" and result["publication"], result
     assert all(item["action"] in {"review", "advisory", "dismiss"} for item in result["publication"])
     assert set(calls) <= {"judge"}
+    assert result["coverage"]["binding"]["base_sha"] == value["base_sha"]
+    assert result["coverage"]["completed_roles"] == ["scope-adherence", "systems-consistency"]
+    assert result["coverage"]["adjudicated"] is True
+
+    sibling["_assessment"]["head"] = "f" * 40
+    candidate["_assessment"]["head"] = "f" * 40
+    (inbox / "systems-consistency.json").write_text(json.dumps(candidate))
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
+    stale = guest.judge(guest._context(), module=module)
+    assert stale["coverage"]["completed_roles"] == []
+    assert stale["coverage"]["adjudicated"] is False
+
+    sibling["_assessment"]["head"] = value["head_sha"]
+    (inbox / "scope-adherence.json").write_text(json.dumps(sibling))
+    candidate["_assessment"]["head"] = value["head_sha"]
+    (inbox / "systems-consistency.json").write_text(json.dumps({
+        "source": "systems-consistency", "first_party": False, "findings": [],
+        "skipped": "no proxy credential",
+        "_assessment": candidate["_assessment"]}))
+    skipped = guest.judge(guest._context(), module=module)
+    assert skipped["coverage"]["completed_roles"] == ["scope-adherence"]
+    assert skipped["coverage"]["adjudicated"] is False
 
 
 def test_stages_share_one_bounded_time_budget(sandbox, monkeypatch):
@@ -428,3 +490,27 @@ def test_unreadable_or_colliding_workflow_copies_hold(sandbox, monkeypatch, tmp_
     monkeypatch.setattr(guest.subprocess, "run", failing_show)
     with pytest.raises(guest.GuestHold, match="candidate_workflow_unreadable"):
         guest._workflow_heads({"base_sha": base, "head_sha": head}, tmp_path / "wk2")
+
+
+class _Completed:
+    def __init__(self, stderr):
+        self.returncode, self.stderr = 1, stderr.encode()
+
+
+@pytest.mark.parametrize(
+    "stderr,reason",
+    [
+        ("[classifier] required classification failed (reason=subscription_text_input_exhausted) — failing closed\n",
+         "subscription_text_input_exhausted"),
+        ("[classifier] required classification failed (reason=unsafe_review_input) — failing closed\n",
+         "stage_failed:run-pr-classifier.py"),
+    ],
+)
+def test_classifier_overflow_keeps_its_specific_reason(monkeypatch, stderr, reason):
+    monkeypatch.setattr(guest, "_remaining", lambda: 60)
+    monkeypatch.setattr(guest, "_stage_env", lambda value: {})
+    monkeypatch.setattr(guest.subprocess, "run", lambda *a, **k: _Completed(stderr))
+    with pytest.raises(guest.GuestHold) as held:
+        guest._run("run-pr-classifier.py", [], {}, Path("."))
+    assert held.value.args[0] == reason
+    assert "reason=" in held.value.detail

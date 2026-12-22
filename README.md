@@ -7,16 +7,16 @@ Canonical home for the AI Starter Pack: a [Copier](https://copier.readthedocs.io
 - **Policies:** [compatibility and deprecation](docs/compatibility-policy.md) · [support boundaries](docs/support-boundaries.md) · [telemetry](docs/telemetry.md) · [platform connection](docs/platform-connection.md) · [security](SECURITY.md) · [contributing](CONTRIBUTING.md)
 - **Full pack docs:** [README-STARTER-PACK.md](./README-STARTER-PACK.md)
 - **License:** [Apache-2.0](./LICENSE) — free to deploy into your own and client environments.
-- **Native Muse subscription tasks:** [isolated executor and read-only smoke check](docs/muse-subscription.md), using only the consumer's own CLI credential.
+- **Native Muse subscription tasks:** [isolated executor, read-only smoke check, opt-in tier profiles and probe](docs/muse-subscription.md), using only the consumer's own CLI credential.
 - **Shared development policy:** [native guidance](docs/native-guidance.md) delivers adaptable development, approved-design fidelity and triggered procedures to Claude Code, Codex, Cursor and Devin without replacing curated local instructions.
 
-## Consumer pins (Prompt 11)
+## Consumer pins
 
-Go-forward release: **`v1.25.1`** (annotated tag on `main`).
+Stable release: **`v2.4.0`** (annotated tag on `main`).
 
 ```yaml
 # Reusable workflows
-uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
+uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@f5f1ecf1b4f026f1cbd93530480a663403957c18 # v2.4.0
 # Plugin
 # /plugin install framework@manolii
 ```
@@ -24,7 +24,7 @@ uses: Manolii-org/ai-starter-pack/.github/workflows/ci-reusable.yml@321810f55846
 The [plugin migration guide](https://github.com/Manolii-org/ai-starter-pack/blob/main/docs/plugin-identity.md) covers the deprecated `manolii-framework@manolii` alias.
 
 For ordinary callers, pin executable workflows and their `pack_ref` inputs to
-the same full 40-character release commit SHA, with a `# v1.25.1` comment.
+the same full 40-character release commit SHA, with a `# v2.4.0` comment.
 Version tags are immutable release discovery and compatibility identities;
 executable workflow pins stay exact SHAs. Explicitly opted-in Jev shadow callers
 use the [full patch release-tag exception](.github/workflows/REUSABLE-WORKFLOWS.md#opt-in-jev-shadow-exception)
@@ -41,7 +41,7 @@ verify that they select the same release commit. This is required adoption
 behaviour, not evidence that every consumer has installed it. Publication alone
 does not qualify or activate any consumer.
 
-Renovate preset: `extends: ["github>Manolii-org/ai-starter-pack"]` (optionally pin `#v1.25.1`).
+Renovate preset: `extends: ["github>Manolii-org/ai-starter-pack"]` (optionally pin `#v2.4.0`).
 
 Legacy `manolii-org/master@v1` still serves `routing-lint` / `shared-config` until those move to the pack — dual Renovate extends are expected during dual-run.
 
@@ -73,10 +73,11 @@ Legacy `manolii-org/master@v1` still serves `routing-lint` / `shared-config` unt
 
 Standalone by default: all external integrations (OSS routing, remote memory, browser automation, telemetry, cross-provider review) are feature-flagged off.
 
-The next major line prepares Node 24 workflow defaults for an immutable
-`v2.0.0` release. Publication and consumer adoption remain gated; the example
-pins above are unchanged. See [Node runtime support](docs/node-runtime-support.md)
-for compatibility, explicit Node 22 overrides and qualification steps.
+The v2.4.0 standard CI workflow (`ci.yml`) and its reusable form
+(`ci-reusable.yml`) default to Node 24. The reusable UI smoke workflow
+(`ui-smoke-reusable.yml`) defaults to Node 22.
+See [Node runtime support](docs/node-runtime-support.md) for compatibility,
+explicit Node 22 overrides and qualification steps.
 
 ## Hermetic virtual inbox
 

@@ -1,0 +1,4 @@
+{"method": "usage/changed", "params": {"observedAtMs": 1000, "tier": "everyday", "weekly": {"resetsAtMs": 90000, "usedPercent": 20}, "window": {"resetsAtMs": 5000, "usedPercent": 10, "windowDurationMins": 300}}}
+{"method": "usage/changed", "params": {"observedAtMs": 2000, "tier": "everyday", "weekly": {"resetsAtMs": 90000, "usedPercent": 21}, "window": {"resetsAtMs": 5000, "usedPercent": 12, "windowDurationMins": 300}}}
+{"method": "usage/changed", "params": {"observedAtMs": 3000, "tier": "bad tier!", "weekly": {"resetsAtMs": 1, "usedPercent": 1}, "window": {"resetsAtMs": 1, "usedPercent": 1, "windowDurationMins": 1}}}
+{"payload": {"command_id": "cmd-1", "kind": "run_terminal", "terminal": "completed", "text": "42"}, "payload_type": "run.terminal.completed", "record_type": "event", "schema_version": 1, "seq": 0}

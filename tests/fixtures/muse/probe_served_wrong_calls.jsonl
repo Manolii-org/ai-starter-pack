@@ -1,0 +1,3 @@
+{"payload": {"calls": 1, "command_id": "cmd-1", "completed_calls": 1, "kind": "run_usage", "models": [{"calls": 1, "model": "muse-spark-1.3"}]}, "payload_type": "run.usage", "record_type": "status", "schema_version": 1, "seq": 9}
+{"payload": {"calls": 1, "command_id": "cmd-1", "completed_calls": 1, "kind": "run_usage", "models": [{"calls": 1, "model": "muse-spark-1.3"}]}, "payload_type": "run.usage", "record_type": "status", "schema_version": 1, "seq": 10}
+{"payload": {"command_id": "cmd-1", "kind": "run_terminal", "terminal": "completed", "text": "42"}, "payload_type": "run.terminal.completed", "record_type": "event", "schema_version": 1, "seq": 0}

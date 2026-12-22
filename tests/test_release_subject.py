@@ -6,7 +6,9 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from lib.release_subject import SCHEMA, compare_approval, release_id, stage_key, validate
+from lib.release_subject import (
+    SCHEMA, compare_approval, production_approval_route, release_id, stage_key, validate,
+)
 
 NOW = datetime(2026, 10, 23, 12, tzinfo=timezone.utc)
 
@@ -100,6 +102,63 @@ class ReleaseSubjectTests(unittest.TestCase):
         self.assertEqual(key, stage_key(value, "approval-1", "verification"))
         self.assertNotEqual(key, stage_key(value, "approval-2", "verification"))
         self.assertNotEqual(key, stage_key(value, "approval-1", "recovery"))
+
+
+class ProductionApprovalRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.subject = subject()
+        self.profile = {"schema_version": 1, "organization": "Sample", "actor_ids": [101, 202]}
+        self.inputs = dict(
+            trusted_profile=self.profile,
+            policy_sha=self.subject["policy_sha"],
+            requester_id=101,
+            qualified_release_id=release_id(self.subject),
+            automatic_writer_ready=True,
+            release_hold=False,
+        )
+
+    def route(self, **changes):
+        return production_approval_route(self.subject, **(self.inputs | changes))
+
+    def test_only_named_actors_select_automatic_for_exact_qualified_release(self):
+        self.assertEqual(self.route(), "automatic")
+        self.assertEqual(self.route(requester_id=202), "automatic")
+        self.assertEqual(self.route(requester_id=303), "human")
+        self.assertEqual(self.route(requester_id=303, qualified_release_id=None), "human")
+
+    def test_unadopted_routes_use_native_human_approval(self):
+        self.assertEqual(self.route(trusted_profile=None), "human")
+        self.assertEqual(self.route(automatic_writer_ready=False), "human")
+
+    def test_unknown_or_held_requests_fail_closed(self):
+        for changes in (
+            dict(release_hold=True), dict(release_hold=None), dict(release_hold=0),
+            dict(automatic_writer_ready=None), dict(automatic_writer_ready=1),
+            dict(requester_id=None), dict(requester_id=True), dict(requester_id="101"),
+            dict(qualified_release_id=None), dict(policy_sha=None),
+            dict(trusted_profile=dict(self.profile, organization="other")),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.route(**changes), "hold")
+
+    def test_changed_candidate_cannot_reuse_qualification(self):
+        for change in (
+            dict(repository="sample/other"), dict(target="other-target"),
+            dict(source_sha="1" * 40), dict(artifact_digest="sha256:" + "2" * 64),
+            dict(workflow_sha="3" * 40), dict(migrations=[]),
+        ):
+            with self.subTest(change=change):
+                result = production_approval_route(dict(self.subject, **change), **self.inputs)
+                self.assertEqual(result, "hold")
+
+    def test_malformed_profiles_are_rejected(self):
+        for change in (
+            dict(schema_version=True), dict(organization="*"), dict(actor_ids=[]),
+            dict(actor_ids=[101, 101]), dict(actor_ids=[True]), dict(actor_ids=["101"]),
+            dict(extra="unexpected"),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.route(trusted_profile=dict(self.profile, **change))
 
 
 if __name__ == "__main__":

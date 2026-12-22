@@ -6,6 +6,7 @@ import os
 import re
 import json
 import importlib.util
+import hashlib
 import subprocess
 import sys
 import tarfile
@@ -333,16 +334,20 @@ def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
     assert "--source-ref refs/heads/main" in summary.read_text()
 
 
-def test_release_archive_identifies_selected_commit(tmp_path):
+@pytest.mark.parametrize("standing", [False, True])
+def test_release_archive_identifies_selected_commit(tmp_path, standing):
     repo, retained, head = _repository(tmp_path)
     assert retained != head
     publish = WORKFLOW["jobs"]["publish"]
     archive = next(s for s in publish["steps"] if s.get("name") == "Build source archive")
     name = "ai-starter-pack-v2.2.0.tar.gz"
+    digest = hashlib.sha256(subprocess.check_output(
+        ["git", "archive", "--format=tar", "--prefix=ai-starter-pack-v2.2.0/", retained], cwd=repo,
+    )).hexdigest() if standing else ""
     subprocess.run(
         ["bash", "-c", archive["run"]], check=True, timeout=10, cwd=repo,
         env={"PATH": os.defpath, "TAG": "v2.2.0", "SHA": retained,
-             "GITHUB_OUTPUT": str(tmp_path / "output")},
+             "EXPECTED_ARCHIVE_SHA": digest, "GITHUB_OUTPUT": str(tmp_path / "output")},
     )
     with tarfile.open(repo / name, "r:gz") as source:
         assert source.pax_headers["comment"] == retained
@@ -356,7 +361,7 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert inputs["tag"]["required"] is True
     assert inputs["sha"]["default"] == inputs["notes"]["default"] == ""
     tag = WORKFLOW["jobs"]["tag"]
-    assert set(WORKFLOW["jobs"]) == {"tag", "publish", "security-diff", "outcome"}
+    assert set(WORKFLOW["jobs"]) == {"prepare", "tag", "publish", "security-diff", "outcome"}
     assert tag["concurrency"]["cancel-in-progress"] is False
     assert tag["concurrency"]["group"].endswith("inputs.tag }}")
     assert tag["timeout-minutes"] == 5
@@ -367,10 +372,21 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert STEPS["Create tag ref"]["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
     assert "secrets.GITHUB_TOKEN" not in yaml.safe_dump(tag)
     assert WORKFLOW["permissions"] == {"contents": "read"}
-    assert tag["environment"] == WORKFLOW["jobs"]["publish"]["environment"] == "release"
+    assert tag["needs"] == "prepare"
     publish = WORKFLOW["jobs"]["publish"]
     assert publish["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
-    assert publish["if"] == "${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}"
+    writer_environment = (
+        "${{ github.run_attempt == '1' && github.actor == github.triggering_actor && "
+        "needs.prepare.outputs.environment == 'release-standing' && 'release-standing' || 'release' }}"
+    )
+    assert " ".join(tag["environment"].split()) == writer_environment
+    assert " ".join(publish["environment"].split()) == writer_environment
+    assert "if" not in tag
+    assert publish["if"] == "needs.tag.result == 'success' && startsWith(inputs.tag, 'v')"
+    assert publish["needs"] == ["prepare", "tag"]
+    assert WORKFLOW["jobs"]["prepare"]["permissions"] == {
+        "actions": "read", "contents": "read", "deployments": "read",
+    }
     assert WORKFLOW["jobs"]["security-diff"]["permissions"] == {"contents": "read"}
     assert WORKFLOW["jobs"]["outcome"]["needs"] == "tag"
     assert "FAILED: 'failure'" in WORKFLOW["jobs"]["outcome"]["steps"][0]["with"]["script"]
@@ -380,6 +396,111 @@ def test_dispatch_and_outcome_contract_remain_automatic_and_scoped():
     assert release["load_bearing_jobs"] == ["tag"]
     assert release["outcome_reporter_job"] == "outcome"
     assert release["outcomes"] == ["EXECUTED", "FAILED"]
+
+
+
+@pytest.fixture
+def standing_route(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("plan_pack_release", ROOT / ".github/scripts/plan-pack-release.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sha = "a" * 40
+    event = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REF_PROTECTED": "true", "GITHUB_SHA": sha, "GITHUB_WORKFLOW_SHA": sha,
+        "TAG": "v2.3.1", "REQUESTED_SHA": "", "GITHUB_REPOSITORY": "example/pack",
+        "GITHUB_RUN_ATTEMPT": "1", "PACK_STANDING_ENABLED": "true", "GITHUB_ACTOR_ID": "101",
+    }
+    profile = {"schema_version": 1, "organization": "example", "actor_ids": [101]}
+
+    def read(repo, path):
+        assert repo == "example/pack"
+        for run_id, (workflow, required) in enumerate(module.QUALIFICATION_WORKFLOWS.items(), 1):
+            if path.startswith(f"actions/workflows/{workflow}/runs?"):
+                assert f"head_sha={sha}" in path
+                return {"total_count": 1, "workflow_runs": [{
+                    "id": run_id, "path": f".github/workflows/{workflow}", "head_sha": sha,
+                    "head_branch": "main", "event": "push", "head_repository": {"full_name": repo},
+                    "status": "completed", "conclusion": "success", "run_attempt": 1,
+                }]}
+            if path == f"actions/runs/{run_id}/attempts/1/jobs?per_page=100":
+                return {"total_count": len(required), "jobs": [{
+                    "name": name, "run_id": run_id, "run_attempt": 1, "head_sha": sha,
+                    "status": "completed", "conclusion": "success",
+                } for name in required]}
+        if path == "git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha}}
+        if path.endswith("/deployment-branch-policies"):
+            return {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
+        assert path == "environments/release-standing"
+        return {"name": "release-standing", "protection_rules": [{"type": "branch_policy"}],
+                "deployment_branch_policy": {"custom_branch_policies": True, "protected_branches": False}}
+
+    return module, event, profile, read
+
+
+def test_standing_route_binds_the_exact_owner_source_and_archive(standing_route):
+    module, event, profile, read = standing_route
+    digest = lambda sha, tag: "sha256:" + "d" * 64
+    assert module.route(event, profile, read, digest) == ("release-standing", "a" * 40, "d" * 64)
+
+
+@pytest.mark.parametrize("changed", [
+    {"PACK_STANDING_ENABLED": "false"}, {"GITHUB_ACTOR_ID": "202"}, {"GITHUB_RUN_ATTEMPT": "2"},
+    {"TAG": "feature-controls-v0.2.0-rc.1"}, {"REQUESTED_SHA": "b" * 40},
+])
+def test_other_requests_keep_the_existing_native_approval(standing_route, changed):
+    module, event, profile, _ = standing_route
+    def read(*args):
+        pytest.fail("manual fallback accessed the standing environment")
+    assert module.route(event | changed, profile, read, lambda *args: "sha256:" + "d" * 64) == ("release", "", "")
+
+
+@pytest.mark.parametrize("changed", [
+    {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_WORKFLOW_SHA": "b" * 40},
+    {"GITHUB_REF": "refs/heads/topic"}, {"PACK_RELEASE_HOLD": "true"},
+    {"GITHUB_REPOSITORY": "other/pack"},
+])
+def test_standing_route_stops_when_authority_is_unqualified(standing_route, changed):
+    module, event, profile, read = standing_route
+    with pytest.raises(ValueError):
+        module.route(event | changed, profile, read, lambda *args: "sha256:" + "d" * 64)
+
+
+def test_standing_route_refuses_unrestricted_branch_policy(standing_route):
+    module, event, profile, read = standing_route
+    def wrong_branch(repo, path):
+        response = read(repo, path)
+        if path.endswith("/deployment-branch-policies"):
+            response["branch_policies"][0]["name"] = "*"
+        return response
+    with pytest.raises(ValueError, match="admit exactly main"):
+        module.route(event, profile, wrong_branch, lambda *args: "sha256:" + "d" * 64)
+
+
+
+@pytest.mark.parametrize("change", ["pending-run", "wrong-head", "skipped-build", "main-moved"])
+def test_standing_route_requires_independent_candidate_checks(standing_route, change):
+    module, event, profile, read = standing_route
+
+    def unqualified(repo, path):
+        result = read(repo, path)
+        if path.startswith("actions/workflows/ci.yml/runs?"):
+            if change == "pending-run":
+                result["workflow_runs"][0]["status"] = "queued"
+            if change == "wrong-head":
+                result["workflow_runs"][0]["head_sha"] = "b" * 40
+        if change == "skipped-build" and path == "actions/runs/1/attempts/1/jobs?per_page=100":
+            next(job for job in result["jobs"] if job["name"] == "Build")["conclusion"] = "skipped"
+        if change == "main-moved" and path == "git/ref/heads/main":
+            result["object"]["sha"] = "b" * 40
+        assert "/environments/" not in f"/{path}"
+        return result
+
+    with pytest.raises(ValueError, match="has not passed|incomplete|Main moved"):
+        module.route(event, profile, unqualified, lambda *args: "sha256:" + "d" * 64)
+
 
 
 def test_owning_release_check_selects_publication_inputs_without_preparation(tmp_path):
@@ -392,7 +513,8 @@ def test_owning_release_check_selects_publication_inputs_without_preparation(tmp
     assert recipe["environment"] == "release-contract-python"
     assert any("test_release_*.py" in command for command in recipe["commands"])
     assert any("tests/test_release_tag_namespaces.py" in command for command in recipe["commands"])
-    paths = [".github/workflows/release-tag.yml", "tests/test_release_tag_namespaces.py",
+    paths = [".github/workflows/release-tag.yml", ".github/scripts/plan-pack-release.py",
+             "config/workflow-owner-approvals.json", "tests/test_release_tag_namespaces.py",
              "tests/test_hydrate_assessment.py", "tests/test_workflow_security.py",
              "tests/test_renovate_config.py", "README.md", "default.json",
              ".github/workflows/REUSABLE-WORKFLOWS.md", "docs/renovate-preset.md",

@@ -1,7 +1,7 @@
 # Jev judge shadow (CI-only, observe-only)
 
 An opt-in arm of `pr-assessment-reusable.yml` that measures whether Jev
-(TypeSafe System One, default pin `jev-1.14.0`) agrees with the Judge's four
+(TypeSafe System One, default pin `jev-1.16.0`, the first LTS release) agrees with the Judge's four
 per-finding gates. Pack equivalent of Manolii master's
 `JEV_ENABLED_JUDGE_FINDING_SHADOW` judge shadow.
 
@@ -50,8 +50,8 @@ that case no provider call is made.
 need editing.
 
 For a controlled script evaluation, set `JEV_JUDGE_FINDING_SHADOW_MODEL` to
-either exact pin, `jev-1.13.0` or `jev-1.14.0`. The script uses
-`jev-1.14.0` when unset and rejects unsupported values before a provider
+any supported exact pin: `jev-1.13.0`, `jev-1.14.0` or `jev-1.16.0`. The script uses
+`jev-1.16.0` when unset and rejects unsupported values before a provider
 call. Receipts and the summary report the requested pin, and responses must
 resolve to that exact version. The surface-specific variable applies to
 direct script runs. The reusable workflow uses the default pin. The
@@ -63,8 +63,9 @@ Pass the caller entity's own TypeSafe key, for example
 `TYPESAFE_API_KEY_IMPAKTFUL` for Impaktful. Never pass a Manolii or Buro key
 to another entity's repo, and never pass a shared LiteLLM master key. The arm
 assumes no LiteLLM URL, no Knowledge Layer entity, and no Manolii
-infrastructure; it calls `https://api.typesafe.ai` directly. A
-`TYPESAFE_BASE_URL` override must be `https://`.
+infrastructure; it calls TypeSafe's US-only host, `https://api.us.typesafe.ai`,
+directly (same key, 1.1× list price; the global host may process in the EU or
+APAC from 2027-01-16). A `TYPESAFE_BASE_URL` override must be `https://`.
 
 ## Fail-open
 

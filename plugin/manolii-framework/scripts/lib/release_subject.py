@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 SCHEMA = "agent-release-subject/v1"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SHA = re.compile(r"[0-9a-f]{40}")
+ORGANIZATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}")
 
 
@@ -117,6 +118,46 @@ def compare_approval(subject, approval, *, now):
               else "expired" if now >= expires else "scope-matches")
     return {"status": reason, "release_id": identity, "approval_instance": approval["instance_id"],
             "native_authority_required": True, "execution_authorized": False}
+
+
+
+def production_approval_route(
+    subject, *, trusted_profile, policy_sha, requester_id, qualified_release_id,
+    automatic_writer_ready, release_hold,
+):
+    """Select an approval route using independently verified controller inputs.
+
+    The owner supplies its protected profile, authenticated request identity,
+    current qualification and writer/hold observations. A route is a policy
+    result only. The provider adapter must enforce the native boundary.
+    """
+    identity = release_id(subject)
+    if release_hold is not False:
+        return "hold"
+    if trusted_profile is None:
+        return "human"
+
+    _fields(trusted_profile, {"schema_version", "organization", "actor_ids"}, "approval profile")
+    version = trusted_profile["schema_version"]
+    _require(type(version) is int and version == 1, "unsupported approval profile")
+    organization = trusted_profile["organization"]
+    _require(isinstance(organization, str) and ORGANIZATION.fullmatch(organization),
+             "invalid approval organization")
+    actors = trusted_profile["actor_ids"]
+    _require(isinstance(actors, list) and actors
+             and all(type(actor) is int and actor > 0 for actor in actors)
+             and len(set(actors)) == len(actors), "invalid approval actor IDs")
+    if organization.lower() != subject["repository"].split("/", 1)[0].lower():
+        return "hold"
+    if policy_sha != subject["policy_sha"]:
+        return "hold"
+    if type(requester_id) is not int or requester_id <= 0:
+        return "hold"
+    if requester_id not in actors or automatic_writer_ready is False:
+        return "human"
+    if automatic_writer_ready is not True or qualified_release_id != identity:
+        return "hold"
+    return "automatic"
 
 
 def stage_key(subject, approval_instance, stage):

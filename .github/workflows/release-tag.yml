@@ -33,9 +33,42 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Bind the Pack release request
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: read
+      deployments: read
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    outputs:
+      environment: ${{ steps.route.outputs.environment }}
+      source_sha: ${{ steps.route.outputs.source_sha }}
+      archive_sha256: ${{ steps.route.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Resolve the native approval route
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REQUESTED_SHA: ${{ inputs.sha }}
+          PACK_STANDING_ENABLED: ${{ vars.PACK_STANDING_RELEASES_ENABLED }}
+          PACK_RELEASE_HOLD: ${{ vars.PACK_STANDING_RELEASES_HOLD || 'false' }}
+          PYTHONPATH: scripts
+        run: python3 .github/scripts/plan-pack-release.py
+
   tag:
     # Tag writes use the release App token; GITHUB_TOKEN stays read-only.
-    environment: release
+    needs: prepare
+    # Reruns can retain prepare's outputs, so the writer checks the attempt.
+    environment: >-
+      ${{ github.run_attempt == '1' && github.actor == github.triggering_actor &&
+        needs.prepare.outputs.environment == 'release-standing' && 'release-standing' || 'release' }}
     concurrency:
       group: release-tag-${{ inputs.tag }}
       cancel-in-progress: false
@@ -86,7 +119,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           TAG: ${{ inputs.tag }}
-          SHA: ${{ inputs.sha }}
+          SHA: ${{ needs.prepare.outputs.source_sha || inputs.sha }}
           NOTES: ${{ inputs.notes }}
           REPO: ${{ github.repository }}
         run: |
@@ -163,9 +196,11 @@ jobs:
     # GitHub Release + attested source archive for pack tags. Component tags
     # keep their own distribution workflows.
     name: publish GitHub Release
-    needs: tag
-    if: ${{ needs.tag.result == 'success' && startsWith(inputs.tag, 'v') }}
-    environment: release
+    needs: [prepare, tag]
+    if: needs.tag.result == 'success' && startsWith(inputs.tag, 'v')
+    environment: >-
+      ${{ github.run_attempt == '1' && github.actor == github.triggering_actor &&
+        needs.prepare.outputs.environment == 'release-standing' && 'release-standing' || 'release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -182,10 +217,18 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.tag.outputs.tagged_sha }}
+          EXPECTED_ARCHIVE_SHA: ${{ needs.prepare.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
           NAME="ai-starter-pack-${TAG}.tar.gz"
           git archive --format=tar.gz --prefix="ai-starter-pack-${TAG}/" -o "$NAME" "$SHA"
+          if [ -n "${EXPECTED_ARCHIVE_SHA:-}" ]; then
+            archive_sha=$(gzip -dc "$NAME" | sha256sum)
+            if [ "${archive_sha%% *}" != "$EXPECTED_ARCHIVE_SHA" ]; then
+              echo "::error::The archive differs from the exact qualified source."
+              exit 1
+            fi
+          fi
           sha256sum "$NAME" | tee "$NAME.sha256"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
       - name: Attest build provenance

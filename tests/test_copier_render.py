@@ -252,6 +252,24 @@ def test_pack_terminal_fixture_suite_is_not_rendered(default_render):
         ROOT / "scripts/session-unfinished-work-check.py").read_bytes()
 
 
+def test_rendered_release_workflow_ships_helper_without_pack_roster(default_render, branded_render, tmp_path):
+    for mode, rendered in (("default", default_render), ("branded", branded_render)):
+        planner = rendered / ".github/scripts/plan-pack-release.py"
+        assert planner.is_file()
+        assert not (rendered / "config/workflow-owner-approvals.json").exists()
+        assert (rendered / "scripts/lib/release_subject.py").is_file()
+        output = tmp_path / mode
+        subprocess.run(
+            [sys.executable, "-B", str(planner)], cwd=rendered, check=True, timeout=15,
+            env=os.environ | {
+                "PYTHONPATH": "scripts", "PACK_STANDING_ENABLED": "false",
+                "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_OUTPUT": str(output),
+            },
+        )
+        assert output.read_text().splitlines() == ["environment=release", "source_sha=", "archive_sha256="]
+
+
 def test_cost_profile_lean_omits_measured_waste_callers(default_render):
     """cost_profile=lean drops the two callers measured as pure spend (L-3/L-7)
     while keeping the rest of the CI surface byte-identical to standard."""
@@ -275,22 +293,22 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
     ("flags", "expected"),
     [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 46, "Docs": 45}),
+              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 48}),
         ({flag: "true" for flag in FEATURE_FLAGS},
          {"Hooks": 5, "Commands": 54, "Skills": 50, "Agents": 28,
-              "Scripts": 70, "Husky": 3, "CI": 46, "Docs": 47}),
+              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 50}),
         ({"cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 45, "Docs": 45}),
+              "Scripts": 73, "Husky": 3, "CI": 49, "Docs": 48}),
         ({"codex_review": "false"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 40, "Docs": 45}),
+              "Scripts": 73, "Husky": 3, "CI": 42, "Docs": 48}),
         ({"isolation_profile": "strict"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 67, "Husky": 3, "CI": 36, "Docs": 45}),
+              "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 48}),
         ({"isolation_profile": "strict", "cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 67, "Husky": 3, "CI": 36, "Docs": 45}),
+              "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 48}),
     ],
 )
 def test_rendered_readme_counts_match_rendered_tree(flags, expected):
@@ -1056,9 +1074,11 @@ STRICT_EXCLUDED = {
     ".github/workflows/codex-pr-review.yml",
     ".github/workflows/codex-security-diff-scan.yml",
     ".github/workflows/codex-review-worker.yml",
+    ".github/workflows/muse-fallback-review-reusable.yml",
     ".github/workflows/codex-review-recovery.yml",
     ".github/workflows/codex-automation-request.yml",
     ".github/workflows/codex-automation-worker.yml",
+    ".github/workflows/codex-review-requeue.yml",
     "scripts/ci/codex-automation-worker.json",
     "scripts/ci/codex-automation-runtime/Dockerfile",
     ".github/workflows/setup-env-secret.yml",
@@ -1170,7 +1190,9 @@ def test_strict_readme_does_not_point_at_unrendered_proxy_assets(strict_render, 
 
 def test_standard_keeps_codex_review_unless_opted_out(default_render, tmp_path):
     codex = {".github/workflows/codex-pr-review.yml", ".github/workflows/codex-security-diff-scan.yml",
-             ".github/workflows/codex-review-worker.yml", ".github/workflows/codex-review-recovery.yml"}
+             ".github/workflows/codex-review-worker.yml", ".github/workflows/codex-review-recovery.yml",
+             ".github/workflows/codex-review-requeue.yml",
+             ".github/workflows/muse-fallback-review-reusable.yml"}
     codex.add("tests/test_codex_review_workflows.py")
     codex.add("tests/test_codex_automation_request.py")
     # The subscription automation producer/controller depend on the review runtime.

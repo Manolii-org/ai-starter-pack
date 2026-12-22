@@ -33,11 +33,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import codex_automation_context as automation_context
 import codex_automation_custody as custody
 import codex_automation_hosted as hosted
 import codex_automation_receipts as receipts
 import codex_automation_request as requests_
 import codex_review_profiles as profiles
+import review_independence as independence
 from codex_review_broker import BrokerError, Subscription, serve
 from codex_review_worker import GitHub, Incomplete, docker, git_input
 
@@ -53,8 +55,20 @@ SESSION_WAIT_SECONDS = 1250
 MIN_GUEST_SECONDS = 120
 MD_UNSAFE = re.compile(r"([\\`*_\[\]()<>#|~!])")
 STATES = frozenset({"completed", "held", "blocked_credentials", "blocked_quota", "failed"})
+# blocked_quota reasons that mean the subscription is low, so Muse may stand in.
+MUSE_LOW_CAPACITY = frozenset({"subscription_quota_exhausted", "profile_capacity_exhausted"})
 MAX_PR_TITLE_BYTES = 1024
 MAX_PR_BODY_BYTES = 64 * 1024
+# Demand shaping (opt-in `skip_paths`): fixed reason, never PR-derived text.
+DEMAND_SKIPPED_PATHS = "demand_skipped_paths"
+REVIEW_EXCLUDED_ALL_PATHS = "review_excluded_all_paths"
+MAX_SKIP_GLOBS = 32
+MAX_GLOB_CHARS = 200
+MAX_PATH_CHARS = 1024
+# GitHub lists at most 3000 files for a pull request; a listing that reaches
+# the cap cannot be told apart from a truncated one and never authorises a skip.
+MAX_LISTED_FILES = 3000
+FILES_PAGE_SIZE = 100
 
 
 def _policy_path():
@@ -70,6 +84,14 @@ def _policy_path():
 
 
 def policy():
+    """Controller policy: a pure local read (no network), validated before admission."""
+    value = _policy_document()
+    _demand_policy(value)
+    review_exclusions(value)
+    return value
+
+
+def _policy_document():
     value = json.loads(_policy_path().read_text(encoding="utf-8"))
     roster = value.get("roster")
     if (value.get("schema") != "codex-automation-worker/v1"
@@ -97,6 +119,43 @@ def enabled():
 def _output(**values):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         stream.writelines(f"{key}={value}\n" for key, value in values.items())
+
+
+def muse_handoff(target, result, full_scope=True):
+    """Step outputs that hand this head to the Muse Code fallback, or none.
+
+    Only when the subscription is low on capacity: its quota is exhausted or
+    every eligible profile is at its usage ceiling. A busy session, missing
+    credentials, a hold or a failure never hand off. Nor does a repository whose
+    owner narrowed the review scope (``review_exclude_paths``): Muse reviews a
+    whole comparison, so it would see paths the owner kept out of model review.
+    The admitted base travels with the head, so Muse reviews exactly the
+    comparison Codex admitted. The caller's Muse job runs
+    muse-fallback-review-reusable.yml with these values (docs/muse-pr-review.md).
+    """
+    sha = re.compile(r"[0-9a-f]{40}")
+    if (not full_scope or result.get("state") != "blocked_quota"
+            or result.get("reason") not in MUSE_LOW_CAPACITY
+            or not sha.fullmatch(str(target.get("head_sha") or ""))
+            or not sha.fullmatch(str(target.get("base_sha") or ""))):
+        return {}
+    return {"muse_fallback": "true", "muse_pr_number": str(int(target["pull_request"])),
+            "muse_head_sha": target["head_sha"], "muse_base_sha": target["base_sha"]}
+
+
+def full_review_scope():
+    """True only when the owner's policy reads cleanly and excludes no path."""
+    try:
+        return not review_exclusions(policy())
+    except (Incomplete, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def run_muse_handoff(target, result):
+    """The run entry's hand-off: reads the owner's review scope only for a quota block."""
+    if result.get("state") != "blocked_quota":
+        return {}
+    return muse_handoff(target, result, full_scope=full_review_scope())
 
 
 def _state_dir():
@@ -182,6 +241,7 @@ def context_document(target, config, role, run_id, run_attempt, roles=None):
         "controller_run_id": run_id,
         "controller_run_attempt": run_attempt,
         "selected_roles": sorted(config["roster"] if roles is None else roles),
+        "review_exclude_paths": list(review_exclusions(config)),
     }
 
 
@@ -331,6 +391,144 @@ def write_pr_meta(directory, meta):
     return path
 
 
+def independence_hold(github, target, config, pr_meta):
+    """Held result when this lane's provider authored the change (advisory)."""
+    commit = github.json(f"/commits/{target['head_sha']}")
+    message = ((commit or {}).get("commit") or {}).get("message") if isinstance(commit, dict) else None
+    order = config.get("review_providers", list(independence.DEFAULT_ORDER))
+    # Validated here, after admission, so policy() stays a pure pre-admission read.
+    if not independence.valid_order(order):
+        raise Incomplete("controller_policy_invalid")
+    return independence.hold(order, (pr_meta or {}).get("body"), message)
+
+
+def _valid_glob(glob):
+    # ``skip_paths`` keeps its original rule. The printable-ASCII rule in
+    # automation_context.valid_glob applies only to ``review_exclude_paths``.
+    return isinstance(glob, str) and 1 <= len(glob) <= MAX_GLOB_CHARS and not any(c in glob for c in "\x00\n\r")
+
+
+def _demand_policy(value):
+    """Validated opt-in demand-shaping keys (pure; called from ``policy()``).
+
+    ``skip_paths``: optional list of at most 32 glob strings; absent or empty
+    is off. Returns the globs as a tuple."""
+    globs = value.get("skip_paths", [])
+    if not isinstance(globs, list) or len(globs) > MAX_SKIP_GLOBS or any(not _valid_glob(g) for g in globs):
+        raise Incomplete("controller_policy_invalid")
+    return tuple(globs)
+
+
+def review_exclusions(value):
+    """Validated opt-in ``review_exclude_paths`` (pure; called from ``policy()``).
+
+    At most 32 distinct glob strings; absent or empty is off. Protected CI,
+    agent and instruction paths are never excluded, whatever the globs say."""
+    globs = value.get("review_exclude_paths", [])
+    if not automation_context.valid_globs(globs):
+        raise Incomplete("controller_policy_invalid")
+    return tuple(globs)
+
+
+glob_matches = automation_context.glob_matches
+
+
+def _listed_names(rows):
+    """Current and previous names of one listing page, or None for an unusable row."""
+    names = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("filename"), str):
+            return None
+        names.append(row["filename"])
+        if isinstance(row.get("previous_filename"), str):
+            names.append(row["previous_filename"])
+    return names
+
+
+def _listable_count(pr, target):
+    """The PR's ``changed_files`` when it is the admitted head and a complete
+    listing is possible (below the 3000-file cap), else None."""
+    if not isinstance(pr, dict):
+        return None
+    head, base = ((pr.get(side) or {}).get("sha") for side in ("head", "base"))
+    expected = pr.get("changed_files") if (head, base) == (target["head_sha"], target["base_sha"]) else None
+    return expected if type(expected) is int and 0 < expected < MAX_LISTED_FILES else None
+
+
+def changed_paths(github, target):
+    """Every path (rename sources included) of the admitted head, or None unless
+    the paginated listing is provably complete: admitted base and head unchanged
+    before and after paging, count equals the PR's ``changed_files`` and below
+    the 3000-file listing cap."""
+    number = int(target["pull_request"])
+    expected = _listable_count(github.json(f"/pulls/{number}"), target)
+    if expected is None:
+        return None
+    names, count = [], 0
+    for page in range(1, MAX_LISTED_FILES // FILES_PAGE_SIZE + 1):
+        rows = github.json(f"/pulls/{number}/files?per_page={FILES_PAGE_SIZE}&page={page}")
+        listed = _listed_names(rows) if isinstance(rows, list) else None
+        if listed is None:
+            return None
+        names += listed
+        count += len(rows)
+        if len(rows) < FILES_PAGE_SIZE:
+            # Re-read: the listing must describe the admitted comparison throughout.
+            unchanged = _listable_count(github.json(f"/pulls/{number}"), target) == expected
+            return names if count == expected and unchanged else None
+    return None
+
+
+def demand_hold(github, target, config):
+    """Held result when the opted-in policy says every changed path is skippable.
+
+    Runs only after admission, spends no model work and claims no custody. Any
+    doubt (no opt-in, API error, partial or oversized listing) means: assess."""
+    globs, excluded = _demand_policy(config), review_exclusions(config)
+    if not globs and not excluded:
+        return None
+    try:
+        paths = changed_paths(github, target)
+    except (Incomplete, OSError, ValueError):
+        return None
+    if not paths or any(len(p) > MAX_PATH_CHARS for p in paths):
+        return None
+    reason = _path_hold_reason(paths, globs, excluded)
+    return {"state": "held", "reason": reason} if reason else None
+
+
+def _path_hold_reason(paths, globs, excluded):
+    """Fixed hold reason for a complete, bounded listing, else None."""
+    if globs and all(any(glob_matches(g, p) for g in globs) for p in paths):
+        return DEMAND_SKIPPED_PATHS
+    # Nothing would be left for the reviewers: never report that as reviewed.
+    # Same rule as the guest: a parent of another changed path, or a name the
+    # API had to replace characters in, stays reviewable.
+    # Over the exclusion budget the guest reviews the full diff instead, so
+    # only a list that fits it can be held here.
+    parents = automation_context.changed_ancestors(paths)
+    if excluded and automation_context.exclusion_report_fits(paths) and all(
+            p not in parents and "\ufffd" not in p
+            and automation_context.review_excluded(excluded, p) for p in paths):
+        return REVIEW_EXCLUDED_ALL_PATHS
+    return None
+
+
+def early_hold(github, target, config, pr_meta):
+    """Holds decided before consent, custody or any model work."""
+    held = demand_hold(github, target, config)
+    if held is None and independence.enabled():
+        try:
+            held = independence_hold(github, target, config, pr_meta)
+        except Incomplete as exc:
+            # Failed lookup (rate limit, 5xx, oversized) or invalid policy must
+            # still produce a result via `result.json` so release can fence it
+            # and the next attempt is free to retry. Distinct from the advisory
+            # `held` reason so the hold is not overloaded.
+            held = {"state": "failed", "reason": str(exc)[:200] or "independence_check_failed"}
+    return held
+
+
 def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, guest=run_guest,
             session=None, image_builder=build_image, source_loader=git_input,
             pr_meta=None, deadline=None, checkpoint=None):
@@ -339,6 +537,9 @@ def execute(github, target, directory, *, run_id, run_attempt, workflow_sha, gue
     if session is None:
         session = hosted.session if hosted.enabled() else profiles.automation_session
     rows = []
+    held = early_hold(github, target, config, pr_meta)
+    if held:
+        return held, rows
     try:
         assignments = consent(target, ("assessment", "judge"))
     except profiles.ProfileError as exc:
@@ -596,6 +797,87 @@ def write_packet(target, directory, output):
             "summary": output.get("summary", ""), "packet_dir": str(packet)}
 
 
+MAX_REPORTED_EXCLUSIONS = 1000
+
+
+def reported_exclusions(result):
+    """The assessment's owner-excluded paths: a sorted list, or None if malformed."""
+    value = (result.get("passes", {}).get("assessment") or {}).get("excluded_paths", [])
+    if (not isinstance(value, list) or len(value) > MAX_REPORTED_EXCLUSIONS
+            or any(not isinstance(n, str) or not 0 < len(n) <= MAX_PATH_CHARS for n in value)):
+        return None
+    return sorted(set(value))
+
+
+def revision_coverage(target, result, run_id, run_attempt):
+    """Summarize one admitted execution. Never used for publication or custody.
+
+    Paths the owner's ``review_exclude_paths`` left out are listed, so a
+    complete status always states the scope the reviewers actually saw."""
+    coverage = _revision_coverage(target, result, run_id, run_attempt)
+    excluded = reported_exclusions(result)
+    if excluded is None:
+        coverage.update(status="incomplete", reason="excluded_paths_invalid")
+    coverage["excluded_paths"] = excluded or []
+    coverage["review_scope"] = "reduced" if excluded else "full"
+    return coverage
+
+
+def _revision_coverage(target, result, run_id, run_attempt):
+    binding = {k: target[k] for k in ("repository", "pull_request", "base_sha", "head_sha")}
+    binding.update(controller_run_id=run_id, controller_run_attempt=run_attempt)
+    passes = result.get("passes", {})
+    assessment = passes.get("assessment", {})
+    ran = assessment.get("ran")
+    selected = None
+    if (assessment.get("status") == "completed" and isinstance(ran, dict)
+            and all(isinstance(ran.get(k), list) for k in ("skills", "agents"))):
+        names = ran["skills"] + ran["agents"]
+        if len(names) <= 100 and all(isinstance(n, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", n)
+                                     for n in names):
+            selected = sorted(set(names))
+
+    judge = passes.get("judge", {})
+    evidence = judge.get("coverage", {})
+    completed = []
+    status = "incomplete"
+    reason = result.get("reason", "")
+    if result.get("state") == "blocked_quota":
+        reason = (reason if reason in {"profile_capacity_exhausted", "profile_session_busy",
+                                      "subscription_quota_exhausted"} else "quota_or_capacity")
+    elif result.get("state") == "completed" and reason == "empty_diff":
+        status = "not_applicable"
+    elif reason in {"classifier_manifest_invalid", "subscription_text_input_exhausted",
+                    "stage_failed:run-pr-classifier.py"}:
+        reason = "assessment_input_or_classifier_failed"
+    elif result.get("state") != "completed":
+        reason = result.get("state") if result.get("state") in STATES else "interrupted"
+    elif not isinstance(evidence, dict) or not evidence or selected is None:
+        reason = "coverage_evidence_unavailable"
+    elif evidence.get("binding") != binding:
+        reason = "revision_or_attempt_mismatch"
+    else:
+        roles = evidence.get("completed_roles")
+        if isinstance(roles, list) and all(isinstance(n, str) and n in selected for n in roles):
+            completed = sorted(set(roles))
+        if (selected and completed == selected and not assessment.get("held")
+                and result.get("reason") == "adjudicated" and judge.get("status") == "completed"
+                and evidence.get("adjudicated") is True):
+            status, reason = "complete", "adjudicated"
+        else:
+            reason = "roles_incomplete" if set(selected) - set(completed) else "no_verified_review"
+    return {"schema": "automation.review-coverage/v1", **binding, "status": status,
+            "reason": reason, "selected_roles": selected, "completed_roles": completed,
+            "missing_roles": sorted(set(selected) - set(completed)) if selected is not None else None}
+
+
+def write_coverage(out, coverage):
+    path = out / "review-coverage.json"
+    pending = out / ".review-coverage.tmp"
+    pending.write_text(json.dumps(coverage, sort_keys=True) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
 def comment_body(target, result):
     event_names = {"APPROVE", "COMMENT", "REQUEST_CHANGES"}
     lines = [f"{MARKER}\n<!-- head={target['head_sha']} -->", "### Subscription automation assessment (advisory)", "",
@@ -616,8 +898,18 @@ def comment_body(target, result):
             lines.append(f"**Advisory:** {_safe(item.get('detail', ''), 500)}")
         elif item.get("action") == "no_findings":
             lines.append("**Judge verdict:** no surviving findings")
+    lines += _exclusion_lines(result)
     lines += ["", "_Advisory only; never a required check. Held roles are missing coverage, not a pass._"]
     return "\n".join(lines)
+
+
+def _exclusion_lines(result):
+    """A count only: excluded names are PR-derived and stay in review-coverage.json."""
+    excluded = reported_exclusions(result)
+    if not excluded:
+        return []
+    return ["", f"**Not reviewed (owner policy `review_exclude_paths`):** {len(excluded)} changed file(s); "
+                "listed in the run's review-coverage.json."]
 
 
 def _publish(github, target, result):
@@ -649,6 +941,14 @@ def main(argv):
             print(f"refused: {exc}")
             _output(needed="false")
             return 0
+        if target:
+            # An admitted request can fail during CLI installation, before run().
+            # Retain its coordinates even when no execution result exists.
+            out = state / "result"
+            out.mkdir(exist_ok=True)
+            write_coverage(out, revision_coverage(target, {}, int(os.environ["GITHUB_RUN_ID"]),
+                                                int(os.environ["GITHUB_RUN_ATTEMPT"])))
+            _output(artifact=f"codex-automation-result-{target['pull_request']}-{target['head_sha']}")
         _output(needed="true" if target else "false")
         return 0
     target = json.loads((state / "target.json").read_text(encoding="utf-8"))
@@ -660,6 +960,9 @@ def main(argv):
         _output(artifact=f"codex-automation-result-{target['pull_request']}-{target['head_sha']}")
         # Never an empty retained directory, even if execution fails before a pass.
         _checkpoint(out / "inference-receipts.jsonl", [])
+        run_id = int(os.environ["GITHUB_RUN_ID"])
+        run_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+        write_coverage(out, revision_coverage(target, {}, run_id, run_attempt))
         credential = os.environ.pop("CODEX_AUTOMATION_DOPPLER_TOKEN", "")
         with tempfile.TemporaryDirectory(dir=state) as tmp:
             meta = state / "pr-meta.json"
@@ -670,8 +973,8 @@ def main(argv):
                     result, rows = {"state": "blocked_credentials", "reason": str(exc)}, []
                     credential = None
             if credential is not None:
-                result, rows = execute(github, target, Path(tmp), run_id=int(os.environ["GITHUB_RUN_ID"]),
-                                   run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                result, rows = execute(github, target, Path(tmp), run_id=run_id,
+                                   run_attempt=run_attempt,
                                    workflow_sha=os.environ["GITHUB_WORKFLOW_SHA"],
                                    pr_meta=json.loads(meta.read_text(encoding="utf-8")) if meta.is_file() else None,
                                    checkpoint=out / "inference-receipts.jsonl")
@@ -684,7 +987,17 @@ def main(argv):
             result = {"state": "failed", "reason": "unknown_state"}
         (out / "result.json").write_text(json.dumps(result, sort_keys=True))
         (out / "inference-receipts.jsonl").write_text(receipts.dumps(rows))
-        _output(state=result["state"])
+        coverage = revision_coverage(target, result, run_id, run_attempt)
+        write_coverage(out, coverage)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            missing = coverage["missing_roles"]
+            with open(summary, "a", encoding="utf-8") as stream:
+                print(f"Review coverage for PR #{target['pull_request']} at "
+                      f"`{target['base_sha']}...{target['head_sha']}`: **{coverage['status']}** "
+                      f"(`{coverage['reason']}`, review scope `{coverage.get('review_scope', 'full')}`, "
+                      f"{len(coverage.get('excluded_paths') or [])} file(s) excluded). Missing roles: "
+                      + ("selection unavailable" if missing is None else ", ".join(missing) or "none"), file=stream)
+        _output(state=result["state"], **run_muse_handoff(target, result))
         if (state / "packet").is_dir():
             _output(packet=f"codex-automation-packet-{target['pull_request']}-{target['head_sha']}",
                     pr_number=str(int(target["pull_request"])), expected_head=target["head_sha"],

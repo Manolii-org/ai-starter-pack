@@ -40,6 +40,17 @@ MAX_PR_META_BYTES = 2 * (1024 + 64 * 1024) + 4096
 STATE = Path("/state")
 MAX_CANDIDATE_BYTES = 512 * 1024
 MAX_REQUEST_CHARS = 180000  # codex_subscription_text.MAX_INPUT_CHARS
+# The classifier adds its own prompt (about 7,800 characters) and the PR
+# metadata to the diff, so a diff only just under MAX_REQUEST_CHARS still
+# overflows the transport after model work was scheduled. Reserve this much
+# for them up front and hold with `diff_too_large` instead.
+PROMPT_HEADROOM_CHARS = 12000
+# Owner-declared review exclusions: bounded so the pathspec argv stays small.
+MAX_EXCLUDED_PATHS = 1000
+MAX_EXCLUDED_PATH_CHARS = 1024
+# The reported list (ASCII-escaped JSON) bounds both the exclusion pathspecs
+# passed to Git and the guest's result line (the host reads at most 2 MiB).
+MAX_EXCLUDED_REPORT_CHARS = 256 * 1024
 STAGE_SECONDS = 900
 # Total guest budget; the host passes its own deadline minus a margin.
 DEADLINE = time.monotonic() + int(os.environ.get("CODEX_AUTOMATION_GUEST_SECONDS", "1400"))
@@ -57,12 +68,16 @@ class GuestHold(RuntimeError):
         self.detail = detail
 
 
-def _context():
+def _context_module():
     spec = importlib.util.spec_from_file_location(
         "_automation_context", ROOT / "scripts/ci/codex_automation_context.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.read_context(CONTEXT, os.environ)
+    return module
+
+
+def _context():
+    return _context_module().read_context(CONTEXT, os.environ)
 
 
 def _pr_meta():
@@ -111,18 +126,55 @@ def _workspace():
     return work
 
 
-def _diff(value, work):
+GIT_ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_TERMINAL_PROMPT": "0"}
+
+
+def _diff(value, work, excluded=()):
+    """The admitted diff, less any ``excluded`` paths (raw bytes, literal pathspecs)."""
     path = work / "pr.diff"
+    pathspecs = [b"--", b"."] + [b":(exclude,literal)" + name for name in excluded] if excluded else []
     result = subprocess.run(
         ["git", "--no-pager", "--no-replace-objects", "-C", str(REPO), "-c", "core.fsmonitor=false",
-         "diff", "--no-ext-diff", "--no-textconv", value["base_sha"] + "..." + value["head_sha"]],
-        capture_output=True, timeout=120, check=False,
-        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-             "GIT_TERMINAL_PROMPT": "0"})
+         "diff", "--no-ext-diff", "--no-textconv", value["base_sha"] + "..." + value["head_sha"], *pathspecs],
+        capture_output=True, timeout=120, check=False, env=GIT_ENV)
     if result.returncode:
         raise GuestHold("candidate_diff_unavailable")
     path.write_bytes(result.stdout)
     return path
+
+
+def _excluded_paths(value):
+    """Changed paths the owner's ``review_exclude_paths`` leave out of review.
+
+    Raw names (``-z``, no rename pairing) so a rename's old and new path are
+    judged separately. A name that is not valid UTF-8 is never excluded."""
+    globs = value.get("review_exclude_paths") or []
+    if not globs:
+        return []
+    result = subprocess.run(
+        ["git", "--no-pager", "--no-replace-objects", "-C", str(REPO), "-c", "core.quotePath=false",
+         "diff", "--name-only", "-z", "--no-renames", value["base_sha"] + "..." + value["head_sha"]],
+        capture_output=True, timeout=60, check=False, env=GIT_ENV)
+    if result.returncode:
+        raise GuestHold("candidate_diff_unavailable")
+    context = _context_module()
+    raws = list(filter(None, result.stdout.split(b"\0")))
+    parents = context.changed_ancestors(raws, b"/")
+    excluded = []
+    for raw in raws:
+        try:
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if (raw not in parents and len(name) <= MAX_EXCLUDED_PATH_CHARS
+                and context.review_excluded(globs, name)):
+            excluded.append(raw)
+    if (len(excluded) > MAX_EXCLUDED_PATHS
+            or len(json.dumps([raw.decode("utf-8") for raw in excluded])) > MAX_EXCLUDED_REPORT_CHARS):
+        # Too many exclusions to name safely: review the unfiltered diff.
+        return []
+    return sorted(excluded)
 
 
 WORKFLOW_PATH = re.compile(r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$")
@@ -203,7 +255,28 @@ def _run(script, args, value, work):
         cwd=work, env=_stage_env(value), capture_output=True, timeout=_remaining(), check=False)
     if result.returncode:
         tail = result.stderr.decode("utf-8", "replace")[-600:]
+        # The diff-only pre-check cannot see the prompt and metadata the
+        # classifier adds; keep the specific reason when the total overflows.
+        if "(reason=subscription_text_input_exhausted)" in tail:
+            raise GuestHold("subscription_text_input_exhausted", tail)
         raise GuestHold(f"stage_failed:{script}", tail)
+
+
+def _review_diff(value, work):
+    """The diff the reviewers see and the owner-excluded paths left out of it."""
+    excluded = _excluded_paths(value)
+    diff = _diff(value, work, excluded)
+    if excluded and not diff.stat().st_size:
+        # Nothing left to review must never read as a review.
+        raise GuestHold("review_excluded_all_paths")
+    # Subscription classification requires the complete diff, which must fit
+    # beside the classifier prompt and metadata (PROMPT_HEADROOM_CHARS). Bytes
+    # bound characters, so the decode only runs for a diff near the limit.
+    limit = MAX_REQUEST_CHARS - PROMPT_HEADROOM_CHARS
+    if (diff.stat().st_size > limit
+            and len(diff.read_text(encoding="utf-8", errors="replace")) > limit):
+        raise GuestHold("diff_too_large")
+    return diff, excluded
 
 
 def _candidates(directory):
@@ -220,12 +293,7 @@ def _candidates(directory):
 
 def assessment(value):
     work = _workspace()
-    diff = _diff(value, work)
-    # Subscription classification requires the complete diff. A diff alone
-    # over the request limit cannot fit once the prompt and metadata are added.
-    if (diff.stat().st_size > MAX_REQUEST_CHARS
-            and len(diff.read_text(encoding="utf-8", errors="replace")) > MAX_REQUEST_CHARS):
-        raise GuestHold("subscription_text_input_exhausted")
+    diff, excluded = _review_diff(value, work)
     _workflow_heads(value, work)
     manifest = work / "classifier-output.json"
     candidates = work / ".ai/candidates"
@@ -250,7 +318,8 @@ def assessment(value):
         _run("run-broad-agents.py", ["--agents", ",".join(run["agents"]), "--diff", str(diff),
                                      "--candidates-dir", str(candidates)], value, work)
     return {"pass": "assessment", "depth": plan.get("depth"), "ran": run, "held": held,
-            "candidates": _candidates(candidates)}
+            "candidates": _candidates(candidates),
+            "excluded_paths": [name.decode("utf-8") for name in excluded]}
 
 
 def _load_judge():
@@ -292,7 +361,17 @@ def judge(value, module=None):
     instance.repo = value["repository"]
     instance.token = ""
     code = instance.run()
-    return {"pass": "judge", "returncode": code, "publication": captured}
+    # Only the existing Judge validates each artifact against the exact role and
+    # native run coordinates. Its process may return zero on partial evidence.
+    binding = {k: value[k] for k in ("repository", "pull_request", "base_sha", "head_sha",
+                                      "controller_run_id", "controller_run_attempt")}
+    verdict = any(row["action"] in {"review", "no_findings"} for row in captured)
+    complete = (code == 0 and verdict and not instance._adjudication_incomplete
+                and not instance._candidate_load_errors and not instance._skipped_first_party
+                and not instance._skipped_other and not any(row["action"] == "advisory" for row in captured))
+    return {"pass": "judge", "returncode": code, "publication": captured,
+            "coverage": {"binding": binding, "completed_roles": sorted(instance.completed_assessment_roles),
+                         "adjudicated": complete}}
 
 
 AUTOFIX_SYSTEM = (

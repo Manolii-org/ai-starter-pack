@@ -3,15 +3,6 @@
 # New hits FAIL. Regenerate:
 #   python3 scripts/registry-lint.py --write-pack-allowlist
 .coderabbit.yaml#8be7cf91
-.github/CODEOWNERS#0171fab3
-.github/CODEOWNERS#1471fd38
-.github/CODEOWNERS#37753325
-.github/CODEOWNERS#416bbf5a
-.github/CODEOWNERS#42ded3de
-.github/CODEOWNERS#ba826519
-.github/CODEOWNERS#c60df1b6
-.github/CODEOWNERS#d8123f94
-.github/CODEOWNERS#f333f7f4
 .github/actions/doppler-preflight/action.yml#06b58ca9
 .github/actions/doppler-preflight/action.yml#21291ef8
 .github/actions/doppler-preflight/action.yml#8804419f

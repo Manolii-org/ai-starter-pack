@@ -189,18 +189,22 @@ table.
 | **ci-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `package_manager=npm`, `pnpm_version=''`, `install_command=''`, `lint_command=npx eslint .`, `typecheck_command=npx tsc --noEmit`, `test_command=npm test -- --coverage`, `test_timeout_minutes=15: number`, `build_command=npm run build`, `build_timeout_minutes=15: number`, `audit_command=''`, `skip_lint=false: boolean`, `skip_typecheck=false: boolean`, `skip_test=false: boolean`, `skip_build=false: boolean`, `skip_security_audit=false: boolean` | none | none |
 | **claude-md-contract-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `require_contract=false: boolean` | none | none |
 | **codex-automation-request-reusable** | none | none | none |
-| **codex-automation-worker-reusable** | `pack_sha` (req), `policy_path=.github/codex-automation.json`, `enabled: boolean` (req), `publish=false: boolean` | `CODEX_AUTOMATION_DOPPLER_TOKEN` (req), `CODEX_AUTOMATION_PUBLISH_TOKEN` | none |
+| **codex-automation-worker-reusable** | `pack_sha` (req), `policy_path=.github/codex-automation.json`, `enabled: boolean` (req), `publish=false: boolean`, `review_independence=false: boolean` | `CODEX_AUTOMATION_DOPPLER_TOKEN` (req), `CODEX_AUTOMATION_PUBLISH_TOKEN` | `muse_fallback`, `muse_pr_number`, `muse_head_sha`, `muse_base_sha` |
+| **complexity-advisory-reusable** | `runs_on=ubuntu-latest`, `python_version=3.12`, `extensions=py,ts,tsx,js,jsx`, `paths_ignore=''`, `ccn_threshold=10: number`, `max_annotations=10: number`, `pack_ref=''` | none | `activation`, `findings` |
 | **coverage-ratchet-reusable** | `runs_on=ubuntu-latest`, `node_version=''`, `python_version=''`, `setup_command=''`, `install_command=npm ci`, `coverage_command` (req), `metric_command` (req), `baseline_file=.ci/coverage-baseline.txt`, `mode=enforce`, `require_baseline=false: boolean`, `fail_on_inert=false: boolean`, `auto_commit_baseline=false: boolean`, `cache_path=''`, `cache_key=''`, `timeout_minutes=30: number`, `job_timeout_minutes=65: number` | `GH_PAT` | `activation` |
 | **e2e-playwright-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `workdir=.`, `install_command=npm ci`, `build_command=''`, `browsers=chromium`, `playwright_args_json=[]`, `test_env=''`, `artifact_name=''`, `artifact_paths=playwright-report/\ntest-results/\ne2e-artifacts/`, `retention_days=14: number`, `timeout_minutes=30: number`, `job_timeout_minutes=90: number`, `pack_ref=v1`, `classify_results=test-results/`, `fail_on_inert=false: boolean`, `journey_evidence_mode=off`, `expected_journeys=[]` | `E2E_TEST_USER_EMAIL`, `E2E_TEST_USER_PASSWORD`, `VERCEL_BYPASS_SECRET` | `journeys_verified`, `activation`, `test_failure_class`, `autofix_eligible`, `retryable` |
 | **email-quality-reusable** | `pack_ref` (req), `profile_path=config/email-quality.json`, `sender_path` (req) | `UNSPAM_API_TOKEN` (req), `SENDER_TOKEN` | none |
 | **fast-tier-reusable** | `gates` (req), `budget_minutes=5: number`, `job_timeout_minutes=15: number`, `runs_on=ubuntu-latest`, `max_parallel=10: number`, `checkout_fetch_depth=0: number` | none | `verdict`, `breakdown` |
 | **integration-admission-reusable** | `config_path=config/integration-admission.json`, `base_sha` (req), `head_sha` (req), `installation_id` (req), `accepted_producer` (req), `pack_ref=v1`, `evidence_bundle_json=[]`, `runs_on=ubuntu-latest`, `shadow=true: boolean`, `timeout_minutes=15: number` | none | `plan`, `verdict` |
 | **migration-run-gate-reusable** | `db_image` (req), `db_ports_json` (req), `db_env_json` (req), `db_options=''`, `migrations_env_json` (req), `workdir=.`, `adapter=alembic`, `python_version=3.12`, `runs_on=ubuntu-latest`, `install_command` (req), `setup_command=''`, `run_prefix=''`, `downgrade_steps=1`, `alembic_check=false: boolean`, `url_env_var=ALEMBIC_DATABASE_URL` | none | none |
+| **muse-fallback-review-reusable** | `pr_number` (req), `head_sha` (req), `base_sha=''`, `base_scope=policy`, `codex_unavailable=false: boolean`, `codex_rc=''`, `codex_output_artifact=''`, `codex_output_file=codex-review-out.txt`, `key_doppler_project=''`, `key_doppler_config=''`, `model=''`, `runs_on="ubuntu-24.04"`, `pack_repository=Manolii-org/ai-starter-pack`, `pack_ref=''` | `MUSE_CODE_SUBSCRIPTION_KEY`, `MUSE_KEY_DOPPLER_TOKEN` | `selected`, `reason`, `reviewed` |
 | **outcome-check-reusable** | `outcome` (req), `operation` (req), `summary` (req), `head_sha=''` | none | none |
 | **pr-assessment-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `pack_ref=v1`, `trusted_sync_author_id=215220684: number`, `jev_judge_shadow=off`, `jev_entity=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `JEV_TYPESAFE_API_KEY` | none |
 | **pr-autofix-execution-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''`, `variant` (req), `skip=''`, `pr_number=''`, `head_ref=''`, `head_sha=''`, `trigger_workflow=''`, `trigger_run_url=''`, `allowed_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_AUTOMATION_APP_PRIVATE_KEY`, `GH_PAT`, `MN_GH_AUTOMATION_TOKEN`, `LLM_API_KEY` | `activation`, `publication`, `published_sha` |
 | **pr-autofix-loop-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_AUTOMATION_APP_PRIVATE_KEY`, `GH_PAT` | `published_sha`, `publication`, `activation` |
+| **pr-ownership-sweep-reusable** | `pack_ref` (req), `branch_prefixes=claude/,codex/,cursor/,devin/,managed/,muse/`, `owner_hours=4: number`, `park_days=7: number`, `close_days=30: number`, `apply=false: boolean`, `runs_on=ubuntu-latest` | none | none |
 | **pre-production-tier-reusable** | `gates` (req), `budget_minutes=45: number`, `job_timeout_minutes=60: number`, `runs_on=ubuntu-latest`, `max_parallel=4: number`, `environment=''`, `checkout_fetch_depth=0: number`, `open_issue_on_failure=false: boolean` | `GATE_SECRETS` | `verdict`, `breakdown` |
+| **production-approval-watch-reusable** | `pack_ref` (req), `workflows` (req), `environment=''`, `approvers=''`, `notify_after_minutes=30: number`, `sweep_superseded=false: boolean`, `apply=false: boolean`, `runs_on=ubuntu-latest` | none | none |
 | **restore-drill-reusable** | `resource_group` (req), `sql_server` (req), `source_database` (req), `sanity_queries=SELECT COUNT(*) AS table_count FROM INFORMATION_SCHEMA.TABLES`, `db_auth=sql-auth`, `sqlcmd_version=1.9.0`, `sqlcmd_sha256=b896bac71cf6ad8feca125bb42be61999116d8566a078ed475893372ccf8c0f2`, `timeout_minutes=45: number`, `runs_on=ubuntu-latest` | `DRILL_SQL_USER`, `DRILL_SQL_PASSWORD`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | none |
 | **secret-scan-reusable** | `runs_on=ubuntu-latest`, `node_version=24`, `python_version=3.12`, `require_gitleaks_license=false: boolean`, `npm_audit_omit_dev=false: boolean`, `gitleaks_version=8.30.0`, `fail_on_inert=false: boolean`, `engine=gitleaks`, `trufflehog_version=3.95.5`, `trufflehog_sha256=8d151a19465973bec226be5992a2a11b053f4ab92c77861f642089892ae9aa58`, `trufflehog_only_verified=true: boolean`, `osv_scanner=off` | `GITLEAKS_LICENSE` | `npm_audit_activation`, `pip_audit_activation` |
 | **skill-quality-reusable** | `pack_ref` (req), `scan_mode=changed`, `runs_on=ubuntu-slim`, `python_version=3.12` | none | none |
@@ -1029,6 +1033,88 @@ only permission that matters is a write-capable `GH_PAT` secret
 (`contents: write` on the repository): the reusable's `permissions: contents:
 read` caps `github.token`, a caller's `permissions:` block cannot raise it,
 and the step fails without `GH_PAT`.
+
+## complexity-advisory (unreleased)
+
+Warn-only advisory for pull requests: measures the cyclomatic complexity
+(Lizard CCN) of every function in the files a PR adds or modifies, on the head
+version **and** the merge-base version, and reports what the change made
+worse. There is no enforce mode: findings, handled errors and slow steps never
+fail the job. Every step has its own timeout, and the limits sum to less than
+the 25-minute job timeout. Every step after the event gate and the pack-revision
+lookup (two shell one-liners) also continues on error, so a slow checkout,
+install or measurement ends the run `inert`. A runner failure, or a timeout in
+one of those two one-liners, can still turn the check red.
+
+Reported (per function, matched by Lizard's long name, so the parameter list is
+part of the identity):
+
+- a **new** function with CCN >= `ccn_threshold` (default 10);
+- a function whose CCN **increased** and is now >= `ccn_threshold`;
+- any function that **crossed into** the >= 25 or >= 50 band, whatever the
+  threshold.
+
+A function that only kept or lowered its CCN is silent, so touching an
+already-complex function without making it worse costs nothing. Same-named
+duplicates are paired by rank and an extra copy is never called new while a
+twin exists (fewer warnings, never more). A function whose parameter list
+changed keeps its baseline when its short name is unique on both sides; an
+overload is never guessed at. Before `.ts`/`.tsx` are measured, an unspaced
+generic assignment (`x:Record<K,V>={...}`) is spaced out so Lizard does not
+merge the functions that follow it; no line moves.
+
+Findings go to the job summary (worst first, up to 100 rows) and to
+`::warning file=...,line=...::` annotations, capped by `max_annotations`
+(default and hard maximum 10, the most GitHub renders per step; a notice points
+to the summary when more were found). The summary lists at most 100 findings
+and states how many it omitted. Paths and function names are
+escaped before they reach a workflow command or Markdown.
+
+**Activation.** `activation` is `active` when the measurement ran and `inert`
+when nothing could be (the event is not a `pull_request`, the script was not
+checked out at the pinned revision, Lizard is missing, a step timed out, or
+there is no merge base with the base branch: use a full-history checkout). `active` does not
+promise that a file was measured: selected files over 512 KiB are skipped with
+a note, so a run can be `active` with `findings=0`. Every inert run emits `::warning::complexity-advisory INERT: ...`
+and still passes (`docs/workflow-outcome-convention.md`). `findings` is the
+number of functions reported.
+
+**Safety.** Needs no secrets and only `contents: read`. It runs on
+`pull_request` only (a `pull_request_target`, `push`, `schedule`,
+`workflow_dispatch` or `merge_group` event is inert), so a fork PR runs with a
+read-only token. Lizard parses the PR's source and never executes it, files over
+512 KiB and symlinks are skipped, and the tooling runs with `python3 -I` so the
+PR's working directory is never on `sys.path`. Lizard 1.26.1 and its two
+dependencies install from `config/complexity-advisory-requirements.txt` by
+hash. The script comes from the pack commit pinned in your `uses:` line
+(`pack_ref`, falling back to `job.workflow_sha`).
+
+**Check name.** The called job id is `advisory` with no `name:`, so the check is
+`<caller job name> / advisory` (`complexity / advisory` below). Do not bind it
+as a required check: it is warn-only, and it fails only on a runner failure
+or a timeout or shell error in the `Event gate` or `Resolve pack revision`
+step.
+
+```yaml
+jobs:
+  complexity:
+    if: github.event_name == 'pull_request'
+    uses: Manolii-org/ai-starter-pack/.github/workflows/complexity-advisory-reusable.yml@<sha> # vX.Y.Z
+    with:
+      pack_ref: <sha> # vX.Y.Z — same commit as the uses: pin
+      # Optional: extensions: 'py,ts,tsx', ccn_threshold: 12, python_version: '3.12'
+      paths_ignore: |
+        *.test.ts
+        tests/**
+```
+
+Inputs: `extensions` (default `py,ts,tsx,js,jsx`), `paths_ignore` (newline or
+comma separated globs; `*` also matches `/`, so `tests/**` skips the tree),
+`ccn_threshold`, `max_annotations`, `python_version` (default `3.12`),
+`runs_on` (`ubuntu-slim` is enough) and `pack_ref`. The measuring logic is
+`scripts/ci/complexity_advisory.py`; run it locally in a checkout with
+`pip install lizard==1.26.1` and
+`python3 scripts/ci/complexity_advisory.py --base-ref=origin/main --head=HEAD`.
 
 ## restore-drill (v1.19.0+)
 

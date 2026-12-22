@@ -38,6 +38,10 @@ jobs:
       pr_number: ${{ steps.worker.outputs.pr_number }}
       expected_head: ${{ steps.worker.outputs.expected_head }}
       head_ref: ${{ steps.worker.outputs.head_ref }}
+      muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
+      muse_pr_number: ${{ steps.worker.outputs.muse_pr_number }}
+      muse_head_sha: ${{ steps.worker.outputs.muse_head_sha }}
+      muse_base_sha: ${{ steps.worker.outputs.muse_base_sha }}
     steps:
       - name: Check out trusted controller revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -67,10 +71,10 @@ jobs:
           CODEX_AUTOMATION_PUBLISH: ${{ vars.CODEX_AUTOMATION_PUBLISH }}
         run: python3 -I trusted/scripts/ci/codex_automation_worker.py run
       - name: Retain result and inference receipts
-        if: always() && steps.worker.outputs.artifact != ''
+        if: always() && (steps.prepare.outputs.artifact != '' || steps.worker.outputs.artifact != '')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ steps.worker.outputs.artifact }}
+          name: ${{ steps.prepare.outputs.artifact || steps.worker.outputs.artifact }}
           path: ${{ runner.temp }}/codex-automation/result
           if-no-files-found: error
           retention-days: 30
@@ -98,6 +102,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CODEX_AUTOMATION_ENABLED: ${{ vars.CODEX_AUTOMATION_ENABLED }}
         run: python3 -I trusted/scripts/ci/codex_automation_worker.py release
+
+  muse_fallback:
+    name: Muse Code fallback review (Codex subscription low)
+    # One review function: only when the run above ended blocked_quota because
+    # the Codex subscription is low does Muse Code review the same head, through
+    # the framework's one Muse fallback, from this trusted revision. A separate
+    # job, so the Muse key never shares a job with the Codex login.
+    needs: execute
+    if: >-
+      needs.execute.outputs.muse_fallback == 'true' &&
+      vars.MUSE_FALLBACK_ENABLED == 'true'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: $/.github/workflows/muse-fallback-review-reusable.yml
+    with:
+      pr_number: ${{ needs.execute.outputs.muse_pr_number }}
+      head_sha: ${{ needs.execute.outputs.muse_head_sha }}
+      base_sha: ${{ needs.execute.outputs.muse_base_sha }}
+      codex_unavailable: true
+      model: ${{ vars.MUSE_REVIEW_MODEL }}
+      runs_on: ${{ vars.MUSE_REVIEW_RUNNER || '"ubuntu-24.04"' }}
+      pack_repository: ${{ github.repository }}
+      pack_ref: ${{ github.workflow_sha }}
+    secrets:
+      MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
 
   publish_fix:
     name: Guarded autofix publication (separate credential)

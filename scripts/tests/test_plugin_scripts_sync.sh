@@ -8,6 +8,8 @@ PAIRS=(
   session-retrospective.py
   session-stop-checklist.sh
   guard_check.py
+  gha_secrets_guard.py
+  check_gha_secret_contract.py
   migrate-memory-path.sh
   session-cost-logger.py
   lib/failure_class.py

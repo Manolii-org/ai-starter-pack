@@ -9,6 +9,12 @@ paths:
   .github/workflows/workflow-security-reusable.yml:
     ignore:
       - 'property "workflow_sha" is not defined'
+  .github/workflows/complexity-advisory-reusable.yml:
+    ignore:
+      - 'property "workflow_sha" is not defined'
+  .github/workflows/muse-fallback-review-reusable.yml:
+    ignore:
+      - 'property "workflow_sha" is not defined'
   .github/workflows/migration-run-gate-reusable.yml:
     ignore:
       # ports comes from fromJSON(inputs.db_ports_json) — a sequence at runtime.
