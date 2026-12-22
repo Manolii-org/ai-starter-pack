@@ -46,15 +46,15 @@ The fixtures are built from the documented envelope, not captured from a live CL
 | Env filter (allow-list vs deny-list), home directory | Pack's stricter allow-list and temporary home are kept. |
 | Oversized event record | Identical: terminal `output_limit_exceeded`, partial deltas kept as final (checked by the parity script). |
 
-## Master step 2 (adapter contract)
+## Master adapter contract
 
-1. Export master's `profiles_by_tier` block (plus `model` and the allow-list
-   `SUBSCRIPTION_MODELS`) from `config/managed-cli-providers.yaml` to a JSON profile file
-   at run time (a few lines in a small adapter; the parity script's `export` shows the shape).
-2. Make `scripts/muse_code_subscription_worker.py` a thin adapter that resolves the
-   effective tier (`codex_model_profile.resolve`, `--packet`) and supplies only the
-   subscription credential to the Pack executor. A separate workflow step can
-   resolve the key before the adapter launches the CLI.
+1. Master's adapter writes the registry's model and tier profiles
+   together with the adapter's `SUBSCRIPTION_MODELS` allow-list to a temporary
+   JSON file. Every executor invocation receives `--tier-profiles FILE`.
+2. The adapter resolves the effective tier from the task and packet paths.
+   A separate workflow step can prepare the subscription credential. The adapter
+   preserves any nonempty variables listed in `FORBIDDEN_ENV` so the executor
+   can block a new run with `blocked_auth` before launching the Muse CLI.
 
    Two invocation paths, since `--task-tier` and `--model` are mutually exclusive:
 
@@ -62,13 +62,9 @@ The fixtures are built from the documented envelope, not captured from a live CL
    statuses and exit codes (`blocked` with no receipt, `failed` instead of
    `blocked_quota`, no `provider_usage`).
 
-   - **Tier path** — when the caller did not request a specific model: pass
-     `--task-tier T --tier-profiles FILE --status-contract master`.
-   - **Override path** — when the caller requests a specific model: pass
-     `--model M --reasoning-effort E --status-contract master` (omit `--task-tier`,
-     which would collide with `--model` in the parser's mutually exclusive group).
-     Include `--tier-profiles` only when the model is not the standard model and
-     the adapter needs the file's allow-list to authorize it.
+   - With a task tier, the adapter passes `--task-tier T` using the effective tier.
+   - Otherwise it passes `--model M --reasoning-effort E`, using the standard
+     model and default effort for any omitted values.
 
    On both paths `--read-only` becomes `--probe`. `--output-schema` passes through
    only with `--probe`, because the Pack rejects a schema on any other run. Master's
@@ -88,10 +84,9 @@ The fixtures are built from the documented envelope, not captured from a live CL
    status-contract table in `docs/muse-subscription.md`. The canary asserts
    `served_model`, `billing_mode`, `runtime_provider` and `allow_usage_priced_api`,
    all preserved; `task_tier` is new.
-5. Delete the duplicated parser, probe and usage code from master once parity is green
-   and the adapter tests pass. Keep the recorded fixtures for future releases
-   and retain `scripts/tests/test_muse_subscription_key.py` for
-   the adapter.
+5. Keep the recorded fixtures for future releases. Run master's
+   `scripts/tests/test_muse_code_subscription_worker.py` for the adapter and
+   `scripts/tests/test_muse_subscription_key.py` for credential resolution.
 
 ## Rollback
 
