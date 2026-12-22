@@ -53,6 +53,7 @@ import os
 import re
 import sys
 import time
+import urllib.request
 
 MARKER = "<!-- muse-pr-review:v1 -->"
 PUBLICATION_PREFIX = "<!-- muse-pr-review-publication-v1 "
@@ -189,25 +190,30 @@ def _is_sha(value) -> bool:
     return isinstance(value, str) and bool(_SHA.fullmatch(value))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise ValueError("Comparison redirect refused")
+
+
 def comparison_lookup(repo: str, token: str):
     """Bound compare requests for older tips. Never follow credential redirects."""
     deadline = time.monotonic() + 12
+    opener = urllib.request.build_opener(_NoRedirect)
 
     @functools.lru_cache(maxsize=32)
     def compare(older, newer):
         remaining = deadline - time.monotonic()
         if not token or remaining <= 0 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             return None
-        connection = http.client.HTTPSConnection("api.github.com", timeout=min(remaining, 4))
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/compare/{older}...{newer}?per_page=1",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "muse-review-leg"},
+        )
         try:
-            connection.request("GET", f"/repos/{repo}/compare/{older}...{newer}?per_page=1",
-                               headers={"Authorization": f"Bearer {token}", "User-Agent": "muse-review-leg"})
-            response = connection.getresponse()
-            return json.load(response) if response.status == 200 else None
+            with opener.open(request, timeout=min(remaining, 4)) as response:
+                return json.loads(response.read(8_000_000))
         except (OSError, http.client.HTTPException, ValueError, RecursionError):
             return None
-        finally:
-            connection.close()
 
     return compare
 

@@ -177,20 +177,19 @@ def test_cli_agrees_with_reuse_only_for_proven_forward_move(monkeypatch, capsys,
 
     responses = [{"status": "ahead"}, {"merge_base_commit": {"sha": OLD}},
                  {"merge_base_commit": {"sha": after}}]
-    connection = Mock()
-
-    def respond():
-        response = io.BytesIO(json.dumps(responses.pop(0)).encode())
-        response.status = 200
-        return response
-
-    connection.getresponse.side_effect = respond
-    monkeypatch.setattr("http.client.HTTPSConnection", lambda *a, **kw: connection)
+    opener = Mock()
+    opener.open.side_effect = [io.BytesIO(json.dumps(data).encode()) for data in responses]
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: opener)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
     monkeypatch.setenv("GH_TOKEN", "test")
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([published(CLEAN, base=OLD)])))
     assert leg.main(["--head-sha", HEAD, "--base-sha", BASE]) == 0
     assert capsys.readouterr().out.strip() == expected
-    assert [call.args[1] for call in connection.request.call_args_list] == [
-        f"/repos/example/project/compare/{a}...{b}?per_page=1"
+    assert [call.args[0].full_url for call in opener.open.call_args_list] == [
+        f"https://api.github.com/repos/example/project/compare/{a}...{b}?per_page=1"
         for a, b in ((OLD, BASE), (OLD, HEAD), (BASE, HEAD))]
+
+
+def test_comparison_lookup_does_not_forward_credentials_on_redirect():
+    with pytest.raises(ValueError, match="redirect"):
+        leg._NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.invalid/")
