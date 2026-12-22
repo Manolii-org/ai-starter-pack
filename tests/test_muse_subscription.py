@@ -121,6 +121,42 @@ def test_readonly_canary_disables_write_and_shell_tools(tmp_path):
     assert "--disable-write" in argv and "--disable-shell" in argv
 
 
+def test_no_shell_keeps_write_tools_but_disables_the_shell(tmp_path):
+    args, env, _ = setup(tmp_path)
+    args.no_shell = True
+    assert muse.run(args, env) == 0
+    argv = json.loads((args.output_dir / "stderr.txt").read_text())["argv"]
+    assert "--disable-shell" in argv and "--disable-write" not in argv
+
+
+def test_no_shell_changes_the_reuse_identity_only_when_used(tmp_path):
+    args, _, _ = setup(tmp_path)
+    plain = muse.operation_identity(args, "prompt", tmp_path, "muse-spark-1.3")
+    assert "no_shell" not in plain
+    args.no_shell = True
+    assert muse.operation_identity(args, "prompt", tmp_path, "muse-spark-1.3")["no_shell"] is True
+
+
+@pytest.mark.parametrize("extra", [["--read-only"], ["--probe", "--workdir", "."]])
+def test_no_shell_is_refused_with_read_only_modes(extra, capsys):
+    with pytest.raises(SystemExit):
+        muse.main(["--operation-id", "op", "--prompt-file", "p", "--output-dir", "o",
+                   "--no-shell", *extra])
+    assert "--no-shell is for editing runs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_changing_shell_access_rejects_reuse_without_rerunning(tmp_path, initial):
+    args, env, calls = setup(tmp_path)
+    args.no_shell = initial
+    assert muse.run(args, env) == 0
+    assert muse.run(args, env) == 0
+    args.no_shell = not initial
+    with pytest.raises(ValueError, match="reconciliation"):
+        muse.run(args, env)
+    assert calls.read_text().splitlines() == ["version", "exec"]
+
+
 def test_timeout_retains_partial_output_and_never_claims_completion(tmp_path):
     args, env, _ = setup(tmp_path, [{"payload_type": "run.output.delta", "payload": {"text": "partial work"}}], pause=60)
     args.timeout_seconds = 1
