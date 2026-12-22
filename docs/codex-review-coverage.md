@@ -67,11 +67,12 @@ closed and require fresh protocol qualification.
 
 Check the **Admit exact revision and reserve the model attempt** step in
 `Codex Trusted Review Worker`. A successful workflow can contain a failed
-advisory job. During preparation, an explicit `"enabled": false` in
-`scripts/ci/codex-review-worker.json` reports `operator_disabled`, as does
-an explicit workflow switch disabling the lane. Earlier versions reported
-`blocked_credentials` for the disabled file setting. Check the configuration
-at the trusted workflow revision before investigating credential health.
+advisory job. When preparation fails and the trusted revision sets
+`"enabled": false` in `scripts/ci/codex-review-worker.json`, the workflow
+adds an `operator_disabled` notice and a job summary. The original error
+remains visible because preparation can also fail for unrelated reasons.
+The worker itself reports `blocked_credentials` for the disabled file
+setting, so that message alone cannot establish a credential failure.
 
 The disabled worker stops before reserving a new attempt, selecting a personal
 profile or contacting Doppler. It cannot produce new review evidence or trigger

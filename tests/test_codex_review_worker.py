@@ -789,35 +789,32 @@ def test_credential_broker_failures_leave_zero_inference_receipt(metadata, tmp_p
     assert result["successful_provider_turns"] == 0
 
 
-@pytest.mark.parametrize("setting,message,result,expected", [
-    (False, "blocked_credentials", 1, "operator_disabled"),
-    (True, "blocked_credentials", 1, "blocked_credentials"),
-    ("false", "blocked_credentials", 1, "blocked_credentials"),
-    (None, "blocked_credentials", 1, "blocked_credentials"),
-    (False, "untrusted_controller_revision", 1, "untrusted_controller_revision"),
-    (False, "blocked_credentials", 2, "blocked_credentials"),
-    (False, "Existing trusted attempt retained", 0, "Existing trusted attempt retained"),
+@pytest.mark.parametrize("descriptor,disabled", [
+    ({"enabled": False}, True),
+    ({"enabled": True}, False),
+    ({"enabled": "false"}, False),
+    ({}, False),
 ])
-def test_prepare_step_reports_only_explicit_disable_and_preserves_exit(
-    tmp_path, setting, message, result, expected
-):
+def test_prepare_failure_explains_only_explicit_disable(tmp_path, descriptor, disabled):
     steps = yaml.safe_load((ROOT / worker.WORKFLOW).read_text())["jobs"]["execute"]["steps"]
-    script = next(step["run"] for step in steps if step.get("id") == "prepare")
+    prepare = next(index for index, step in enumerate(steps) if step.get("id") == "prepare")
+    assert steps[prepare]["run"] == "python3 -I trusted/scripts/ci/codex_review_worker.py prepare"
+    explain = steps[prepare + 1]
+    assert explain.get("if") == "failure() && steps.prepare.outcome == 'failure'"
+    assert "env" not in explain and "uses" not in explain
     trusted = tmp_path / "trusted/scripts/ci"
     trusted.mkdir(parents=True)
-    config = {} if setting is None else {"enabled": setting}
-    (trusted / "codex-review-worker.json").write_text(json.dumps(config))
-    prefix = "Review incomplete: " if result else ""
-    (trusted / "codex_review_worker.py").write_text(
-        "import sys\nassert sys.flags.isolated and sys.argv[1:] == ['prepare']\n"
-        f"print({prefix + message!r})\nsys.exit({result})\n"
-    )
+    (trusted / "codex-review-worker.json").write_text(json.dumps(descriptor))
+    summary = tmp_path / "summary"
     run = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", script], cwd=tmp_path,
-        capture_output=True, text=True, check=False,
+        ["bash", "-eo", "pipefail", "-c", explain["run"]], cwd=tmp_path,
+        env={"GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True, check=True,
     )
-    assert run.returncode == result
-    assert run.stdout.strip() == prefix + expected
+    if disabled:
+        assert "operator_disabled" in run.stdout
+        assert "blocked_credentials" in summary.read_text()
+    else:
+        assert not run.stdout and not summary.exists()
 
 
 @pytest.mark.parametrize("security_only", [False, True])

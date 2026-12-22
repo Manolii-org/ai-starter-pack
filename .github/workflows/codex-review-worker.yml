@@ -49,17 +49,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CODEX_REVIEW_ENABLED: ${{ vars.CODEX_REVIEW_ENABLED }}
           CODEX_SECURITY_ENABLED: ${{ vars.CODEX_SECURITY_ENABLED }}
-        # Keep display-only changes outside the worker's receipt policy hash.
-        shell: bash
+        run: python3 -I trusted/scripts/ci/codex_review_worker.py prepare
+      - name: Explain an explicitly disabled review worker
+        if: failure() && steps.prepare.outcome == 'failure'
         run: |
-          status=0
-          message=$(python3 -I trusted/scripts/ci/codex_review_worker.py prepare) || status=$?
-          if [[ "$status" == 1 && "$message" == 'Review incomplete: blocked_credentials' ]] &&
-             jq -e '.enabled == false' trusted/scripts/ci/codex-review-worker.json >/dev/null; then
-            message='Review incomplete: operator_disabled'
+          if jq -e '.enabled == false' trusted/scripts/ci/codex-review-worker.json >/dev/null; then
+            echo '::notice::operator_disabled — the trusted review worker is disabled in this revision.'
+            echo 'The trusted worker is disabled. A blocked_credentials message during preparation does not establish a credential failure. Check the original error for any other admission issue.' >> "$GITHUB_STEP_SUMMARY"
           fi
-          printf '%s\n' "$message"
-          exit "$status"
       - name: Persist attempt before any model invocation
         id: reserve
         if: steps.prepare.outputs.needed == 'true'
