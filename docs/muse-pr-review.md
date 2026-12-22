@@ -170,6 +170,15 @@ Codex job:
   their output can end in the model's own review text.
 - **Review.** The same review as the worker's: pinned installer before any
   credential, one formal head-bound review, counted by `muse_review_leg.py`.
+  Before publishing, the worker screens the rendered review and withholds it
+  entirely if it may still carry the Muse key: a 40-character fragment of the
+  key or of one of its encodings (base64, hex, reversed, ROT13) after
+  punctuation and whitespace are removed, or any unbroken 300-character token.
+  A withheld review leaves the head without Muse coverage; nothing is posted.
+- **Base moves.** A push to the base branch after admission does not cost the
+  review: when GitHub reports the live base tip strictly ahead of the admitted
+  base commit, the worker continues and records the admitted comparison. Any
+  other move (a rewritten base, or a failed ancestry read) stops the run.
 - **Key.** Pass `MUSE_CODE_SUBSCRIPTION_KEY` as a secret, or a read-only
   Doppler service token with `key_doppler_project`/`key_doppler_config`. The
   worker reads that one secret from the fixed Doppler API host, refuses
