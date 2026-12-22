@@ -57,7 +57,7 @@ def collect(impl: dict) -> dict:
     """Outcomes of one implementation; ``impl`` supplies its parser entry points."""
     streams = sorted(FIXTURES.glob("*.jsonl"))
     stderr = sorted(FIXTURES.glob("*.stderr.txt"))
-    out = {"parser": {}, "usage": {}, "served_model": {}, "quota": {}}
+    out = {"parser": {}, "usage": {}, "served_model": {}, "quota": {}, "limit": impl["limit"]}
     with tempfile.TemporaryDirectory() as tmp:
         for path in streams:
             out["parser"][path.name] = list(impl["parse"](path, Path(tmp)))
@@ -135,6 +135,8 @@ def differences(pack: dict, master: dict) -> list[str]:
                 mismatches.append(f"{section}:{name}: pack={pack[section].get(name)!r} master={master[section].get(name)!r}")
     if pack["oversize"] != master["oversize"]:
         mismatches.append(f"oversize record: pack={pack['oversize']!r} master={master['oversize']!r}")
+    if pack.get("limit") != master.get("limit"):
+        mismatches.append(f"oversize limit: pack={pack.get('limit')!r} master={master.get('limit')!r}")
     return mismatches
 
 
