@@ -171,7 +171,7 @@ jobs:
       contents: read
       pull-requests: write
     outputs:
-      reviewed: ${{ steps.review.outputs.reviewed }}
+      reviewed: ${{ steps.review.outcome == 'success' && steps.review.outputs.reviewed == 'true' && 'true' || 'false' }}
     steps:
       - name: Check out the pack's Muse scripts
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -182,9 +182,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts
       - name: Install Muse CLI before any credential is present
+        id: install
+        continue-on-error: true
         run: bash pack/scripts/ci/install-muse-cli.sh
       - name: Review the exact head and publish one formal Muse review
         id: review
+        # An advisory failure cannot grant coverage. Never run a different
+        # executable from PATH if the pinned install failed.
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           # Being called is the opt-in; callers gate their calling job.

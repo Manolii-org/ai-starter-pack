@@ -162,3 +162,9 @@ def test_cli_binds_to_the_base_it_is_given():
                               text=True, capture_output=True, timeout=10, check=False).stdout.strip()
     assert run("--base-sha", OLD) == "satisfy"
     assert run("--base-sha", BASE) == "none"
+
+
+def test_conflicting_comparisons_never_prove_coverage():
+    review = published(CLEAN, base=OLD)
+    review["body"] += "\n" + leg.comparison_line(BASE, HEAD)
+    assert leg.muse_verdict([review], HEAD, BASE) == "none"

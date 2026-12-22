@@ -773,7 +773,6 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert "fallback" not in outputs
     assert outputs["selected"]["value"] == "${{ jobs.decide.outputs.selected }}"
     assert outputs["reviewed"]["value"] == "${{ jobs.review.outputs.reviewed }}"
-    assert review["outputs"]["reviewed"] == "${{ steps.review.outputs.reviewed }}"
     pack, install, run = review["steps"]
     assert run["id"] == "review"
     assert pack["with"]["ref"] == "${{ needs.decide.outputs.pack_ref }}"
@@ -1143,3 +1142,34 @@ def test_api_url_pins_the_github_host():
                 "/x\\y", "/x\r\nHost: evil", "file:///etc/passwd", ""):
         with pytest.raises(ValueError):
             worker._api_url(bad)
+
+
+@pytest.mark.parametrize("admitted,recorded", [(BASE, OLD), (OLD, BASE), ("", OLD)])
+def test_second_caller_reuses_unchanged_diff_after_base_push(monkeypatch, tmp_path, admitted, recorded):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    _, body = worker.render(CLEAN, HEAD, "m", recorded)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    fake = FakeGitHub([HEAD], [review], base_status="ahead")
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: pytest.fail("paid run repeated"))
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=admitted) == 0
+    assert last() == "reviewed=true"
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+@pytest.mark.parametrize("old_merge_base", ["", "a" * 40, "bad"])
+def test_changed_or_unreadable_comparison_is_reviewed_again(monkeypatch, old_merge_base):
+    _, body = worker.render(CLEAN, HEAD, "m", OLD)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    fake = FakeGitHub([HEAD, HEAD], [review], base_status="ahead", merge_bases={OLD: old_merge_base})
+    run_review(monkeypatch, fake)
+    assert len(_posts(fake)) == 1
+
+
+def test_advisory_failure_does_not_run_after_failed_install_or_claim_coverage():
+    job = workflow(REUSABLE)["jobs"]["review"]
+    _, install, run = job["steps"]
+    assert install["continue-on-error"] is True and run["continue-on-error"] is True
+    assert run["if"] == f"steps.{install['id']}.outcome == 'success'"
+    assert job["outputs"]["reviewed"] == (
+        "${{ steps.review.outcome == 'success' && steps.review.outputs.reviewed == 'true' && 'true' || 'false' }}")

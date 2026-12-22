@@ -95,13 +95,42 @@ def comparison_line(base: str, head: str) -> str:
     return f"{COMPARISON_PREFIX}{base}...{head} -->"
 
 
-def covers(body: str, base: str, head: str) -> bool:
-    """True when the body records exactly this base...head comparison on a line of its own.
+def recorded_base(body: str, head: str) -> str:
+    """Only one publisher line can bind a comparison. Ignore quoted model lines."""
+    if not isinstance(body, str):
+        return ""
+    lines = [line for line in body.splitlines() if line.startswith(COMPARISON_PREFIX)]
+    if len(lines) != 1:
+        return ""
+    base = lines[0][len(COMPARISON_PREFIX):][:40]
+    return base if _is_sha(base) and lines[0] == comparison_line(base, head) else ""
 
-    Model text is flattened onto lines that start with `>` or `-`, so only a
-    line the publisher rendered can carry the record.
+
+def covers(body: str, base: str, head: str, advanced=None) -> bool:
+    """A matching tip is free. A later tip needs proof of an unchanged diff."""
+    recorded = recorded_base(body, head)
+    return bool(recorded and (recorded == base or (advanced and advanced(recorded, base))))
+
+
+def _merge_base(answer) -> str:
+    commit = answer.get("merge_base_commit") if isinstance(answer, dict) else None
+    sha = commit.get("sha") if isinstance(commit, dict) else None
+    return sha if _is_sha(sha) else ""
+
+
+def base_advanced(admitted: str, live: str, head: str, compare) -> bool:
+    """Require both a forward move and the same merge base with the head.
+
+    A forward move alone can absorb earlier commits in a stack, shrinking
+    the PR diff. Missing or malformed compare responses never prove reuse.
     """
-    return isinstance(body, str) and comparison_line(base, head) in body.splitlines()
+    if not all(_is_sha(sha) for sha in (admitted, live, head)):
+        return False
+    moved = compare(admitted, live)
+    if not isinstance(moved, dict) or moved.get("status") != "ahead":
+        return False
+    before = _merge_base(compare(admitted, head))
+    return bool(before) and before == _merge_base(compare(live, head))
 
 
 def _has_clean_line(body: str) -> bool:
