@@ -6,32 +6,27 @@ consumer's model changes.
 
 ## What is shared
 
-`scripts/muse-subscription.py` (this repository) and master's
-`scripts/muse_code_subscription_worker.py` build the same command line, parse the same
-durable v1 event envelope and treat only a completed terminal with a non-empty answer
-as success. `scripts/muse-executor-parity.py` proves the parsing and the tier resolution
-over the recorded streams in `tests/fixtures/muse`. One known divergence is not in
-those fixtures: the Pack also accepts a single `run.model.configured` event as served-model
-evidence (labelled `configured`) when a CLI emits no `run.usage`, and master's worker does
-not; the cutover below removes that divergence. The configured path is covered by
-`tests/test_muse_executor_tiers.py`:
+Master's `scripts/muse_code_subscription_worker.py` resolves credentials and
+exports tier profiles. It delegates parsing and execution to its pinned copy
+of `scripts/muse-subscription.py`. Compare a Pack candidate with that copy
+before changing the pin. Use trusted checkouts because the comparison imports
+Python code from both repositories.
 
 ```bash
 python3 scripts/muse-executor-parity.py --master-root /path/to/master [--require-master]
 ```
 
-Exit 0 identical, 1 mismatch, 3 master absent with `--require-master` (without it the
-check reports `skipped` and exits 0). It runs master's worker in a subprocess, exports
-master's `profiles_by_tier` registry block, loads it through the Pack's own
-`load_tier_profiles`, and compares every tier's resolved model and effort and the no-tier
-default. It detects differences in how the two executors resolve tiers and the default; it
-does not detect registry additions themselves. Both sides read master's exported
-`SUBSCRIPTION_MODELS`, so a model master adds is invisible here unless the two executors
-resolve some tier or the default to different models. Run it from master CI with the Pack
-checked out. The Pack's own tests do
-not depend on master (`tests/test_muse_executor_parity.py` skips only its real-master
-comparison when master is absent; its drift-detection tests run every time against a
-stand-in).
+Exit 0 means agreement, 1 means an error or mismatch and 3 means a required
+master checkout is absent. Without `--require-master`, an absent checkout
+reports `skipped`. Set `MUSE_PARITY_MASTER_ROOT` to the master checkout when
+running `tests/test_muse_executor_parity.py` to include the real comparison.
+
+The check replays recorded streams against both parsers. It compares each
+executor's tier choices, default model, reasoning effort and effective
+allow-list with the adapter's expectations using its actual profile export.
+Both executors use the same registry input, so this check cannot detect a
+registry edit they both accept. Older master checkouts with their own parser
+remain supported. Local fixtures exercise both layouts even without master.
 
 The fixtures are built from the documented envelope, not captured from a live CLI run
 (none was available). Replace or extend them with real captures when one is.
@@ -41,7 +36,7 @@ The fixtures are built from the documented envelope, not captured from a live CL
 | Difference | Resolution |
 | --- | --- |
 | Key source: master falls back to a secret-store fetch | Stays a master adapter. The Pack keeps env-only; master resolves the key and exports `MUSE_CODE_SUBSCRIPTION_KEY` before calling it. |
-| Output redaction, process-group kill, prompt snapshot, CLI version and sandbox attestation, completed-result reuse | Already in the Pack and absent from master; master gains them by switching. |
+| Output redaction, process-group kill, prompt snapshot, CLI version and sandbox attestation, completed-result reuse | Master inherits these safeguards from the pinned Pack executor. |
 | Provider stdin | Pack now closes it (master already did). |
 | Tier profiles, model allow-list | Added to the Pack as opt-in `--task-tier`, `--tier-profiles`, `--model`. No profiles ship in the Pack. |
 | `blocked_auth` / `blocked_quota` receipts, master exit codes, usage frames | Added behind `--status-contract master`; default Pack output is unchanged. |
@@ -51,15 +46,15 @@ The fixtures are built from the documented envelope, not captured from a live CL
 | Env filter (allow-list vs deny-list), home directory | Pack's stricter allow-list and temporary home are kept. |
 | Oversized event record | Identical: terminal `output_limit_exceeded`, partial deltas kept as final (checked by the parity script). |
 
-## Master step 2 (not part of this change)
+## Master adapter contract
 
-1. Export master's `profiles_by_tier` block (plus `model` and the allow-list
-   `SUBSCRIPTION_MODELS`) from `config/managed-cli-providers.yaml` to a JSON profile file
-   at run time (a few lines in a small adapter; the parity script's `export` shows the shape).
-2. Make `scripts/muse_code_subscription_worker.py` a thin adapter that resolves the
-   effective tier (`codex_model_profile.resolve`, `--packet`), resolves the key with
-   `resolve_muse_subscription_key` (fallback fetch) into the child environment, then runs the
-   Pack executor.
+1. Master's adapter writes the registry's model and tier profiles
+   together with the adapter's `SUBSCRIPTION_MODELS` allow-list to a temporary
+   JSON file. Every executor invocation receives `--tier-profiles FILE`.
+2. The adapter resolves the effective tier from the task and packet paths.
+   A separate workflow step can prepare the subscription credential. The adapter
+   preserves any nonempty variables listed in `FORBIDDEN_ENV` so the executor
+   can block a new run with `blocked_auth` before launching the Muse CLI.
 
    Two invocation paths, since `--task-tier` and `--model` are mutually exclusive:
 
@@ -67,13 +62,9 @@ The fixtures are built from the documented envelope, not captured from a live CL
    statuses and exit codes (`blocked` with no receipt, `failed` instead of
    `blocked_quota`, no `provider_usage`).
 
-   - **Tier path** — when the caller did not request a specific model: pass
-     `--task-tier T --tier-profiles FILE --status-contract master`.
-   - **Override path** — when the caller requests a specific model: pass
-     `--model M --reasoning-effort E --status-contract master` (omit `--task-tier`,
-     which would collide with `--model` in the parser's mutually exclusive group).
-     Include `--tier-profiles` only when the model is not the standard model and
-     the adapter needs the file's allow-list to authorize it.
+   - With a task tier, the adapter passes `--task-tier T` using the effective tier.
+   - Otherwise it passes `--model M --reasoning-effort E`, using the standard
+     model and default effort for any omitted values.
 
    On both paths `--read-only` becomes `--probe`. `--output-schema` passes through
    only with `--probe`, because the Pack rejects a schema on any other run. Master's
@@ -82,9 +73,8 @@ The fixtures are built from the documented envelope, not captured from a live CL
    workflow changes.
 3. Vendor or pin the Pack script (SHA-pinned like other Pack components) and its fixtures;
    run `muse-executor-parity.py --master-root <master checkout> --require-master` in
-   master CI **before** cutover (without `--master-root` it reports `skipped`).
-   Parity imports the worker's own parser, probe and usage helpers, so it can only
-   run while they exist: it compares parsing and tier outcomes, not the adapter.
+   master CI before changing the pin. The check reads the adapter's `EXECUTOR`
+   path and loads its parser, probe and usage helpers in a subprocess.
 4. Check the adapter's externally visible results separately. The recorded streams
    in `tests/fixtures/muse/` outlive the worker, but `expected.json` holds only
    parser, quota, usage and served-model expectations: the same stream gives a
@@ -94,10 +84,9 @@ The fixtures are built from the documented envelope, not captured from a live CL
    status-contract table in `docs/muse-subscription.md`. The canary asserts
    `served_model`, `billing_mode`, `runtime_provider` and `allow_usage_priced_api`,
    all preserved; `task_tier` is new.
-5. Delete the duplicated parser, probe and usage code from master once parity is green
-   and the adapter tests pass. At the same time, retire the parity job, or point it
-   at the recorded fixtures. Keep `scripts/tests/test_muse_subscription_key.py` for
-   the adapter.
+5. Keep the recorded fixtures for future releases. Run master's
+   `scripts/tests/test_muse_code_subscription_worker.py` for the adapter and
+   `scripts/tests/test_muse_subscription_key.py` for credential resolution.
 
 ## Rollback
 
