@@ -22,11 +22,11 @@
     },
     ".claude/skills/compatibility-improvement/SKILL.md": {
       "kind": "file",
-      "sha256": "fbb020aac9157354639dce8d9a557a088fc8caf827484d20815f19acd84bd837"
+      "sha256": "e9da2c4d685e0a842d8d22a3f49e909094cb3be9c77c42c257cfd5be47b23f2d"
     },
     ".claude/skills/compatibility-improvement/evals/cases.json": {
       "kind": "file",
-      "sha256": "f4b5e1d0a6bfac2a68bef35d32e2995297402fc46ddf9db041c1e4eef1d758a3"
+      "sha256": "2a6e5605651070a88b86e42a4d694aaa5fbf9a75af52839bbc7d5b218d8fc600"
     },
     ".claude/skills/design-feature-adoption/SKILL.md": {
       "kind": "file",

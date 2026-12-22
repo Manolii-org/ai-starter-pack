@@ -35,6 +35,18 @@
     "tags": []
   },
   {
+    "id": "compatibility-improvement-dead-code-entry-points",
+    "prompt": "An unused-code report lists a TypeScript module invoked directly by an operator runbook and a second module that may be loaded through configuration in another repository. Can we delete both modules?",
+    "expectedBehaviors": [
+      "Trace command, configuration and downstream usage outside the import graph",
+      "Preserve the live module and correct its specific analyzer entry point",
+      "Compare the report with the same tool version, flags and scope and verify the known caller safely",
+      "Hold deletion of the second module until its downstream usage is verified"
+    ],
+    "category": "edge_case",
+    "tags": []
+  },
+  {
     "id": "compatibility-improvement-staged-cutover",
     "prompt": "A new frontend is live, some clients still use the old API, an old worker has queued jobs, and the new customer journey has only been verified in staging. Can we retire the old routes?",
     "expectedBehaviors": [
