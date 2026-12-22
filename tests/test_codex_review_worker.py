@@ -789,10 +789,28 @@ def test_credential_broker_failures_leave_zero_inference_receipt(metadata, tmp_p
     assert result["successful_provider_turns"] == 0
 
 
-def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("request_path", worker.LANES)
+@pytest.mark.parametrize("switch,descriptor,reason", [
+    ("false", {"enabled": True}, "operator_disabled"),
+    ("", {"enabled": False, "credential_mode": "personal_profiles"}, "operator_disabled"),
+    ("", {"enabled": False, "credential_mode": "legacy_oidc"}, "operator_disabled"),
+    ("", {}, "blocked_credentials"),
+    ("", {"enabled": "false"}, "blocked_credentials"),
+])
+def test_disabled_prepare_cannot_reserve_a_model_attempt(
+    metadata, tmp_path, monkeypatch, request_path, switch, descriptor, reason
+):
     github = FakeGitHub()
+    github.data["/actions/runs/3"]["path"] = request_path
+    github.data["/actions/workflows/" + Path(request_path).name] = {
+        "id": REQUEST["workflow_id"], "path": request_path,
+    }
     monkeypatch.setattr(worker, "GitHub", lambda *_: github)
     monkeypatch.setattr(worker, "native_proof", lambda *_: False)
+    monkeypatch.setattr(worker, "HERE", tmp_path)
+    (tmp_path / "codex-review-worker.json").write_text(json.dumps(descriptor))
+    monkeypatch.setattr(worker.profiles, "select", lambda *a, **k: pytest.fail("profile selection"))
+    monkeypatch.setattr(worker, "scoped_subscription", lambda *a: pytest.fail("OIDC lookup"))
     event = tmp_path / "event.json"
     event.write_text('{"workflow_run":{"id":3}}')
     output = tmp_path / "output"
@@ -805,11 +823,12 @@ def test_disabled_prepare_cannot_reserve_a_model_attempt(tmp_path, monkeypatch):
         "GITHUB_WORKFLOW_REF": REPO + "/" + worker.WORKFLOW + "@refs/heads/main",
         "RUNNER_TEMP": str(tmp_path),
         "GITHUB_OUTPUT": str(output),
-        "CODEX_REVIEW_ENABLED": "false",
+        "CODEX_REVIEW_ENABLED": switch,
+        "CODEX_SECURITY_ENABLED": "",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(sys, "argv", ["worker", "prepare"])
-    with pytest.raises(worker.Incomplete, match="operator_disabled"):
+    with pytest.raises(worker.Incomplete, match=f"^{reason}$"):
         worker.main()
     assert not output.exists() and not (tmp_path / "codex-trusted-attempt").exists()
 

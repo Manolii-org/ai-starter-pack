@@ -63,6 +63,21 @@ Encrypted reasoning may be replayed only after that same broker has received it
 in a validated successful provider response. Unsupported client changes fail
 closed and require fresh protocol qualification.
 
+## Diagnosing a disabled worker
+
+Check the **Admit exact revision and reserve the model attempt** step in
+`Codex Trusted Review Worker`. A successful workflow can contain a failed
+advisory job. During preparation, an explicit `"enabled": false` in
+`scripts/ci/codex-review-worker.json` reports `operator_disabled`, as does
+an explicit workflow switch disabling the lane. Earlier versions reported
+`blocked_credentials` for the disabled file setting. Check the configuration
+at the trusted workflow revision before investigating credential health.
+
+The disabled worker stops before reserving a new attempt, selecting a personal
+profile or contacting Doppler. It cannot produce new review evidence or trigger
+the [Muse quota fallback](muse-pr-review.md). Native review evidence for the
+same commit can still satisfy coverage.
+
 ## Personal account profiles
 
 The dormant default uses `personal_profiles`: each team member authorises their
