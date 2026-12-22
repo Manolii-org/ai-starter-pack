@@ -177,8 +177,10 @@ Codex job:
   A withheld review leaves the head without Muse coverage; nothing is posted.
 - **Base moves.** A push to the base branch after admission does not cost the
   review: when GitHub reports the live base tip strictly ahead of the admitted
-  base commit, the worker continues and records the admitted comparison. Any
-  other move (a rewritten base, or a failed ancestry read) stops the run.
+  base commit and the head's merge base is unchanged (so the PR's diff is the
+  same), the worker continues and records the admitted comparison. A base that
+  absorbed commits the PR carried, a rewritten base, or a failed read stops
+  the run.
 - **Key.** Pass `MUSE_CODE_SUBSCRIPTION_KEY` as a secret, or a read-only
   Doppler service token with `key_doppler_project`/`key_doppler_config`. The
   worker reads that one secret from the fixed Doppler API host, refuses

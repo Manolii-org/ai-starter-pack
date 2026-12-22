@@ -231,21 +231,40 @@ def _base_left_comparison(pr: dict, admitted: str, advanced) -> bool:
     return advanced is None or not advanced(admitted, (pr.get("base") or {}).get("sha"))
 
 
-def base_advanced(repo: str, token: str, admitted: str, live) -> bool:
-    """True when the live base tip descends from the admitted base: a forward move.
+def _compare(repo: str, token: str, older: str, newer: str):
+    """GitHub's compare of two commits (one commit page), or None on any read error."""
+    try:
+        answer = _api("GET", f"/repos/{repo}/compare/{older}...{newer}?per_page=1", token)
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
+def _merge_base(answer) -> str:
+    sha = ((answer or {}).get("merge_base_commit") or {}).get("sha")
+    return sha if isinstance(sha, str) and leg._SHA.fullmatch(sha) else ""
+
+
+def base_advanced(repo: str, token: str, admitted: str, live, head: str) -> bool:
+    """True when the base only moved forward and the PR's diff is unchanged.
 
     A routine push to the base branch moves its tip but leaves the admitted
-    comparison valid, and the review records that comparison. A rewritten or
-    replaced base (anything not strictly ahead) is not a forward move. Any read
-    error or unexpected answer counts as not advanced, so the run stops.
+    comparison valid, and the review records that comparison. Two conditions:
+    the live tip is strictly ahead of the admitted base, and the head's merge
+    base with the live tip is the same as with the admitted base. The second
+    fails when the base absorbed commits the PR carried (an earlier stacked
+    change landing first), because the PR's diff then shrank and a review of
+    the admitted comparison would judge code no longer in it. A rewritten
+    base, a read error or an unexpected answer also counts as not advanced, so
+    the run stops.
     """
-    if not isinstance(live, str) or not leg._SHA.fullmatch(live) or not leg._SHA.fullmatch(admitted or ""):
+    if not all(isinstance(sha, str) and leg._SHA.fullmatch(sha) for sha in (admitted, live, head)):
         return False
-    try:
-        answer = _api("GET", f"/repos/{repo}/compare/{admitted}...{live}?per_page=1", token)
-    except (urllib.error.URLError, ValueError, OSError):
+    moved = _compare(repo, token, admitted, live)
+    if not moved or moved.get("status") != "ahead":
         return False
-    return isinstance(answer, dict) and answer.get("status") == "ahead"
+    before = _merge_base(_compare(repo, token, admitted, head))
+    return bool(before) and before == _merge_base(_compare(repo, token, live, head))
 
 
 def hold_labels(policy) -> frozenset[str]:
@@ -697,7 +716,7 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     holds = hold_labels(policy)
     bases = allowed_bases(policy) if scope == BASE_SCOPE_POLICY else None
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    forward = lambda admitted, live: base_advanced(repo, token, admitted, live)
+    forward = lambda admitted, live: base_advanced(repo, token, admitted, live, head)
     if (skip := _live_refusal(pr, repo, head, base, holds, bases, forward)):
         print(f"Skipped: {skip}.")
         return 0
