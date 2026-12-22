@@ -162,3 +162,34 @@ def test_cli_binds_to_the_base_it_is_given():
                               text=True, capture_output=True, timeout=10, check=False).stdout.strip()
     assert run("--base-sha", OLD) == "satisfy"
     assert run("--base-sha", BASE) == "none"
+
+
+def test_conflicting_comparisons_never_prove_coverage():
+    review = published(CLEAN, base=OLD)
+    review["body"] += "\n" + leg.comparison_line(BASE, HEAD)
+    assert leg.muse_verdict([review], HEAD, BASE) == "none"
+
+
+@pytest.mark.parametrize("after,expected", [(OLD, "satisfy"), (BASE, "none"), ("", "none")])
+def test_cli_agrees_with_reuse_only_for_proven_forward_move(monkeypatch, capsys, after, expected):
+    import io
+    from unittest.mock import Mock
+
+    responses = [{"status": "ahead"}, {"merge_base_commit": {"sha": OLD}},
+                 {"merge_base_commit": {"sha": after}}]
+    opener = Mock()
+    opener.open.side_effect = [io.BytesIO(json.dumps(data).encode()) for data in responses]
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: opener)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+    monkeypatch.setenv("GH_TOKEN", "test")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([published(CLEAN, base=OLD)])))
+    assert leg.main(["--head-sha", HEAD, "--base-sha", BASE]) == 0
+    assert capsys.readouterr().out.strip() == expected
+    assert [call.args[0].full_url for call in opener.open.call_args_list] == [
+        f"https://api.github.com/repos/example/project/compare/{a}...{b}?per_page=1"
+        for a, b in ((OLD, BASE), (OLD, HEAD), (BASE, HEAD))]
+
+
+def test_comparison_lookup_does_not_forward_credentials_on_redirect():
+    with pytest.raises(ValueError, match="redirect"):
+        leg._NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.invalid/")

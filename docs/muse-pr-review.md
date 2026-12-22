@@ -65,8 +65,8 @@ Codex review.
    one a maintainer has dismissed. Each review records the exact
    `base...head` it covered on a line the worker renders
    (`<!-- muse-pr-review-comparison BASE...HEAD -->`), and only a review with
-   that record for this comparison counts; a review of the same head against
-   another base does not. That check only sees published reviews: if Muse runs
+   one such record counts. A newer base tip also qualifies if GitHub confirms
+   a forward move and an unchanged merge base with the head. That check only sees published reviews: if Muse runs
    but publishing fails, a retry runs (and pays for) the model again. It also
    skips a diff over 400 KB.
 7. It reads the diff through the API, from the `base...head` comparison of the
@@ -231,12 +231,16 @@ same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
   moved head) or a failure leaves it `'false'` or empty. Evidence of review is
   the formal GitHub review itself, which the merge gate reads; never treat
   `selected` as a completed review.
-- **One run per head.** The review job's concurrency group is keyed by
+- **One run per comparison.** The review job's concurrency group is keyed by
   repository, PR and head, shared by every caller. A second caller for the same
-  head waits, then finds the first review and skips. A started run is never
+  head waits, then skips if the first review covers the same diff. A started run is never
   cancelled.
-- **Recovery.** A Muse job that failed or was cancelled after the hand-off is
-  retried with **Re-run failed jobs** on the same run: GitHub keeps the
+- **Recovery.** Install, key and provider failures report `reviewed=false`
+  without failing the advisory caller. The key step skips a failed install.
+  If cleanup of superseded vetoes fails after publication, the job warns
+  and retains `reviewed=true`. Check the outstanding reviews.
+  To retry, re-run the Muse job itself. A cancelled job after hand-off can be
+  retried on the same run. GitHub keeps the
   successful Codex job's outputs, so the hand-off is reused without reopening
   Codex. A run interrupted before it emitted the hand-off leaves that head with
   no Muse review; the Codex claim still fences it, so the next pushed head is
@@ -299,11 +303,15 @@ JSON on stdin and prints one verdict:
 - `block`: a trusted Muse review on the head requests changes or publishes a
   blocking verdict, whatever base it covered;
 - `satisfy`: a trusted, well-formed clean review on the head and, when
-  `--base-sha` is given, one that records exactly that `base...head`
+  `--base-sha` is given, one that covers the live `base...head`
   comparison (`<!-- muse-pr-review-comparison BASE...HEAD -->`);
 - `none`: anything else, including malformed input.
 
-Pass the PR's current base commit as `--base-sha` so a PR retargeted after its
+Pass the PR's current base commit as `--base-sha`. The exact recorded tip
+needs no network read. For a different tip, the CLI uses `--repo owner/name`
+(default `GITHUB_REPOSITORY`) and `GH_CI_READ_TOKEN` or `GH_TOKEN` to check
+the same forward move and unchanged merge base as the worker. Without that
+proof it rejects the old comparison. This ensures a PR retargeted after its
 Muse review is not satisfied by a review of the old base. Reviews published
 before the comparison record existed do not satisfy a base-bound consumer (fail
 closed). Without `--base-sha` the leg is head-bound, as before.
