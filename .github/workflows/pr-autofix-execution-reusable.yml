@@ -1910,12 +1910,12 @@ jobs:
       working-directory: ${{ runner.temp }}
       run: |
         set -euo pipefail
-        mkdir "$RUNNER_TEMP/autofix-npm"
-        cd "$RUNNER_TEMP/autofix-npm"
-        npm install --no-save --ignore-scripts --registry https://registry.npmjs.org/ --userconfig /dev/null @openai/codex@0.170.0 >/dev/null
-        binary=node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
-        test "$(head -c4 "$binary" | od -An -c | tr -d ' ')" = '177ELF'
-        install -m 700 "$binary" "$RUNNER_TEMP/autofix-tools/codex"
+        cd "$RUNNER_TEMP/autofix-tools"
+        curl -fsS --max-time 120 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz' -o codex.tgz
+        echo 'e9c09925a64bd7bb624c0be17753e2aedf2fb15d5d3fc09f1bde3e207ca050ee26db8a182d0ac82272492f22b370cbffb94a276eed5d176266717840fece5bb2  codex.tgz' | sha512sum -c -
+        tar -xOzf codex.tgz package/vendor/x86_64-unknown-linux-musl/bin/codex > codex.download
+        test "$(head -c4 codex.download | od -An -c | tr -d ' ')" = '177ELF'
+        install -m 700 codex.download codex
       continue-on-error: true
     - id: codex
       name: Request bounded repair from codex
