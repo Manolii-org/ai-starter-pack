@@ -25,59 +25,37 @@ and wire alerts to existing telemetry.
 3. **Optional mesh** — OSS-safe dead-agent / spend telemetry is optional and must
    not block enablement (see product-repo ADR gates).
 
-## Proxy mode without LiteLLM
+## Subscription-first pilot
 
-`provider_mode: proxy` works with any endpoint that implements the Anthropic
-Messages API — LiteLLM is one option, not a requirement. The reusable exports
-`ANTHROPIC_BASE_URL=<litellm_proxy_url>` and sends the `LITELLM_MASTER_KEY`
-secret as the API key, so in proxy mode `LITELLM_MASTER_KEY` is simply **the
-proxy's key slot**: put the key for whichever endpoint you use there.
+Bind the optional paid backup to the approved pilot by setting
+`AUTOFIX_OPENROUTER_REPOSITORY_ID` to its numeric GitHub repository ID. Configure one organisation-wide OpenRouter key in the owning
+Doppler workspace. Use its normal Actions sync. Do not use a separate
+allowance per repository. Leave `AUTOFIX_OPENROUTER_ENABLED` disabled until
+the owner verifies the shared daily cap.
 
 ```yaml
-jobs:
-  autofix:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/pr-autofix-loop-reusable.yml@<sha> # vX.Y.Z
-    with:
-      provider_mode: proxy
-      litellm_proxy_url: https://openrouter.ai/api   # any Anthropic-compatible base URL
-      model: anthropic/claude-sonnet-5.5              # the endpoint's own model id
-      max_successful_fixes: '1'
-    secrets:
-      LITELLM_MASTER_KEY: ${{ secrets.OPENROUTER_API_KEY }}  # the endpoint's key
+with:
+  provider_mode: subscription_first
+  max_successful_fixes: '1'
+secrets:
+  CODEX_SUBSCRIPTION_AUTH_JSON: ${{ secrets.CODEX_SUBSCRIPTION_AUTH_JSON }}
+  MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
+  OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+  GH_PAT: ${{ secrets.MN_GH_AUTOMATION_TOKEN }}
 ```
 
-### Gateway authentication
+The controller checks OpenRouter's key metadata before a paid request.
+The provider must enforce a daily limit no greater than $19 (95% of
+$20). At least $2 must remain under that limit, including current daily
+usage. A missing limit, weekly reset, ambiguous response or failed gate
+stops the run. Concurrent calls share the provider-side limit. The reserve
+is an admission estimate. Check provider billing for actual spend.
 
-In proxy mode the key reaches the gateway in the `x-api-key` header: the
-reusable passes it to `claude-code-action` as `anthropic_api_key`, which
-exports it as `ANTHROPIC_API_KEY`. The key never goes to Anthropic, because
-`ANTHROPIC_BASE_URL` routes every model request to `litellm_proxy_url`.
-
-- **OpenRouter accepts `x-api-key`.** Verified 2026-10-28 against
-  `https://openrouter.ai/api/v1/messages`: `x-api-key`, `Authorization: Bearer`
-  and both headers together each returned 200, and a request with neither
-  returned 401. No extra input is needed.
-- **Base URL has no `/v1`.** Claude Code appends `/v1/messages`, so pass
-  `https://openrouter.ai/api`, not `https://openrouter.ai/api/v1`.
-- **Set `model`.** With `model` empty, proxy mode sends the pack's LiteLLM
-  alias default (`tier-2-agentic-pro` from v1.25.0, `tier-2-agentic`
-  before). Other gateways reject a LiteLLM alias: OpenRouter returned 400
-  `not a valid model ID` for `tier-2-agentic`. Use the gateway's own id. OpenRouter also maps
-  bare Anthropic ids such as `claude-sonnet-5-5`, which keeps Claude Code's
-  background Haiku-class calls working.
-- **Ignore "set `ANTHROPIC_API_KEY` to an empty string" for this workflow.**
-  Local Claude Code guides for gateways give that advice. It cannot apply
-  here: `claude-code-action` refuses to start unless `anthropic_api_key`,
-  `CLAUDE_CODE_OAUTH_TOKEN` or workload identity is set. Its pinned source
-  (`base-action/src/validate-env.ts`) shows this, and both the Claude Code
-  and OpenRouter GitHub Action guides say the non-empty key is fine in
-  non-interactive runs.
-- **Bearer-only gateways are not supported yet.** A gateway that reads only
-  `Authorization: Bearer` needs `ANTHROPIC_AUTH_TOKEN` as well, which this
-  reusable does not set today. Claude Code ranks `ANTHROPIC_AUTH_TOKEN` above
-  `ANTHROPIC_API_KEY`. Before enabling Autofix, send one `max_tokens: 1`
-  request to `<base URL>/v1/messages` with only `x-api-key` set; a 401 means
-  the gateway reads only `Authorization: Bearer`.
+The paid call uses only the OpenRouter chat completions endpoint and
+`deepseek/deepseek-v4.1-flash`, with at most 4,096 output tokens and
+no tools. Neither the legacy model input nor a proxy key supplies this leg.
+Existing proxy and direct callers remain on their pinned releases until
+their owners migrate them. Keep legacy paid callers disabled.
 
 ### GitHub token
 

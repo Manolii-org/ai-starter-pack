@@ -72,7 +72,14 @@ def test_dispatched_run_without_execution_file_fails(name: str) -> None:
     agent = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith(ACTION))
     assert steps[agent].get("id") == "claude"
     verify = steps[agent + 1]
-    assert verify.get("if") == "steps.claude.outcome == 'success'"
+    conditions = verify["if"].split(" || ")
+    assert conditions[0] == "steps.claude.outcome == 'success'"
+    if name == "reusable":
+        assert conditions[1:] == [f"steps.{provider}.outputs.state == 'completed'"
+                                  for provider in ("codex", "muse", "openrouter")]
+        assert 'if [[ "$MODE" == "subscription_first" ]]' in verify["run"]
+    else:
+        assert len(conditions) == 1
     assert verify["env"]["EXECUTION_FILE"] == "${{ steps.claude.outputs.execution_file }}"
     assert "exit 1" in verify["run"]
 
@@ -156,8 +163,9 @@ def test_reusable_anthropic_model_env_matches_the_model_flag() -> None:
     step = _step("reusable", uses=ACTION)
     assert step["env"]["ANTHROPIC_MODEL"] == f"${{{{ {MODEL_REF['reusable']} }}}}"
     resolver = _step("reusable", title=RESOLVER["reusable"])
-    assert resolver["if"] == GATE
-    assert step["if"] == GATE+" && steps.custody_dispatch.outputs.skip == 'false'"
+    legacy = " && inputs.provider_mode != 'subscription_first'"
+    assert resolver["if"] == GATE+legacy
+    assert step["if"] == GATE+" && steps.custody_dispatch.outputs.skip == 'false'"+legacy
 
 
 def test_standalone_lock_is_on_the_agent_job_and_never_cancels() -> None:
