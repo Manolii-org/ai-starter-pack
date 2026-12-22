@@ -1,10 +1,12 @@
 """Muse Code fallback for the Codex review function: hand-off, freshness, parsing and publication."""
 
+import base64
 import importlib.util
 import io
 import json
 import os
 import sys
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +24,7 @@ REPO = "Org/repo"
 HEAD = "a" * 40
 OLD = "b" * 40
 BASE = "d" * 40
+MERGE_BASE = "e" * 40
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
 
@@ -91,9 +94,21 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
-    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),)):
+    def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",),
+                 base_status="diverged", merge_bases=None):
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
-        self.bases, self.labels = list(bases), list(labels)
+        self.base_status, self.merge_bases = base_status, dict(merge_bases or {})
+        self.bases, self.labels, self.policy = list(bases), list(labels), policy
+        self.base_refs = list(base_refs)
+
+    def _ancestry(self, path):
+        """A compare read: base ancestry status, or a merge base with the head."""
+        if isinstance(self.base_status, Exception):
+            raise self.base_status
+        older, newer = path.rsplit("/", 1)[1].split("?")[0].split("...")
+        if newer == HEAD:
+            return {"merge_base_commit": {"sha": self.merge_bases.get(older, MERGE_BASE)}}
+        return {"status": self.base_status}
 
     @staticmethod
     def _next(values):
@@ -103,12 +118,20 @@ class FakeGitHub:
         self.calls.append((method, path, body))
         if accept.endswith(".diff"):
             return b"diff --git a/x b/x\n+print(1)\n"
+        if path.endswith("?per_page=1") and "/compare/" in path:
+            return self._ancestry(path)
+        if path.endswith(f"/contents/{worker.POLICY_PATH}"):
+            if isinstance(self.policy, Exception):
+                raise self.policy
+            if self.policy is None:
+                raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+            return self.policy
         if path.endswith("/reviews?per_page=100&page=1"):
             return self.reviews
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
-                    "base": {"ref": "main", "sha": self._next(self.bases)},
+                    "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
                     "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
 
@@ -138,6 +161,44 @@ def test_blocking_answer_requests_changes(monkeypatch):
 def test_head_moving_during_review_publishes_nothing(monkeypatch):
     fake = FakeGitHub([HEAD, OLD])
     assert run_review(monkeypatch, fake) == 0
+    assert not [c for c in fake.calls if c[0] == "POST"]
+
+
+KEY = "mk-" + "Q7v2Lp9xR4tW8zN3bK6hJ1sD5fG0yU2c" * 2
+
+
+def _with_text(text):
+    return {**CLEAN, "summary": text}
+
+
+@pytest.mark.parametrize("leak", [
+    KEY,                                                   # caught by the exact-value pass, kept as a floor
+    " ".join(KEY[i:i + 7] for i in range(0, len(KEY), 7)),  # split into fragments
+    KEY[10:60],                                            # a 50-character fragment
+    "-".join(KEY[::-1]),                                   # reversed and punctuated
+    base64.b64encode(KEY.encode()).decode()[4:64],         # part of an encoding
+    "Z" * 300,                                             # any unbroken 300-character token
+])
+def test_credential_exposure_flags_what_exact_redaction_misses(leak):
+    assert worker.credential_exposure(f"Finding: {leak} in config.", KEY)
+
+
+def test_credential_exposure_passes_ordinary_review_text():
+    _, body = worker.render({**CLEAN, "summary": "Looks fine; rename `x` in a/b.py.",
+                             "findings": [{"severity": "P2", "path": "a/b.py", "line": 3,
+                                           "title": "Unchecked input", "detail": "Validate `n`."}]},
+                            HEAD, "muse-spark-1.3", BASE)
+    assert not worker.credential_exposure(body, KEY)
+    assert not worker.credential_exposure(body, "")
+
+
+def test_review_carrying_key_material_is_withheld(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    leak = " ".join(KEY[i:i + 6] for i in range(0, len(KEY), 6))
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(_with_text(leak)))
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", KEY, "muse-spark-1.3") == 0
     assert not [c for c in fake.calls if c[0] == "POST"]
 
 
@@ -196,7 +257,7 @@ def test_already_reviewed_head_still_retires_superseded_vetoes(monkeypatch):
 def test_diff_is_read_from_the_head_commit_comparison(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD])
     run_review(monkeypatch, fake)
-    diff_calls = [c[1] for c in fake.calls if "/compare/" in c[1]]
+    diff_calls = _diff_paths(fake)
     # The recorded base commit, never the moving branch name.
     assert diff_calls == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
 
@@ -206,7 +267,7 @@ def test_reviewed_diff_and_recorded_comparison_are_the_same_commit(monkeypatch):
     # admitted base the review still covers, and records, the commit it read first.
     fake = FakeGitHub([HEAD, HEAD], bases=[BASE, OLD])
     run_review(monkeypatch, fake)
-    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
+    assert _diff_paths(fake) == [f"/repos/{REPO}/compare/{BASE}...{HEAD}"]
     assert worker.comparison_line(BASE, HEAD) in _posts(fake)[0][2]["body"].splitlines()
 
 
@@ -355,6 +416,11 @@ def _review_with(monkeypatch, fake, base=""):
     return worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=base)
 
 
+def _diff_paths(fake):
+    """Paths of the diff fetches only, not the base-ancestry compare reads."""
+    return [c[1] for c in fake.calls if "/compare/" in c[1] and not c[1].endswith("?per_page=1")]
+
+
 def _posts(fake):
     return [c for c in fake.calls if c[0] == "POST"]
 
@@ -362,7 +428,7 @@ def _posts(fake):
 def test_admitted_base_binds_the_comparison(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], bases=[OLD])
     _review_with(monkeypatch, fake, base=OLD)
-    assert [c[1] for c in fake.calls if "/compare/" in c[1]] == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
+    assert _diff_paths(fake) == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
     # The review records the comparison it covered.
     assert worker.comparison_line(OLD, HEAD) in _posts(fake)[0][2]["body"].splitlines()
 
@@ -372,11 +438,53 @@ def test_retargeted_pr_is_not_reviewed_against_the_admitted_base(monkeypatch):
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("reviewed a stale comparison"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=OLD) == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_retarget_during_the_review_publishes_nothing(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE])
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("bases", [[OLD, BASE], [BASE, BASE]])
+def test_base_branch_moving_forward_still_publishes_the_admitted_comparison(monkeypatch, bases):
+    # A push to the base branch during (or before) the review moves its tip
+    # forward; the admitted comparison is still the one reviewed and recorded.
+    fake = FakeGitHub([HEAD, HEAD], bases=bases, base_status="ahead")
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert _diff_paths(fake) == [f"/repos/{REPO}/compare/{OLD}...{HEAD}"]
+    assert worker.comparison_line(OLD, HEAD) in _posts(fake)[0][2]["body"].splitlines()
+    assert f"/repos/{REPO}/compare/{OLD}...{BASE}?per_page=1" in [c[1] for c in fake.calls]
+
+
+@pytest.mark.parametrize("status", ["diverged", "behind", "identical", None,
+                                    urllib.error.URLError("down")])
+def test_base_that_did_not_move_forward_still_refuses(monkeypatch, status):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE], base_status=status)
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("live", [None, "", "z" * 40, BASE.upper()])
+def test_base_advanced_rejects_an_unreadable_live_base(monkeypatch, live):
+    monkeypatch.setattr(worker, "_api", lambda *a, **k: pytest.fail("read with a bad base"))
+    assert not worker.base_advanced(REPO, "t", OLD, live, HEAD)
+
+
+def test_base_that_absorbed_pr_commits_refuses(monkeypatch):
+    # The base moved forward but took in commits the PR carried (an earlier
+    # stacked change landed first): the PR's diff shrank, so a review of the
+    # admitted comparison would judge code that is no longer in it.
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE], base_status="ahead",
+                      merge_bases={OLD: MERGE_BASE, BASE: "f" * 40})
+    assert _review_with(monkeypatch, fake, base=OLD) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("merge_bases", [{BASE: ""}, {OLD: ""}, {OLD: "x"}])
+def test_unreadable_merge_base_refuses(monkeypatch, merge_bases):
+    fake = FakeGitHub([HEAD, HEAD], bases=[OLD, BASE], base_status="ahead", merge_bases=merge_bases)
     assert _review_with(monkeypatch, fake, base=OLD) == 0
     assert not _posts(fake)
 
@@ -386,12 +494,187 @@ def test_opt_out_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
     monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("opted-out PR sent to Muse"))
     monkeypatch.setattr(worker, "_api", fake)
     assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
-    assert not [c for c in fake.calls if "/compare/" in c[1]] and not _posts(fake)
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_opt_out_added_during_the_review_publishes_nothing(monkeypatch):
     fake = FakeGitHub([HEAD, HEAD], labels=[(), (worker.REVIEW_OPT_OUT,)])
     assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+HOLD_POLICY = {"hold_labels": ["human-merge", "security-remediation", "skip-ai-review"]}
+
+
+def test_repository_hold_label_is_rechecked_before_the_diff_leaves_github(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[("human-merge",)], policy=HOLD_POLICY)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+def test_repository_hold_added_during_the_review_publishes_nothing(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(), ("security-remediation",)], policy=HOLD_POLICY)
+    assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("label,policy", [("Human-Merge", HOLD_POLICY), ("SKIP-AI-REVIEW", None),
+                                          ("human-merge", {"hold_labels": ["Human-Merge"]})])
+def test_hold_labels_match_case_insensitively(monkeypatch, label, policy):
+    fake = FakeGitHub([HEAD, HEAD], labels=[(label,)], policy=policy)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m") == 0
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+def test_labels_outside_the_policy_do_not_hold(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], labels=[("human-merge",)])  # No policy file: opt-out only.
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_policy_is_read_from_the_default_branch_not_the_pr():
+    seen = []
+
+    def fake(method, path, token, body=None, accept=""):
+        seen.append((path, accept))
+        return HOLD_POLICY
+
+    original = worker._api
+    worker._api = fake
+    try:
+        holds = worker.repository_holds(REPO, "t")
+    finally:
+        worker._api = original
+    assert holds == {"skip-ai-review", "human-merge", "security-remediation"}
+    assert seen == [(f"/repos/{REPO}/contents/{worker.POLICY_PATH}", "application/vnd.github.raw+json")]
+
+
+@pytest.mark.parametrize("policy", [{}, {"hold_labels": "human-merge"}, {"hold_labels": [""]},
+                                    {"hold_labels": [7]}, ["human-merge"],
+                                    {"hold_labels": ["x"] * (worker.MAX_HOLD_LABELS + 1)}])
+def test_malformed_policy_fails_closed(monkeypatch, policy):
+    fake = FakeGitHub([HEAD, HEAD], policy=policy)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse with an unreadable hold policy"))
+    monkeypatch.setattr(worker, "_api", fake)
+    with pytest.raises(ValueError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+BASE_POLICY = {**HOLD_POLICY, "allowed_bases": ["main"]}
+
+
+def test_base_branch_outside_the_policy_is_refused_before_the_diff(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["release"])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("out-of-policy base sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+def test_same_commit_retarget_during_the_review_publishes_nothing(monkeypatch):
+    # The base commit is unchanged, so only the branch name shows the retarget.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["main", "release"])
+    assert _review_with(monkeypatch, fake) == 0
+    assert not _posts(fake)
+
+
+@pytest.mark.parametrize("policy", [HOLD_POLICY, None])
+def test_no_allowed_bases_leaves_the_base_unrestricted(monkeypatch, policy):
+    fake = FakeGitHub([HEAD, HEAD], policy=policy, base_refs=["release"])
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_caller_scope_reviews_a_base_outside_the_hosted_allow_list(monkeypatch):
+    # An inline Codex review admits stacked PRs itself; Muse must cover the same bases.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["feat/train"], bases=[BASE])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
+    assert worker.review(args, REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_caller_scope_still_obeys_hold_labels(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["feat/train"],
+                      labels=[["human-merge"]], bases=[BASE])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("held PR sent to Muse"))
+    monkeypatch.setattr(worker, "_api", fake)
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
+    assert worker.review(args, REPO, 5, HEAD, "t", "k", "m", base=BASE) == 0
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+def test_caller_scope_without_an_admitted_base_is_rejected(monkeypatch):
+    # caller scope trusts the caller's admission; without an admitted base a
+    # retarget could otherwise swap the reviewed comparison.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["feat/train"])
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse without an admitted base"))
+    monkeypatch.setattr(worker, "_api", fake)
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_CALLER)
+    with pytest.raises(ValueError):
+        worker.review(args, REPO, 5, HEAD, "t", "k", "m")
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+def test_policy_scope_does_not_require_an_admitted_base(monkeypatch):
+    # The default policy scope still works when the caller did not hand off a base.
+    fake = FakeGitHub([HEAD, HEAD], policy=BASE_POLICY, base_refs=["main"])
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: json.dumps(CLEAN))
+    args = SimpleNamespace(timeout=5, base_scope=worker.BASE_SCOPE_POLICY)
+    assert worker.review(args, REPO, 5, HEAD, "t", "k", "m") == 0
+    assert len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("argv, scope", [([], "policy"), (["--base-scope", "caller"], "caller")])
+def test_base_scope_defaults_to_the_policy(monkeypatch, argv, scope):
+    seen = {}
+    monkeypatch.setattr(worker, "run", lambda args: seen.setdefault("scope", args.base_scope) and 0)
+    worker.main(["fallback", "--pr", "5", "--head", HEAD, *argv])
+    assert seen["scope"] == scope
+
+
+def test_unknown_base_scope_is_rejected():
+    with pytest.raises(SystemExit):
+        worker.main(["fallback", "--pr", "5", "--head", HEAD, "--base-scope", "any"])
+
+
+def test_allowed_base_is_reviewed(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": ["main", "master"]})
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("bases", [[], "main", [""], [7], ["main", None]])
+def test_malformed_allowed_bases_fail_closed(monkeypatch, bases):
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": bases})
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("ran Muse with an unreadable base policy"))
+    monkeypatch.setattr(worker, "_api", fake)
+    with pytest.raises(ValueError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+def test_long_allowed_bases_list_is_accepted_as_the_codex_lane_does(monkeypatch):
+    bases = [f"release/{n}" for n in range(40)] + ["main"]
+    fake = FakeGitHub([HEAD, HEAD], policy={**HOLD_POLICY, "allowed_bases": bases})
+    assert _review_with(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1
+
+
+def test_unreadable_policy_fails_closed(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], policy=urllib.error.HTTPError("p", 403, "Forbidden", None, None))
+    monkeypatch.setattr(worker, "_api", fake)
+    with pytest.raises(urllib.error.HTTPError):
+        worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m")
     assert not _posts(fake)
 
 
@@ -490,7 +773,6 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert "fallback" not in outputs
     assert outputs["selected"]["value"] == "${{ jobs.decide.outputs.selected }}"
     assert outputs["reviewed"]["value"] == "${{ jobs.review.outputs.reviewed }}"
-    assert review["outputs"]["reviewed"] == "${{ steps.review.outputs.reviewed }}"
     pack, install, run = review["steps"]
     assert run["id"] == "review"
     assert pack["with"]["ref"] == "${{ needs.decide.outputs.pack_ref }}"
@@ -501,7 +783,12 @@ def test_reusable_fallback_decides_without_credentials_then_reviews_from_the_pin
     assert run["env"]["MUSE_KEY_DOPPLER_TOKEN"] == "${{ secrets.MUSE_KEY_DOPPLER_TOKEN }}"
     assert run["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
     assert run["env"]["BASE_SHA"] == "${{ inputs.base_sha }}"
-    assert run["run"].endswith('fallback --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA"')
+    # The hosted worker's base allow-list applies unless the caller admits the base itself.
+    assert call["inputs"]["base_scope"]["default"] == "policy"
+    assert run["env"]["BASE_SCOPE"] == "${{ inputs.base_scope }}"
+    assert '--base-scope "$BASE_SCOPE"' in run["run"]
+    assert run["run"].endswith(
+        'fallback --pr "$PR_NUMBER" --head "$HEAD_SHA" --base "$BASE_SHA" --base-scope "$BASE_SCOPE"')
     assert "secrets." not in str(pack) + str(install)
 
 
@@ -570,6 +857,23 @@ def test_codex_unavailable_uses_only_the_final_line(tmp_path):
     # Trailing blank lines and colour codes do not move the terminal line.
     text = "ERROR: transient stream error\n\x1b[31mERROR: You've hit your usage limit\x1b[0m\n\n  \n"
     assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == "quota"
+
+
+@pytest.mark.parametrize("text,expected", [
+    # The CLI's usage footer after its error does not hide the error.
+    ("reviewing\nERROR: You've hit your usage limit\ntokens used\n12,345\n", "quota"),
+    ("ERROR: You've hit your usage limit\n\x1b[2mtokens used\x1b[0m\n987\n\n", "quota"),
+    ("ERROR: Authentication failed; sign in again\ntokens used: 4,021\n", "auth"),
+    # A footer without its count is not the CLI's footer.
+    ("ERROR: You've hit your usage limit\ntokens used\n", ""),
+    # Only the exact footer is removed: anything after it, or a crash before it, is a Codex failure.
+    ("ERROR: You've hit your usage limit\ntokens used\n12,345\nsegfault\n", ""),
+    ("ERROR: thread panicked\ntokens used\n12,345\n", ""),
+    ("ERROR: You've hit your usage limit\ntokens used by tests\n", ""),
+    ("ERROR: You've hit your usage limit\n12,345\n", ""),
+])
+def test_codex_unavailable_looks_past_the_usage_footer(tmp_path, text, expected):
+    assert worker.codex_unavailable("1", _codex_output(tmp_path, text)) == expected
 
 
 def test_codex_unavailable_without_output_is_not_unavailability(tmp_path):
@@ -838,3 +1142,48 @@ def test_api_url_pins_the_github_host():
                 "/x\\y", "/x\r\nHost: evil", "file:///etc/passwd", ""):
         with pytest.raises(ValueError):
             worker._api_url(bad)
+
+
+@pytest.mark.parametrize("admitted,recorded", [(BASE, OLD), (OLD, BASE), ("", OLD)])
+def test_second_caller_reuses_unchanged_diff_after_base_push(monkeypatch, tmp_path, admitted, recorded):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    _, body = worker.render(CLEAN, HEAD, "m", recorded)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    fake = FakeGitHub([HEAD], [review], base_status="ahead")
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: pytest.fail("paid run repeated"))
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "m", base=admitted) == 0
+    assert last() == "reviewed=true"
+    assert not _diff_paths(fake) and not _posts(fake)
+
+
+@pytest.mark.parametrize("old_merge_base", ["", "a" * 40, "bad"])
+def test_changed_or_unreadable_comparison_is_reviewed_again(monkeypatch, old_merge_base):
+    _, body = worker.render(CLEAN, HEAD, "m", OLD)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    fake = FakeGitHub([HEAD, HEAD], [review], base_status="ahead", merge_bases={OLD: old_merge_base})
+    run_review(monkeypatch, fake)
+    assert len(_posts(fake)) == 1
+
+
+def test_advisory_failure_does_not_run_after_failed_install_or_claim_coverage():
+    job = workflow(REUSABLE)["jobs"]["review"]
+    _, install, run = job["steps"]
+    assert install["continue-on-error"] is True and run["continue-on-error"] is True
+    assert run["if"] == f"steps.{install['id']}.outcome == 'success'"
+    assert job["outputs"]["reviewed"] == (
+        "${{ steps.review.outcome == 'success' && steps.review.outputs.reviewed == 'true' && 'true' || 'false' }}")
+
+
+def test_cleanup_failure_warns_without_losing_published_coverage(monkeypatch, tmp_path, capsys):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    fake = FakeGitHub([HEAD, HEAD], [_stale_veto()])
+
+    def unavailable(*args):
+        raise OSError("private API diagnostic")
+
+    monkeypatch.setattr(worker, "_retire_stale", unavailable)
+    assert run_review(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1 and last() == "reviewed=true"
+    output = capsys.readouterr().out
+    assert "::warning::" in output and "private API diagnostic" not in output

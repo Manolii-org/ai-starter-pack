@@ -37,8 +37,27 @@ Codex review.
    The Muse key is only in that job, never next to the Codex credentials.
 5. The fallback re-reads the PR and proceeds only while it is an open,
    non-draft, same-repository PR whose live head is still the handed-off head
-   and that does not carry `skip-ai-review` (re-read live, so a label added
-   after admission still stops the diff leaving GitHub). When the caller handed
+   and that carries no hold label (re-read live, so a label added after
+   admission still stops the diff leaving GitHub). The hold labels are
+   `skip-ai-review` plus the `hold_labels` of the repository's
+   `.github/codex-automation.json` on its default branch (for example
+   `human-merge`, `security-remediation`), the same holds the Codex lane obeys.
+   With no policy file only `skip-ai-review` holds; a policy the worker cannot
+   read, or whose `hold_labels` is not a short list of label names, stops the
+   run before the diff is fetched. When that policy sets `allowed_bases`, the
+   PR's live base branch must be one of them, so a retarget to another branch
+   at the same commit is skipped too; a malformed `allowed_bases` stops the
+   run, and a policy without it leaves the base unrestricted. Muse always reads
+   the standard `.github/codex-automation.json`: a repository whose hosted Codex
+   worker uses another `policy_path` must keep the holds and bases it wants Muse
+   to obey in the standard file too. `allowed_bases` is the hosted worker's
+   admission list, so a caller that admits PRs itself, such as an inline Codex
+   review that also covers stacked PRs, passes `base_scope: caller`: Muse then
+   trusts that caller's base admission and skips the policy's `allowed_bases`
+   check (hold labels, the live head, and the admitted base commit are still
+   checked, and `caller` requires a non-empty `base_sha` so the comparison
+   the diff is fetched against is the one the caller admitted — a retarget
+   to another branch at the same commit still passes). When the caller handed
    off the base commit Codex admitted (`base_sha`), the PR's live base must
    still be that commit: a PR retargeted since admission is skipped, not
    reviewed against the old comparison.
@@ -46,8 +65,8 @@ Codex review.
    one a maintainer has dismissed. Each review records the exact
    `base...head` it covered on a line the worker renders
    (`<!-- muse-pr-review-comparison BASE...HEAD -->`), and only a review with
-   that record for this comparison counts; a review of the same head against
-   another base does not. That check only sees published reviews: if Muse runs
+   one such record counts. A newer base tip also qualifies if GitHub confirms
+   a forward move and an unchanged merge base with the head. That check only sees published reviews: if Muse runs
    but publishing fails, a retry runs (and pays for) the model again. It also
    skips a diff over 400 KB.
 7. It reads the diff through the API, from the `base...head` comparison of the
@@ -64,7 +83,7 @@ Codex review.
 8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
 9. Before publishing, the fallback re-checks the live PR the same way: head,
-   opt-out label and admitted base. Any change publishes nothing.
+   hold labels, allowed base branch and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
     - `COMMENT` when clean;
     - `REQUEST_CHANGES` when blocking.
@@ -136,7 +155,9 @@ Codex job:
 - **Decide.** A credential-free job reads only the last 16 KB of the caller's
   already-redacted Codex output (`muse_review_worker.py classify`), and of that
   only the CLI's own terminal error diagnostic (an `ERROR:` line that is the
-  last non-empty line). Review text that discusses authentication or quotas
+  last non-empty line, after removing the CLI's own `tokens used` usage footer,
+  which it prints after the error when the turn had already reported usage).
+  Review text that discusses authentication or quotas
   never counts, nor does an `ERROR:`-looking line followed by any other output.
   Muse stands in only for the Codex CLI's own error exit (code 1, which writes
   the CLI's `Error:` diagnostic last) whose error names a usage, plan or rate
@@ -149,6 +170,17 @@ Codex job:
   their output can end in the model's own review text.
 - **Review.** The same review as the worker's: pinned installer before any
   credential, one formal head-bound review, counted by `muse_review_leg.py`.
+  Before publishing, the worker screens the rendered review and withholds it
+  entirely if it may still carry the Muse key: a 40-character fragment of the
+  key or of one of its encodings (base64, hex, reversed, ROT13) after
+  punctuation and whitespace are removed, or any unbroken 300-character token.
+  A withheld review leaves the head without Muse coverage; nothing is posted.
+- **Base moves.** A push to the base branch after admission does not cost the
+  review: when GitHub reports the live base tip strictly ahead of the admitted
+  base commit and the head's merge base is unchanged (so the PR's diff is the
+  same), the worker continues and records the admitted comparison. A base that
+  absorbed commits the PR carried, a rewritten base, or a failed read stops
+  the run.
 - **Key.** Pass `MUSE_CODE_SUBSCRIPTION_KEY` as a secret, or a read-only
   Doppler service token with `key_doppler_project`/`key_doppler_config`. The
   worker reads that one secret from the fixed Doppler API host, refuses
@@ -199,12 +231,16 @@ same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
   moved head) or a failure leaves it `'false'` or empty. Evidence of review is
   the formal GitHub review itself, which the merge gate reads; never treat
   `selected` as a completed review.
-- **One run per head.** The review job's concurrency group is keyed by
+- **One run per comparison.** The review job's concurrency group is keyed by
   repository, PR and head, shared by every caller. A second caller for the same
-  head waits, then finds the first review and skips. A started run is never
+  head waits, then skips if the first review covers the same diff. A started run is never
   cancelled.
-- **Recovery.** A Muse job that failed or was cancelled after the hand-off is
-  retried with **Re-run failed jobs** on the same run: GitHub keeps the
+- **Recovery.** Install, key and provider failures report `reviewed=false`
+  without failing the advisory caller. The key step skips a failed install.
+  If cleanup of superseded vetoes fails after publication, the job warns
+  and retains `reviewed=true`. Check the outstanding reviews.
+  To retry, re-run the Muse job itself. A cancelled job after hand-off can be
+  retried on the same run. GitHub keeps the
   successful Codex job's outputs, so the hand-off is reused without reopening
   Codex. A run interrupted before it emitted the hand-off leaves that head with
   no Muse review; the Codex claim still fences it, so the next pushed head is
@@ -267,11 +303,15 @@ JSON on stdin and prints one verdict:
 - `block`: a trusted Muse review on the head requests changes or publishes a
   blocking verdict, whatever base it covered;
 - `satisfy`: a trusted, well-formed clean review on the head and, when
-  `--base-sha` is given, one that records exactly that `base...head`
+  `--base-sha` is given, one that covers the live `base...head`
   comparison (`<!-- muse-pr-review-comparison BASE...HEAD -->`);
 - `none`: anything else, including malformed input.
 
-Pass the PR's current base commit as `--base-sha` so a PR retargeted after its
+Pass the PR's current base commit as `--base-sha`. The exact recorded tip
+needs no network read. For a different tip, the CLI uses `--repo owner/name`
+(default `GITHUB_REPOSITORY`) and `GH_CI_READ_TOKEN` or `GH_TOKEN` to check
+the same forward move and unchanged merge base as the worker. Without that
+proof it rejects the old comparison. This ensures a PR retargeted after its
 Muse review is not satisfied by a review of the old base. Reviews published
 before the comparison record existed do not satisfy a base-bound consumer (fail
 closed). Without `--base-sha` the leg is head-bound, as before.

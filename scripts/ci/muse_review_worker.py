@@ -14,7 +14,8 @@ same-repository and non-draft checks and `skip-ai-review` opt-out. It:
 
 1. re-reads the PR and proceeds only while it is an open, non-draft,
    same-repository PR whose live head is still the handed-off head, that does
-   not carry `skip-ai-review`, and (for a hand-off with an admitted base) whose
+   not carry `skip-ai-review` or any `hold_labels` entry of the repository's
+   default-branch `.github/codex-automation.json`, and (for a hand-off with an admitted base) whose
    live base is still that base; the same check runs again before publishing;
 2. skips a comparison that already has a trusted Muse review (one paid run per
    base...head; the review records the comparison it covered);
@@ -36,6 +37,8 @@ publication line or the clean phrase that `muse_review_leg.py` trusts.
 from __future__ import annotations
 
 import argparse
+import base64
+import functools
 import hashlib
 import importlib.util
 import json
@@ -82,12 +85,20 @@ CODEX_AUTH = re.compile(
     re.IGNORECASE)
 # The PR opt-out from AI review; re-read live before any diff leaves GitHub.
 REVIEW_OPT_OUT = "skip-ai-review"
+# The repository's Codex automation policy on its default branch. Its
+# `hold_labels` (for example `human-merge`, `security-remediation`) hold Muse
+# exactly as they hold the Codex lane it stands in for.
+POLICY_PATH = ".github/codex-automation.json"
+MAX_HOLD_LABELS = 32
 # The comparison record is defined once, in the leg that reads it.
 comparison_line = leg.comparison_line
 # The Codex CLI's own error diagnostic: `ERROR: ...`, `error: ...` or
 # `Error: ...`, optionally after a `[timestamp]`. Review text never counts.
 CODEX_ERROR_LINE = re.compile(r"^(?:\[[^\]\n]{1,64}\]\s*)?(?:ERROR|[Ee]rror)\s*:\s*(.+)$")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# The CLI's usage footer: `tokens used` then its count, on the next line or the same one.
+TOKEN_COUNT = re.compile(r"[0-9][0-9,]{0,19}")
+USAGE_FOOTER = re.compile(r"tokens used\s*:?\s*[0-9][0-9,]{0,19}", re.IGNORECASE)
 CODEX_ERROR_EXIT = "1"
 SCHEMA = {
     "type": "object",
@@ -214,15 +225,103 @@ def comparison_moved(pr: dict, admitted: str) -> bool:
     return bool(admitted) and (pr.get("base") or {}).get("sha") != admitted
 
 
+def _base_left_comparison(pr: dict, admitted: str, advanced) -> bool:
+    """True when the base moved other than forward from the admitted commit."""
+    if not comparison_moved(pr, admitted):
+        return False
+    return advanced is None or not advanced(admitted, (pr.get("base") or {}).get("sha"))
+
+
+def _compare(repo: str, token: str, older: str, newer: str):
+    """GitHub's compare of two commits (one commit page), or None on any read error."""
+    try:
+        answer = _api("GET", f"/repos/{repo}/compare/{older}...{newer}?per_page=1", token)
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
+def base_advanced(repo: str, token: str, admitted: str, live, head: str) -> bool:
+    """Use the same comparison proof for in-flight and published reviews."""
+    return leg.base_advanced(admitted, live, head, functools.partial(_compare, repo, token))
+
+
+def hold_labels(policy) -> frozenset[str]:
+    """The labels that hold Muse: the AI-review opt-out plus the policy's `hold_labels`.
+
+    No policy file means the opt-out alone. A policy whose `hold_labels` is not
+    a short list of label names is refused, never read as "no holds".
+    """
+    if policy is None:
+        return frozenset({REVIEW_OPT_OUT})
+    held = policy.get("hold_labels") if isinstance(policy, dict) else None
+    if (not isinstance(held, list) or len(held) > MAX_HOLD_LABELS
+            or not all(isinstance(name, str) and name.strip() for name in held)):
+        raise ValueError(f"{POLICY_PATH} hold_labels must be a list of at most {MAX_HOLD_LABELS} label names")
+    return frozenset({REVIEW_OPT_OUT, *(name.casefold() for name in held)})
+
+
+BASE_SCOPE_POLICY, BASE_SCOPE_CALLER = "policy", "caller"
+
+
+def allowed_bases(policy) -> frozenset[str] | None:
+    """The base branches the Codex lane may review, or None when the policy sets none.
+
+    No policy file, or a policy without `allowed_bases`, leaves the base
+    unrestricted (the hold labels still apply). An `allowed_bases` that is not
+    a non-empty list of branch names is refused, never read as "any base".
+    """
+    if not isinstance(policy, dict) or "allowed_bases" not in policy:
+        return None
+    bases = policy["allowed_bases"]
+    # The shape the Codex lane accepts, so Muse never refuses a policy Codex admitted under.
+    if (not isinstance(bases, list) or not bases
+            or not all(isinstance(name, str) and name.strip() for name in bases)):
+        raise ValueError(f"{POLICY_PATH} allowed_bases must be a non-empty list of branch names")
+    return frozenset(bases)
+
+
+def repository_policy(repo: str, token: str):
+    """The repository's review policy on its default branch (never the PR's copy), or None."""
+    try:
+        return _api("GET", f"/repos/{repo}/contents/{POLICY_PATH}", token,
+                    accept="application/vnd.github.raw+json")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return None
+
+
+def repository_holds(repo: str, token: str) -> frozenset[str]:
+    """Hold labels from the repository's policy on its default branch (never the PR's copy)."""
+    return hold_labels(repository_policy(repo, token))
+
+
+def held_by(pr: dict, holds: frozenset[str] = frozenset({REVIEW_OPT_OUT})) -> str:
+    """The first hold label the live PR carries, or '' when none.
+
+    GitHub label names are case-insensitive, so both sides are case-folded
+    (as the Codex lane does); the label is reported as the PR spells it.
+    """
+    folded = {hold.casefold() for hold in holds}
+    for label in pr.get("labels") or []:
+        name = label.get("name") if isinstance(label, dict) else None
+        if isinstance(name, str) and name.casefold() in folded:
+            return name
+    return ""
+
+
 def opted_out(pr: dict) -> bool:
     """True when the live PR carries the AI-review opt-out label."""
-    return any(isinstance(label, dict) and label.get("name") == REVIEW_OPT_OUT
-               for label in pr.get("labels") or [])
+    return held_by(pr).casefold() == REVIEW_OPT_OUT
 
 
-def already_reviewed(reviews: list, head: str, base: str) -> bool:
-    """A trusted Muse review already covers exactly this base...head comparison."""
-    return any(leg._is_candidate(review, head) and leg.covers(review["body"], base, head) for review in reviews)
+def already_reviewed(reviews: list, head: str, base: str, advanced=None) -> bool:
+    """Prefer an exact match before spending compare requests on older tips."""
+    bodies = [r["body"] for r in reviews if leg._is_candidate(r, head)]
+    if any(leg.covers(body, base, head) for body in bodies):
+        return True
+    return any(leg.covers(body, base, head, advanced) for body in reversed(bodies))
 
 
 def stale_blocking(reviews: list, head: str) -> list[int]:
@@ -273,6 +372,38 @@ def _flat(text: str, limit: int) -> str:
     for raw, safe in (("<!--", "&lt;!--"), ("-->", "--&gt;"), ("```", "'''"), ("@", "@\u200b")):
         text = text.replace(raw, safe)
     return text
+
+
+_ROT13 = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                       "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+CREDENTIAL_CHUNK, CREDENTIAL_STEP, MIN_KEY_SPAN, LONG_TOKEN = 40, 8, 8, 300
+
+
+def credential_exposure(text: str, key: str) -> bool:
+    """True when published text may still carry the Muse key.
+
+    The runtime already replaces the key's exact encodings. This fail-closed
+    screen also catches what survives that: a fragment of the key or of one of
+    its encodings after punctuation and whitespace are stripped (a split or
+    reformatted key), or any unbroken token of 300+ characters.
+    """
+    if re.search(rf"[A-Za-z0-9_+\-.=/]{{{LONG_TOKEN},}}", text):
+        return True
+    if not key:
+        return False
+    normalised = re.sub(r"[^A-Za-z0-9]", "", text)
+    variants = {key, base64.b64encode(key.encode()).decode(), base64.urlsafe_b64encode(key.encode()).decode(),
+                key.encode().hex(), key[::-1], key.translate(_ROT13)}
+    for variant in variants:
+        span = re.sub(r"[^A-Za-z0-9]", "", variant)
+        if len(span) < CREDENTIAL_CHUNK:
+            if len(span) >= MIN_KEY_SPAN and span in normalised:
+                return True
+            continue
+        if any(span[i:i + CREDENTIAL_CHUNK] in normalised
+               for i in range(0, len(span) - CREDENTIAL_CHUNK + 1, CREDENTIAL_STEP)):
+            return True
+    return False
 
 
 def render(result: dict, head: str, model: str, base: str = "") -> tuple[str, str]:
@@ -448,9 +579,23 @@ def _terminal_error(tail: str) -> str:
     never classified: a crash or any other output after it is a Codex failure,
     not unavailability.
     """
-    lines = [line.strip() for line in ANSI.sub("", tail).splitlines() if line.strip()]
+    lines = _without_usage_footer(
+        [line.strip() for line in ANSI.sub("", tail).splitlines() if line.strip()])
     match = CODEX_ERROR_LINE.match(lines[-1]) if lines else None
     return match.group(1) if match else ""
+
+
+def _without_usage_footer(lines: list[str]) -> list[str]:
+    """The output lines without the CLI's trailing usage footer, if it has one.
+
+    The CLI appends `tokens used` and a count after its error when the turn had
+    already reported usage; only that exact footer is removed, nothing else.
+    """
+    if len(lines) >= 2 and lines[-2].casefold() == "tokens used" and TOKEN_COUNT.fullmatch(lines[-1]):
+        return lines[:-2]
+    if lines and USAGE_FOOTER.fullmatch(lines[-1]):
+        return lines[:-1]
+    return lines
 
 
 def _step_output(**values: str) -> None:
@@ -501,6 +646,16 @@ def admitted_base(value: str) -> str:
     return value
 
 
+def _record_coverage(repo: str, number: int, head: str, token: str) -> None:
+    """Cleanup has no bearing on whether the current comparison was reviewed."""
+    _step_output(reviewed="true")
+    try:
+        _retire_stale(repo, number, head, token)
+    except (OSError, ValueError, RuntimeError, KeyError):
+        print("::warning::Muse reviewed this comparison but could not retire stale vetoes. "
+              "Check outstanding reviews and retry the Muse job.")
+
+
 def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
     """Dismiss this worker's request-changes reviews on superseded heads.
 
@@ -518,27 +673,55 @@ def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
              {"message": "Superseded: Muse reviewed the new head separately.", "event": "DISMISS"})
 
 
-def _live_refusal(pr: dict, repo: str, head: str, admitted: str) -> str:
-    """Why the live PR no longer admits this Muse review, or '' when it still does."""
+def _live_refusal(pr: dict, repo: str, head: str, admitted: str,
+                  holds: frozenset[str] = frozenset({REVIEW_OPT_OUT}),
+                  bases: frozenset[str] | None = None, advanced=None) -> str:
+    """Why the live PR no longer admits this Muse review, or '' when it still does.
+
+    `advanced(admitted, live_base)` reports a forward move of the base branch,
+    which keeps the admitted comparison; without it any base move refuses.
+    """
     if live_head(pr, repo) != head:
         return "the PR is closed, a draft, from a fork, or has a newer head"
-    if opted_out(pr):
-        return f"the PR carries `{REVIEW_OPT_OUT}`"
-    if comparison_moved(pr, admitted):
+    if (label := held_by(pr, holds)):
+        return f"the PR carries the hold label `{label}`"
+    # The base commit alone cannot show a retarget to another branch at the
+    # same commit, so the live base branch is checked against the policy too.
+    if bases is not None and (pr.get("base") or {}).get("ref") not in bases:
+        return "the PR's base branch is outside the repository's allowed bases"
+    if _base_left_comparison(pr, admitted, advanced):
         return "the PR's base moved since Codex admitted this comparison"
     return ""
 
 
 def review(args, repo: str, number: int, head: str, token: str, key: str, model: str, base: str = "") -> int:
+    policy = repository_policy(repo, token)
+    # allowed_bases is the hosted Codex worker's admission list. A caller that
+    # admits PRs itself (an inline Codex review) passes base_scope=caller, so
+    # Muse trusts that caller's admission; holds still apply. Without an
+    # admitted base commit, a retarget after the caller's admission would
+    # receive a Muse review against a different head-base comparison, so
+    # caller scope demands one.
+    scope = getattr(args, "base_scope", BASE_SCOPE_POLICY)
+    if scope == BASE_SCOPE_CALLER and not base:
+        raise ValueError("--base-scope caller requires an admitted --base commit")
+    holds = hold_labels(policy)
+    bases = allowed_bases(policy) if scope == BASE_SCOPE_POLICY else None
     pr = _api("GET", f"/repos/{repo}/pulls/{number}", token)
-    if (skip := _live_refusal(pr, repo, head, base)):
+
+    @functools.lru_cache(maxsize=32)
+    def forward(admitted, live):
+        return base_advanced(repo, token, admitted, live, head)
+
+    if (skip := _live_refusal(pr, repo, head, base, holds, bases, forward)):
         print(f"Skipped: {skip}.")
         return 0
     compared = comparison_base(pr, base)
-    if already_reviewed(_reviews(repo, number, token), head, compared):
+    # The live check above proved the admitted and live diffs equivalent.
+    # Use the live tip here even if the older caller acquired the lock last.
+    if already_reviewed(_reviews(repo, number, token), head, comparison_base(pr), forward):
         print("Skipped: Muse already reviewed this comparison.")
-        _step_output(reviewed="true")
-        _retire_stale(repo, number, head, token)
+        _record_coverage(repo, number, head, token)
         return 0
     # Always the recorded base commit, never the moving branch name, so the diff
     # Muse reviews is exactly the comparison its review will record.
@@ -549,14 +732,18 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     runtime = _muse_runtime()
     result = parse_result(_run_muse(runtime, prompt(diff.decode("utf-8", "replace")), model, key, args.timeout))
     event, body = render(result, head, model, compared)
-    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token), repo, head, base)):
+    if credential_exposure(body, key):
+        # Fail closed: publish nothing, so this head stays without Muse coverage.
+        print("::warning::Muse review withheld: its text may contain credential material.")
+        return 0
+    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token),
+                              repo, head, base, holds, bases, forward)):
         print(f"Skipped publish: {skip}.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
          {"commit_id": head, "event": event, "body": body})
-    _step_output(reviewed="true")
     print(f"Published Muse {verdict(result)} review on {head[:12]} ({event}).")
-    _retire_stale(repo, number, head, token)
+    _record_coverage(repo, number, head, token)
     return 0
 
 
@@ -567,6 +754,9 @@ def main(argv=None) -> int:
     fallback.add_argument("--pr", required=True, help="PR number handed off by the Codex review")
     fallback.add_argument("--head", required=True, help="head commit handed off by the Codex review")
     fallback.add_argument("--base", default="", help="base commit the Codex review admitted (optional)")
+    fallback.add_argument("--base-scope", dest="base_scope", default=BASE_SCOPE_POLICY,
+                          choices=(BASE_SCOPE_POLICY, BASE_SCOPE_CALLER),
+                          help="'policy' enforces the policy's allowed_bases; 'caller' when the caller admitted the base")
     fallback.add_argument("--timeout", type=int, default=900)
     decide = commands.add_parser("classify", help="decide whether Muse stands in for a Codex run")
     decide.add_argument("--handoff", default="", help="'true' when the trusted Codex worker already decided")
