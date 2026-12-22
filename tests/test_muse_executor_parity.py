@@ -93,3 +93,55 @@ def test_a_parser_that_reads_a_stream_differently_is_a_mismatch(tmp_path):
     code, out, _ = parity("--master-root", str(root))
     assert code == 1
     assert any("terminal_mismatch.jsonl" in item for item in json.loads(out)["mismatches"])
+
+
+def adapter_root(tmp_path, *, drift=""):
+    """A thin adapter imports no parser helpers and uses its vendored executor."""
+    root = stand_in(tmp_path)
+    worker = root / WORKER
+    executor = worker.parent / "vendor/muse/bin/muse-subscription.py"
+    executor.parent.mkdir(parents=True)
+    executor.write_text((ROOT / "scripts/muse-subscription.py").read_text() + "\n" + drift)
+    worker.write_text(textwrap.dedent("""
+        from pathlib import Path
+        from autonomy_managed_cli_providers import load_registry
+
+        EXECUTOR = Path(__file__).resolve().parent / 'vendor/muse/bin/muse-subscription.py'
+        STANDARD_MODEL, DEFAULT_REASONING_EFFORT = "muse-spark-1.3", "high"
+        SUBSCRIPTION_MODELS = (STANDARD_MODEL, "muse-test-a-1.0", "muse-test-b-1.0")
+
+        def tier_profiles():
+            return {**load_registry()["providers"]["muse_code"], "allowed_models": list(SUBSCRIPTION_MODELS)}
+
+        def managed_model_profile(tier, packet):
+            row = tier_profiles()["profiles_by_tier"][tier]
+            return row["model"], row["reasoning_effort"]
+    """))
+    return root
+
+
+def test_thin_adapter_uses_the_pinned_executor_and_real_profile_export(tmp_path):
+    code, out, err = parity("--master-root", str(adapter_root(tmp_path)), "--require-master")
+    assert code == 0, out + err
+    assert json.loads(out)["checked"]["tiers"]["heavy"] == ["muse-test-b-1.0", "high"]
+
+
+def test_vendored_parser_drift_is_a_mismatch(tmp_path):
+    root = adapter_root(tmp_path, drift="def quota_exhausted(stderr): return False")
+    code, out, _ = parity("--master-root", str(root))
+    assert code == 1
+    assert any(item.startswith("quota:") for item in json.loads(out)["mismatches"])
+
+
+def test_vendored_tier_selection_drift_is_a_mismatch(tmp_path):
+    root = adapter_root(tmp_path, drift="def select_profile(profiles, tier): return MODEL, DEFAULT_EFFORT")
+    code, out, _ = parity("--master-root", str(root))
+    assert code == 1
+    assert any("heavy" in item for item in json.loads(out)["mismatches"])
+
+
+def test_different_record_limits_fail_even_if_both_oversized_streams_are_rejected(tmp_path):
+    root = adapter_root(tmp_path, drift="MAX_EVENT_RECORD_BYTES += 1")
+    code, out, _ = parity("--master-root", str(root))
+    assert code == 1
+    assert any(item.startswith("oversize limit:") for item in json.loads(out)["mismatches"])
