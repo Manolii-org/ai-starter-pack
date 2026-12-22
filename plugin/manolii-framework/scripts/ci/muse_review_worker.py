@@ -646,6 +646,16 @@ def admitted_base(value: str) -> str:
     return value
 
 
+def _record_coverage(repo: str, number: int, head: str, token: str) -> None:
+    """Cleanup has no bearing on whether the current comparison was reviewed."""
+    _step_output(reviewed="true")
+    try:
+        _retire_stale(repo, number, head, token)
+    except (OSError, ValueError, RuntimeError, KeyError):
+        print("::warning::Muse reviewed this comparison but could not retire stale vetoes. "
+              "Check outstanding reviews and retry the Muse job.")
+
+
 def _retire_stale(repo: str, number: int, head: str, token: str) -> None:
     """Dismiss this worker's request-changes reviews on superseded heads.
 
@@ -711,8 +721,7 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     # Use the live tip here even if the older caller acquired the lock last.
     if already_reviewed(_reviews(repo, number, token), head, comparison_base(pr), forward):
         print("Skipped: Muse already reviewed this comparison.")
-        _step_output(reviewed="true")
-        _retire_stale(repo, number, head, token)
+        _record_coverage(repo, number, head, token)
         return 0
     # Always the recorded base commit, never the moving branch name, so the diff
     # Muse reviews is exactly the comparison its review will record.
@@ -733,9 +742,8 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
          {"commit_id": head, "event": event, "body": body})
-    _step_output(reviewed="true")
     print(f"Published Muse {verdict(result)} review on {head[:12]} ({event}).")
-    _retire_stale(repo, number, head, token)
+    _record_coverage(repo, number, head, token)
     return 0
 
 

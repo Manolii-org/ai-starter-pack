@@ -4,7 +4,7 @@
 Muse Code is the fallback reviewer of the Codex review function: when the
 default-branch `Codex Trusted Review Worker` finds the Codex subscription low on
 capacity, its Muse fallback job (`scripts/ci/muse_review_worker.py`) posts ONE
-formal PR review per head commit as `github-actions[bot]`:
+formal PR review per comparison as `github-actions[bot]`:
 
   * `event=COMMENT` with a `clean` publication when Muse found nothing blocking;
   * `event=REQUEST_CHANGES` with a `blocking` publication otherwise.
@@ -35,8 +35,9 @@ Each review also records the comparison it covered:
   <!-- muse-pr-review-comparison <base sha>...<head sha> -->
 
 A consumer that passes the PR's current base commit (`--base-sha`) accepts a
-clean review only when it records that exact comparison, so a PR retargeted
-after the review is not satisfied by a review of the old base. A veto blocks
+clean review only for the recorded comparison. With repository access, a
+forward base move also counts if GitHub proves the same merge base with
+the head. Legacy reviews without that record cannot grant approval. A veto blocks
 whatever base it covered. Without `--base-sha` the leg is head-bound, as before.
 
 Reads the PR reviews JSON array (`GET /pulls/{n}/reviews`) on stdin and prints
@@ -45,9 +46,13 @@ exactly one verdict. Malformed input -> `none`. Exit 0 always.
 from __future__ import annotations
 
 import argparse
+import functools
+import http.client
 import json
+import os
 import re
 import sys
+import time
 
 MARKER = "<!-- muse-pr-review:v1 -->"
 PUBLICATION_PREFIX = "<!-- muse-pr-review-publication-v1 "
@@ -174,45 +179,82 @@ def _blocks(review: dict) -> bool:
     return review.get("state") == "CHANGES_REQUESTED" or bool(data and data["verdict"] == "blocking")
 
 
-def _clean(review: dict, head_sha: str, base_sha: str) -> bool:
+def _clean(review: dict, head_sha: str) -> bool:
     data = publication(review["body"])
     return bool(review.get("state") in ("COMMENTED", "APPROVED") and data and data["head"] == head_sha
-                and data["verdict"] == "clean" and _has_clean_line(review["body"])
-                and (not base_sha or covers(review["body"], base_sha, head_sha)))
+                and data["verdict"] == "clean" and _has_clean_line(review["body"]))
 
 
 def _is_sha(value) -> bool:
     return isinstance(value, str) and bool(_SHA.fullmatch(value))
 
 
-def _valid_request(reviews, head_sha, base_sha) -> bool:
-    """A reviews list, a head commit, and either no base or a base commit."""
-    return isinstance(reviews, list) and _is_sha(head_sha) and (base_sha == "" or _is_sha(base_sha))
+def comparison_lookup(repo: str, token: str):
+    """Bound compare requests for older tips. Never follow credential redirects."""
+    deadline = time.monotonic() + 12
+
+    @functools.lru_cache(maxsize=32)
+    def compare(older, newer):
+        remaining = deadline - time.monotonic()
+        if not token or remaining <= 0 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            return None
+        connection = http.client.HTTPSConnection("api.github.com", timeout=min(remaining, 4))
+        try:
+            connection.request("GET", f"/repos/{repo}/compare/{older}...{newer}?per_page=1",
+                               headers={"Authorization": f"Bearer {token}", "User-Agent": "muse-review-leg"})
+            response = connection.getresponse()
+            return json.load(response) if response.status == 200 else None
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            return None
+        finally:
+            connection.close()
+
+    return compare
 
 
-def muse_verdict(reviews, head_sha: str, base_sha: str = "") -> str:
-    """Classify the PR's reviews for one exact head (and, if given, base); see the module docstring."""
-    if not _valid_request(reviews, head_sha, base_sha):
+_UNBOUND = object()  # Distinguish omitted legacy arguments from a missing live SHA.
+
+
+def _covered(clean, head_sha, base_sha, compare) -> bool:
+    if base_sha is _UNBOUND:
+        return bool(clean)
+    if any(covers(r["body"], base_sha, head_sha) for r in clean):
+        return True
+    if not compare:
+        return False
+
+    def advanced(older, newer):
+        return base_advanced(older, newer, head_sha, compare)
+
+    return any(covers(r["body"], base_sha, head_sha, advanced) for r in reversed(clean))
+
+
+def muse_verdict(reviews, head_sha: str, base_sha=_UNBOUND, compare=None) -> str:
+    """Omitting the base retains head-only compatibility. An empty live base fails closed."""
+    if not isinstance(reviews, list) or not _is_sha(head_sha):
         return "none"
     candidates, ambiguous = _candidates(reviews, head_sha)
     if any(_blocks(review) for review in candidates):
-        return "block"  # A veto wins over any clean review, any base, and malformed peers.
-    if ambiguous:
+        return "block"  # A veto wins even if the live base is unreadable.
+    if ambiguous or (base_sha is not _UNBOUND and not _is_sha(base_sha)):
         return "none"
-    return "satisfy" if any(_clean(review, head_sha, base_sha) for review in candidates) else "none"
+    clean = [r for r in candidates if _clean(r, head_sha)]
+    return "satisfy" if _covered(clean, head_sha, base_sha, compare) else "none"
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--head-sha", required=True)
-    parser.add_argument("--base-sha", default="",
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--base-sha", default=_UNBOUND,
                         help="the PR's current base commit; binds a clean review to that comparison")
     args = parser.parse_args(argv)
     try:
         reviews = json.load(sys.stdin)
     except (ValueError, RecursionError):
         reviews = None
-    print(muse_verdict(reviews, args.head_sha, args.base_sha))
+    token = os.environ.get("GH_CI_READ_TOKEN") or os.environ.get("GH_TOKEN", "")
+    print(muse_verdict(reviews, args.head_sha, args.base_sha, comparison_lookup(args.repo, token)))
     return 0
 
 

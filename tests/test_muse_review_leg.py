@@ -168,3 +168,29 @@ def test_conflicting_comparisons_never_prove_coverage():
     review = published(CLEAN, base=OLD)
     review["body"] += "\n" + leg.comparison_line(BASE, HEAD)
     assert leg.muse_verdict([review], HEAD, BASE) == "none"
+
+
+@pytest.mark.parametrize("after,expected", [(OLD, "satisfy"), (BASE, "none"), ("", "none")])
+def test_cli_agrees_with_reuse_only_for_proven_forward_move(monkeypatch, capsys, after, expected):
+    import io
+    from unittest.mock import Mock
+
+    responses = [{"status": "ahead"}, {"merge_base_commit": {"sha": OLD}},
+                 {"merge_base_commit": {"sha": after}}]
+    connection = Mock()
+
+    def respond():
+        response = io.BytesIO(json.dumps(responses.pop(0)).encode())
+        response.status = 200
+        return response
+
+    connection.getresponse.side_effect = respond
+    monkeypatch.setattr("http.client.HTTPSConnection", lambda *a, **kw: connection)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+    monkeypatch.setenv("GH_TOKEN", "test")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([published(CLEAN, base=OLD)])))
+    assert leg.main(["--head-sha", HEAD, "--base-sha", BASE]) == 0
+    assert capsys.readouterr().out.strip() == expected
+    assert [call.args[1] for call in connection.request.call_args_list] == [
+        f"/repos/example/project/compare/{a}...{b}?per_page=1"
+        for a, b in ((OLD, BASE), (OLD, HEAD), (BASE, HEAD))]

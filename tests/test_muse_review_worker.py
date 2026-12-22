@@ -1173,3 +1173,17 @@ def test_advisory_failure_does_not_run_after_failed_install_or_claim_coverage():
     assert run["if"] == f"steps.{install['id']}.outcome == 'success'"
     assert job["outputs"]["reviewed"] == (
         "${{ steps.review.outcome == 'success' && steps.review.outputs.reviewed == 'true' && 'true' || 'false' }}")
+
+
+def test_cleanup_failure_warns_without_losing_published_coverage(monkeypatch, tmp_path, capsys):
+    last = _reviewed_output(monkeypatch, tmp_path)
+    fake = FakeGitHub([HEAD, HEAD], [_stale_veto()])
+
+    def unavailable(*args):
+        raise OSError("private API diagnostic")
+
+    monkeypatch.setattr(worker, "_retire_stale", unavailable)
+    assert run_review(monkeypatch, fake) == 0
+    assert len(_posts(fake)) == 1 and last() == "reviewed=true"
+    output = capsys.readouterr().out
+    assert "::warning::" in output and "private API diagnostic" not in output

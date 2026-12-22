@@ -237,6 +237,8 @@ same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
   cancelled.
 - **Recovery.** Install, key and provider failures report `reviewed=false`
   without failing the advisory caller. The key step skips a failed install.
+  If cleanup of superseded vetoes fails after publication, the job warns
+  and retains `reviewed=true`. Check the outstanding reviews.
   To retry, re-run the Muse job itself. A cancelled job after hand-off can be
   retried on the same run. GitHub keeps the
   successful Codex job's outputs, so the hand-off is reused without reopening
@@ -301,11 +303,15 @@ JSON on stdin and prints one verdict:
 - `block`: a trusted Muse review on the head requests changes or publishes a
   blocking verdict, whatever base it covered;
 - `satisfy`: a trusted, well-formed clean review on the head and, when
-  `--base-sha` is given, one that records exactly that `base...head`
+  `--base-sha` is given, one that covers the live `base...head`
   comparison (`<!-- muse-pr-review-comparison BASE...HEAD -->`);
 - `none`: anything else, including malformed input.
 
-Pass the PR's current base commit as `--base-sha` so a PR retargeted after its
+Pass the PR's current base commit as `--base-sha`. The exact recorded tip
+needs no network read. For a different tip, the CLI uses `--repo owner/name`
+(default `GITHUB_REPOSITORY`) and `GH_CI_READ_TOKEN` or `GH_TOKEN` to check
+the same forward move and unchanged merge base as the worker. Without that
+proof it rejects the old comparison. This ensures a PR retargeted after its
 Muse review is not satisfied by a review of the old base. Reviews published
 before the comparison record existed do not satisfy a base-bound consumer (fail
 closed). Without `--base-sha` the leg is head-bound, as before.
