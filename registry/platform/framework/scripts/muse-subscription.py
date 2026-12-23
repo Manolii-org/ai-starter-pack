@@ -467,6 +467,10 @@ def build_command(executable: str, model: str, args, prompt_snapshot: Path, work
         command += ["--workspace", str(workdir)]
     elif args.read_only:
         command.extend(["--disable-write", "--disable-shell"])
+    elif getattr(args, "no_shell", False):
+        # Bounded editing (e.g. a repair leg): workspace writes stay inside the
+        # CLI's default sandbox, but no shell tool can run repository code.
+        command.append("--disable-shell")
     return command
 
 
@@ -543,7 +547,7 @@ def reusable_result(output: Path, identity: dict) -> dict | None:
 
 # Optional reuse-identity controls. Absent means the default, so a request and
 # a stored receipt must agree on each of them (both absent, or equal).
-OPTIONAL_IDENTITY_KEYS = ("task_tier", "probe", "output_schema_sha256", "status_contract")
+OPTIONAL_IDENTITY_KEYS = ("task_tier", "probe", "output_schema_sha256", "status_contract", "no_shell")
 
 
 def operation_identity(args, prompt: str, workdir: Path, model: str, schema_text: str | None = None) -> dict:
@@ -559,7 +563,8 @@ def operation_identity(args, prompt: str, workdir: Path, model: str, schema_text
     contract = getattr(args, "status_contract", "pack")
     for name, value in (("task_tier", getattr(args, "task_tier", None)), ("probe", getattr(args, "probe", False)),
                         ("output_schema_sha256", digest(schema_text) if schema_text is not None else None),
-                        ("status_contract", contract if contract != "pack" else None)):
+                        ("status_contract", contract if contract != "pack" else None),
+                        ("no_shell", getattr(args, "no_shell", False))):
         if value:
             identity[name] = value
     return identity
@@ -766,6 +771,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-model-steps", type=int, default=80)
     parser.add_argument("--timeout-seconds", type=int, default=1200)
     parser.add_argument("--read-only", action="store_true", help="Disable shell and write tools for a provider canary.")
+    parser.add_argument("--no-shell", action="store_true",
+                        help="Keep workspace write tools but disable the shell tool (bounded editing).")
     parser.add_argument("--probe", action="store_true",
                         help="Single-turn read-only probe with no tools; verifies the served model. Needs --workdir.")
     parser.add_argument("--output-schema", type=Path, help="Native JSON schema for a --probe.")
@@ -781,6 +788,8 @@ def resolve_selection(parser: argparse.ArgumentParser, args) -> None:
         parser.error("Operation ID and positive step/time limits are required")
     if args.probe and args.workdir is None:
         parser.error("--probe requires an explicit isolated --workdir")
+    if args.no_shell and (args.read_only or args.probe):
+        parser.error("--no-shell is for editing runs; --read-only and --probe already disable shell")
     if args.output_schema is not None and (not args.probe or not args.output_schema.is_file()):
         parser.error("--output-schema requires --probe and an existing schema file")
     args.allowed_models = {MODEL}

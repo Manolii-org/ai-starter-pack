@@ -32,7 +32,12 @@ def test_activation_covers_the_agent_step_and_every_skip_gate() -> None:
     verify = next(s for s in steps if s.get("id") == "verify_exec")
     # `active` must mean the execution file was verified, not merely that the
     # action step exited 0 (Codex review, PR #246).
-    assert verify["if"] == "steps.claude.outcome == 'success'"
+    assert verify["if"].split(" || ") == [
+        "steps.claude.outcome == 'success'",
+        "steps.codex.outputs.state == 'completed'",
+        "steps.muse.outputs.state == 'completed'",
+        "steps.openrouter.outputs.state == 'completed'",
+    ]
     assert "EXECUTION_FILE" in verify["env"]
     assert "steps.verify_exec.outcome == 'success' && 'active'" in expr
     assert "steps.claude.outcome" not in expr

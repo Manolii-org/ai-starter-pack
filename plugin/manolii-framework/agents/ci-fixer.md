@@ -40,6 +40,7 @@ with what was found and what's still needed.
 - `FAILING_CHECK`: name of the failing CI check or job
 - `DIFF_SUMMARY`: output of `git diff main...HEAD` (or relevant diff snippet)
 - `LOG_EXCERPT`: last 100 lines of the failing check's log
+- `RUN_ID`, `RUN_ATTEMPT`, `JOB_ID`: failing workflow attempt and job, when available
 - `EXPECTED_HEAD_SHA`: the PR head SHA the caller fetched from GitHub
   (`mcp__github__pull_request_read method=get` → `head.sha`). Used by Step 0 to
   detect a stale local checkout. **Required** — if absent, return
@@ -60,7 +61,15 @@ with what was found and what's still needed.
 
    Do not investigate against a stale branch — your conclusions will be wrong.
 
-1. **Classify the failure** — is this:
+1. **Verify the failing attempt before classifying it.** Match the run, attempt,
+   job and checked revision. Use the original failing attempt's test report or
+   trace when the log excerpt cannot distinguish a product assertion from an
+   environment failure. Keep earlier assertion failures visible after a retry.
+   If the report is missing, state what the logs establish and leave the
+   remaining result unknown. Recommend a retry only for a recognized transient
+   condition under the workflow's existing retry policy.
+
+   Classify the failure:
    a. Caused by this PR's changes (fix needed in this PR)
    b. Pre-existing / flaky (document, don't block)
    c. Environmental (credentials, infra) — escalate to user
