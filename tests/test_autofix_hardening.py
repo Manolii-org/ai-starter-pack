@@ -600,22 +600,38 @@ def test_reusable_publisher_uses_the_same_target_branch_fallback() -> None:
     assert '--raw-field "head=${WR_OWNER}:${WR_HEAD_BRANCH}"' in run
 
 
-def test_target_branch_fallback_is_query_encoded_and_numeric(tmp_path) -> None:
-    run = _step("reusable", title="Resolve PR number and head ref")["run"]
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+@pytest.mark.parametrize(("count", "expected"), [(0, "<>"), (1, "<123>"), (2, "<>")])
+def test_target_branch_fallback_is_query_encoded_numeric_and_unambiguous(name: str, count: int,
+                                                                        expected: str, tmp_path) -> None:
+    """The fallback must admit exactly one matching same-owner open PR only."""
+    run = _step(name, title="Resolve PR number and head ref")["run"]
     start = run.index('if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]')
     end = run.index('\n  fi', start) + len('\n  fi')
     fragment = run[start:end]
     gh = tmp_path / "gh"
     log = tmp_path / "gh-args"
-    gh.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS_LOG"\nprintf \'123\\n\'\n', encoding="utf-8")
+    gh.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, subprocess, sys\n'
+        'open(os.environ["GH_ARGS_LOG"], "w", encoding="utf-8").write("\\n".join(sys.argv[1:]))\n'
+        'count = int(os.environ["GH_STUB_COUNT"])\n'
+        'items = [{"number": 123 + index} for index in range(count)]\n'
+        'expr = sys.argv[sys.argv.index("--jq") + 1]\n'
+        'result = subprocess.run(["jq", "-r", expr], input=json.dumps(items), text=True, capture_output=True)\n'
+        'sys.stdout.write(result.stdout)\n'
+        'raise SystemExit(result.returncode)\n',
+        encoding="utf-8",
+    )
     gh.chmod(0o755)
     script = (
         'set -euo pipefail\nPR_NUM=""\nWR_HEAD_BRANCH="feature/target-branch"\n'
-        'REPOSITORY="owner/repo"\n' + fragment + '\nprintf \'%s\\n\' "$PR_NUM"\n'
+        'REPOSITORY="owner/repo"\n' + fragment + '\nprintf \'<%s>\\n\' "$PR_NUM"\n'
     )
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_ARGS_LOG": str(log)}
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_ARGS_LOG": str(log),
+           "GH_STUB_COUNT": str(count)}
     result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
-    assert result.stdout.strip().endswith("123")
+    assert result.stdout.strip() == expected
     assert '--raw-field\nhead=owner:feature/target-branch' in log.read_text(encoding="utf-8")
 
 
@@ -632,11 +648,16 @@ def test_reusable_checks_head_repo_identity_on_every_trigger() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(WORKFLOWS))
-@pytest.mark.parametrize(("head_id", "skipped"), [("42", False), ("7", True), ("", True)])
-def test_workflow_run_head_repository_must_be_this_repository(name: str, head_id: str, skipped: bool,
-                                                              tmp_path) -> None:
-    """The triggering run is bound to this repository by ID before any trusted-bot
-    gate; .fork alone misses a PR from the upstream of a forked deployment."""
+@pytest.mark.parametrize(("fork", "head_id", "skipped"), [
+    ("false", "42", False),
+    ("false", "7", True),
+    ("false", "", True),
+    ("true", "42", True),
+])
+def test_workflow_run_head_repository_must_be_this_repository(name: str, fork: str, head_id: str,
+                                                              skipped: bool, tmp_path) -> None:
+    """The triggering run is bound to this repository before any trusted-bot gate;
+    both explicit forks and same-network cross-repo heads fail closed."""
     step = _step(name, title="Resolve PR number and head ref")
     assert step["env"]["WR_HEAD_REPO_ID"] == "${{ github.event.workflow_run.head_repository.id || '' }}"
     assert step["env"]["REPO_ID"] == "${{ github.event.repository.id }}"
@@ -644,7 +665,7 @@ def test_workflow_run_head_repository_must_be_this_repository(name: str, head_id
     cut = run.rindex("\n", 0, run.index('PR_NUM="${WR_PR_NUM}"')) + 1
     script = run[:cut] + "  echo reached\nfi\n"
     out = tmp_path / "out"
-    env = {**os.environ, "EVENT_NAME": "workflow_run", "WR_FORK": "false", "WR_HEAD_REPO_ID": head_id,
+    env = {**os.environ, "EVENT_NAME": "workflow_run", "WR_FORK": fork, "WR_HEAD_REPO_ID": head_id,
            "REPO_ID": "42", "GITHUB_OUTPUT": str(out)}
     result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
     assert ("reached" not in result.stdout) is skipped
