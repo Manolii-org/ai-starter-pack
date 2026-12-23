@@ -150,9 +150,18 @@ def test_reusable_workflow_installs_governed_proxy_by_default(name):
         execution = yaml.safe_load((ROOT / ".github/workflows/pr-autofix-execution-reusable.yml").read_text())
         assert execution[True]["workflow_call"]["inputs"]["provider_mode"]["default"] == "proxy"
         job = execution["jobs"]["reusable_editor"]
-        assert "inputs.litellm_proxy_url" in job["env"]["ANTHROPIC_BASE_URL"]
-        assert "secrets.LITELLM_MASTER_KEY" in job["env"]["ANTHROPIC_API_KEY"]
+        # Legacy credentials belong only to their selected provider and steps.
+        for mode, key in (("proxy", "LITELLM_MASTER_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
+            expected = "${{ inputs.provider_mode == '" + mode + "' && secrets." + key + " || '' }}"
+            assert wrapper["secrets"][key] == expected
+        assert not {"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "LITELLM_MASTER_KEY"} & job.get("env", {}).keys()
+        editor = next(step for step in job["steps"] if step.get("id") == "claude")
+        assert "inputs.provider_mode != 'subscription_first'" in editor["if"]
+        assert "inputs.litellm_proxy_url" in editor["env"]["ANTHROPIC_BASE_URL"]
+        assert "inputs.provider_mode == 'proxy' && secrets.LITELLM_MASTER_KEY" in editor["with"]["anthropic_api_key"]
         model = next(step for step in job["steps"] if step.get("id") == "model")
+        assert "inputs.provider_mode != 'subscription_first'" in model["if"]
+        assert "inputs.provider_mode == 'proxy' && secrets.LITELLM_MASTER_KEY" in model["env"]["KEY"]
         assert "tier-2-agentic-pro" in model["run"]
         assert call["inputs"]["max_successful_fixes"]["default"] == "1"
 

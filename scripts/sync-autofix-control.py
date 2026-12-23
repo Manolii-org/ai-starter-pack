@@ -19,6 +19,12 @@ EDITOR_CONDITIONS = {
     'reusable': "steps.ref.outputs.skip != 'true' && steps.custody.outputs.skip == 'false' && steps.pr.outputs.skip != 'true' && steps.budget.outputs.skip != 'true' && steps.custody_dispatch.outputs.skip == 'false'",
 }
 CAPTURE_CONDITION = "always() && steps.claude.outcome != 'skipped' && steps.claude.outcome != ''"
+ROUTE_CONDITION = EDITOR_CONDITIONS["reusable"] + " && inputs.provider_mode == 'subscription_first'"
+EDITOR_CONDITIONS["reusable"] += " && inputs.provider_mode != 'subscription_first'"
+REUSABLE_CAPTURE = CAPTURE_CONDITION + " || (always() && (" + " || ".join(
+    f"steps.{stage}.outcome == '{status}'"
+    for stage in ("codex", "muse", "openrouter") for status in ("success", "failure")
+) + "))"
 ADMISSIONS = {
     'standalone': "${{ steps.lock.outputs.go == 'true' && steps.custody_publish.outputs.skip == 'false' }}",
     'reusable': "${{ steps.ref.outputs.skip == 'false' && steps.pr.outputs.skip == 'false' && steps.budget.outputs.skip == 'false' && steps.custody_publish.outputs.skip == 'false' }}",
@@ -120,6 +126,10 @@ def render(text):
                     payload = "/usr/bin/python3 -I - <<'AUTOFIX_PY'\n"+payload+"\nAUTOFIX_PY"
                 body = re.sub(rf'(?ms)^# autofix-control:{kind}:begin\n.*?^# autofix-control:{kind}:end$',
                     lambda _: f'# autofix-control:{kind}:begin\n{payload}\n# autofix-control:{kind}:end', body)
+            if identity == "reusable_editor" and step.get("id") == "route-source":
+                payload = (ROOT/"scripts/ci/autofix-subscriptions.py").read_text().rstrip()
+                body = ('set -euo pipefail\numask 077\nmkdir "$RUNNER_TEMP/autofix-tools"\n'
+                        'cat > "$RUNNER_TEMP/autofix-tools/router.py" <<\'ROUTER_PY\'\n' + payload + '\nROUTER_PY')
             if '# autofix-control:budget-notice:begin' in body:
                 notice = (ROOT/'scripts/ci/autofix-budget-notice.sh').read_text().rstrip()
                 body = re.sub(r'(?ms)^  # autofix-control:budget-notice:begin\n.*?^  # autofix-control:budget-notice:end$',
@@ -180,9 +190,20 @@ def validate(text, reusable=None):
         editor = next(s for s in steps if s.get('id') == 'claude')
         if normalized(editor.get('if','')) != EDITOR_CONDITIONS[variant]:
             raise ValueError('editor requires the full affirmative custody condition')
+        if variant == "reusable":
+            if editor_job.get("env") or any(ids.count(x) != 1 for x in ("route-source", "codex", "muse", "openrouter")):
+                raise ValueError("routing stages must be unique with separate credentials")
+            route = next(s for s in steps if s.get("id") == "route-source")
+            if (ROOT/"scripts/ci/autofix-subscriptions.py").read_text().rstrip() not in route["run"]:
+                raise ValueError("trusted router missing")
+            for stage, prior in (("codex", None), ("muse", "codex"), ("openrouter", "muse")):
+                step = next(s for s in steps if s.get("id") == stage)
+                expected = ROUTE_CONDITION + (f" && steps.{prior}.outputs.state == 'unavailable'" if prior else "")
+                if normalized(step.get("if","")) != expected:
+                    raise ValueError("editor stage must retain custody and explicit fallback")
         prepare = next(s for s in steps if s.get('id') == 'prepare')
         if (prepare.get('env',{}).get('AUTOFIX_MODE') != 'prepare' or prepare_source() not in prepare.get('run','')
-                or normalized(prepare.get('if','')) != CAPTURE_CONDITION):
+                or normalized(prepare.get('if','')) != (REUSABLE_CAPTURE if variant == "reusable" else CAPTURE_CONDITION)):
             raise ValueError('unprivileged packet preparation is missing')
         if any('secrets.GH_PAT' in str(s) or 'secrets.MN_GH_AUTOMATION_TOKEN' in str(s) for s in steps) or any('PUBLISH_TOKEN' in k for k in editor_job.get('env',{})):
             raise ValueError('publication credentials must not enter the editor job')

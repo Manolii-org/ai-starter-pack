@@ -103,8 +103,10 @@ or publishing it. Artifact upload and comment delivery require their own receipt
 a local recovery path alone does not establish durable storage. No automatic
 credential-rotation or artifact-recovery transport is claimed here.
 
-The reusable output `activation` retains its existing meaning: the editor action produced an execution file
-or an admission gate skipped it. It is not evidence of an action or publication.
+For legacy editors, `activation=active` requires an execution file. With
+`provider_mode: subscription_first`, it requires a validated single-turn
+verdict. An admission gate can return `skipped`. Only the publisher can
+establish a remote change.
 Additive outputs `publication` and `published_sha` expose the controller result.
 Only `published` with a verified SHA establishes remote publication; required CI
 on that new SHA, independent review, protected merge and parent-task verification
@@ -182,3 +184,26 @@ triage. The pinned action admits explicitly allowed bot accounts, but requires
 `admin`/`write` from the collaborator API for human accounts. The event gate
 preserves those exact requirements; it does not use the action's non-write-user
 bypass or switch credentials after a denied permission read.
+
+
+## Subscription-first mechanical fixes
+
+A caller pinned to a release containing this mode can select
+`provider_mode: subscription_first`. Use an exact commit and explicit
+caller-owned secret mappings. This mode runs only on GitHub-hosted Ubuntu.
+It tries Codex with an access-only copy of its ChatGPT login, then Muse
+with the Pack's tool-free probe. Only missing capacity, a missing or expired
+credential, a missing CLI or an explicit provider refusal permits handoff.
+A malformed response or an ambiguous attempt fails the job.
+
+The controller reads eligible regular source blobs from the admitted PR
+diff. It sends bounded text and the finding to a single tool-free turn.
+It checks up to eight exact replacements and writes only those blobs into
+a temporary Git index. A changed head, unsupported file, malformed edit,
+credential match or ambiguous replacement holds the candidate. The existing
+isolated publisher verifies the candidate and repeats the custody check.
+
+The approved pilot has an optional OpenRouter backup. It cannot select a
+caller-supplied endpoint or model. See [cost controls](autofix-cost-alarms.md).
+No consumer is upgraded by publishing this workflow. To roll back, restore
+the prior reviewed pin and inputs with the caller's enablement gate disabled.

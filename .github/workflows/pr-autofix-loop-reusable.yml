@@ -6,7 +6,7 @@ on:
       provider_mode:
         type: string
         default: proxy
-        description: proxy (governed router) | anthropic (explicit external direct opt-in)
+        description: proxy | anthropic (legacy) | subscription_first (Codex, Muse, optional capped OpenRouter pilot)
       litellm_proxy_url:
         type: string
         default: ''
@@ -41,6 +41,15 @@ on:
       GH_PAT:
         required: false
         description: CI-triggering publication credential; absent permits local repair but holds publication.
+      CODEX_SUBSCRIPTION_AUTH_JSON:
+        required: false
+        description: Caller-owned credential for subscription_first only.
+      MUSE_CODE_SUBSCRIPTION_KEY:
+        required: false
+        description: Caller-owned credential for subscription_first only.
+      OPENROUTER_API_KEY:
+        required: false
+        description: Caller-owned credential for subscription_first only.
     outputs:
       published_sha:
         description: Verified remote publication SHA; empty does not establish handling.
@@ -49,9 +58,9 @@ on:
         description: Controller outcome, separate from editor execution.
         value: ${{ jobs.autofix.outputs.publication }}
       activation:
-        description: 'active (legacy execution-file signal; not proof of a tool action) | skipped (a gate declined this event: loop-break, fix
-          cap, actor, stale or closed PR). Empty when the job did not run or failed before reaching the agent. Never inert: missing credentials
-          and an agent that produced no execution fail the job.'
+        description: 'active (legacy execution file or verified repair verdict) | skipped (a gate declined this event: loop-break, fix cap, actor,
+          stale or closed PR). Empty when the job did not run or failed before reaching the agent. Never inert: missing credentials and an agent
+          that produced no execution fail the job.'
         value: ${{ jobs.autofix.outputs.activation }}
 permissions:
   contents: read
@@ -105,7 +114,10 @@ jobs:
       max_successful_fixes: ${{ inputs.max_successful_fixes }}
       trusted_agent_bots: ${{ inputs.trusted_agent_bots }}
     secrets:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      LITELLM_MASTER_KEY: ${{ secrets.LITELLM_MASTER_KEY }}
+      ANTHROPIC_API_KEY: ${{ inputs.provider_mode == 'anthropic' && secrets.ANTHROPIC_API_KEY || '' }}
+      LITELLM_MASTER_KEY: ${{ inputs.provider_mode == 'proxy' && secrets.LITELLM_MASTER_KEY || '' }}
       GH_PAT: ${{ secrets.GH_PAT }}
       GH_AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.GH_AUTOMATION_APP_PRIVATE_KEY }}
+      CODEX_SUBSCRIPTION_AUTH_JSON: ${{ inputs.provider_mode == 'subscription_first' && secrets.CODEX_SUBSCRIPTION_AUTH_JSON || '' }}
+      MUSE_CODE_SUBSCRIPTION_KEY: ${{ inputs.provider_mode == 'subscription_first' && secrets.MUSE_CODE_SUBSCRIPTION_KEY || '' }}
+      OPENROUTER_API_KEY: ${{ inputs.provider_mode == 'subscription_first' && secrets.OPENROUTER_API_KEY || '' }}
