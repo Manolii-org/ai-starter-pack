@@ -183,7 +183,7 @@ def render(results, *, apply):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prefixes", default="claude/,codex/,cursor/,devin/,managed/,muse/")
+    parser.add_argument("--prefixes", default="claude/,codex/,cursor/,devin/,managed/,muse/,amp/")
     parser.add_argument("--owner-hours", type=float, default=4)
     parser.add_argument("--park-days", type=float, default=7)
     parser.add_argument("--close-days", type=float, default=30)

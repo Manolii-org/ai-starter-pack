@@ -10,7 +10,7 @@ Before pushing a candidate, run:
 python3 scripts/agent-check.py --provision --provider codex
 ```
 
-Use your actual provider (`claude`, `cursor`, `codex` or `devin`).
+Use your actual provider (`claude`, `cursor`, `codex`, `devin` or `amp`).
 Keep owner `config/agent-checks.json` aligned with CI/toolchains.
 Missing tools or failed installs mean incomplete validation. Run explicitly
 until this host has a hook-execution receipt; files alone prove no hook ran.

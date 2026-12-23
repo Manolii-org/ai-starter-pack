@@ -76,9 +76,9 @@
     },
     "surfaces": {
       "type": "array",
-      "items": { "enum": ["claude-code", "devin", "cursor", "codex", "openhands"] },
+      "items": { "enum": ["claude-code", "devin", "cursor", "codex", "openhands", "amp"] },
       "uniqueItems": true,
-      "description": "Agent surfaces. Full component resolution implements claude-code; --native-guidance delivers the shared policy and procedures for claude-code, codex, cursor and devin. openhands remains advisory."
+      "description": "Agent surfaces. Full component resolution implements claude-code; --native-guidance delivers the shared policy and procedures for claude-code, codex, cursor, devin and amp. openhands remains advisory."
     }
   },
   "dependentSchemas": {

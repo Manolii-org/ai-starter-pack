@@ -968,9 +968,9 @@ def emit(adapter: str, decision: str, text: str) -> int:
         return 0
     if decision == "deny":
         print(text, file=sys.stderr)
-        return 2 if adapter in ("claude", "codex") else 1
+        return 2 if adapter in ("claude", "codex", "amp") else 1
     if text:
-        if adapter in ("claude", "codex"):
+        if adapter in ("claude", "codex", "amp"):
             # Model-visible without blocking: the agent learns what failed
             # or could not run, and the hand-off proceeds.
             response = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -1045,9 +1045,9 @@ def gate(adapter: str, starts: list[str | None], bypass_inline: bool, trigger: s
     nested repo, `git -C`), each is checked, so a parsing gap can never let
     the pushed repository skip validation.
     """
-    provider = adapter if adapter in ("claude", "codex", "cursor") else (
+    provider = adapter if adapter in ("claude", "codex", "cursor", "amp") else (
         os.environ.get("AGENT_PROVIDER", "unknown").strip() or "unknown")
-    if provider not in ("claude", "codex", "cursor", "devin", "unknown"):
+    if provider not in ("claude", "codex", "cursor", "devin", "amp", "unknown"):
         provider = "unknown"
     roots = candidate_roots(starts, workspaces or [])
     # Candidates run concurrently, each capped below the host hook timeout, so
@@ -1343,7 +1343,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--hook", choices=["claude", "codex", "cursor", "git-pre-push"])
+    group.add_argument("--hook", choices=["claude", "codex", "cursor", "amp", "git-pre-push"])
     group.add_argument("--install-git-hook", action="store_true")
     group.add_argument("--query", choices=["replace-legacy-pre-push"])
     parser.add_argument("--repo-root", type=Path)

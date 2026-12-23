@@ -14260,7 +14260,7 @@ def load_manifest(path: Path) -> dict:
     if surfaces is not None and (
             not isinstance(surfaces, list)
             or not all(isinstance(s, str) and s in {
-                "claude-code", "devin", "cursor", "codex", "openhands"
+                "claude-code", "devin", "cursor", "codex", "openhands", "amp"
             } for s in surfaces)
             or len(surfaces) != len(set(surfaces))):
         sys.stderr.write("FAIL: surfaces must be unique supported manifest values\n")
