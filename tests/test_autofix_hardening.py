@@ -561,6 +561,64 @@ def test_agent_bots_reach_the_action_only_on_workflow_run(name: str, event: str,
     assert out.read_text() == "allowed_bots=github-actions\n"
 
 
+def test_workflow_run_admission_accepts_pull_request_target_without_pull_requests_hint() -> None:
+    """pull_request_target workflow_run metadata has an empty pull_requests array;
+    admission must depend on the resolver's repository/head validation, not that hint."""
+    standalone = yaml.safe_load(WORKFLOWS["standalone"].read_text(encoding="utf-8"))
+    reusable = yaml.safe_load(WORKFLOWS["reusable"].read_text(encoding="utf-8"))
+    execution = yaml.safe_load((ROOT / ".github/workflows/pr-autofix-execution-reusable.yml").read_text(encoding="utf-8"))
+    conditions = [
+        standalone["jobs"]["preflight"]["if"],
+        reusable["jobs"]["autofix"]["if"],
+        execution["jobs"]["reusable_editor"]["if"],
+    ]
+    for condition in conditions:
+        assert "github.event.workflow_run.event == 'pull_request_target'" in condition
+        assert "github.event.workflow_run.pull_requests[0] != null" not in condition
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_empty_workflow_run_pull_requests_falls_back_to_same_repo_branch_lookup(name: str) -> None:
+    run = _step(name, title="Resolve PR number and head ref")["run"]
+    fallback = run.index('if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]')
+    empty = run.index('if [[ -z "$PR_NUM" ]]; then')
+    assert fallback < empty
+    assert 'WR_OWNER="${REPOSITORY%%/*}"' in run
+    assert '--method GET' in run
+    assert '--raw-field state=open' in run
+    assert '--raw-field "head=${WR_OWNER}:${WR_HEAD_BRANCH}"' in run
+    assert "--jq 'if length == 1 then .[0].number else empty end'" in run
+    assert 'timeout -k 5 30 gh api' in run
+
+
+def test_reusable_publisher_uses_the_same_target_branch_fallback() -> None:
+    execution = yaml.safe_load((ROOT / ".github/workflows/pr-autofix-execution-reusable.yml").read_text(encoding="utf-8"))
+    step = next(step for step in execution["jobs"]["reusable_publisher"]["steps"]
+                if step.get("name") == "Resolve PR number and head ref")
+    run = step["run"]
+    assert 'if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]' in run
+    assert '--raw-field "head=${WR_OWNER}:${WR_HEAD_BRANCH}"' in run
+
+
+def test_target_branch_fallback_is_query_encoded_and_numeric(tmp_path) -> None:
+    run = _step("reusable", title="Resolve PR number and head ref")["run"]
+    start = run.index('if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]')
+    end = run.index('\n  fi', start) + len('\n  fi')
+    fragment = run[start:end]
+    gh = tmp_path / "gh"
+    log = tmp_path / "gh-args"
+    gh.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS_LOG"\nprintf \'123\\n\'\n', encoding="utf-8")
+    gh.chmod(0o755)
+    script = (
+        'set -euo pipefail\nPR_NUM=""\nWR_HEAD_BRANCH="feature/target-branch"\n'
+        'REPOSITORY="owner/repo"\n' + fragment + '\nprintf \'%s\\n\' "$PR_NUM"\n'
+    )
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_ARGS_LOG": str(log)}
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
+    assert result.stdout.strip().endswith("123")
+    assert '--raw-field\nhead=owner:feature/target-branch' in log.read_text(encoding="utf-8")
+
+
 def test_reusable_checks_head_repo_identity_on_every_trigger() -> None:
     """The reusable compared repo IDs only on review/comment triggers and relied
     on workflow_run.head_repository.fork for CI failures. A caller that is itself
