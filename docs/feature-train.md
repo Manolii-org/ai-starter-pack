@@ -42,12 +42,12 @@ candidate back into `staging` would change, so no output means nothing needs
 copying back:
 
 ```bash
-git fetch origin
-T=$(git merge-tree --write-tree origin/staging HEAD) && git diff --stat origin/staging "$T" || echo "Conflict or error: compare by hand"
+git fetch origin && T=$(git merge-tree --write-tree origin/staging HEAD) && git diff --stat origin/staging "$T" || echo "Conflict or error: compare by hand"
 ```
 
-A listed file is missing from `staging`. A conflict means both sides changed the
-same file, so look before copying anything. A change `staging` has since reverted
+A listed file has changes `staging` lacks, and `staging` may have its own newer
+changes to it. Bring them back with a merge or `git cherry-pick`, never by
+overwriting the file. A change `staging` has since reverted
 is not listed: confirm that it should still ship. The check does not say whether
 a release branch is missing something newer on `staging`; that is normal after a
 freeze.
