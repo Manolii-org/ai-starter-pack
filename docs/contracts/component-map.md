@@ -141,6 +141,8 @@ Rollback is reversible because adoption is additive:
 1. restore the incumbent validation contexts if any were retired;
 2. remove the generated-file requirement or pin the previous generated config;
 3. revert `config/component-map.json` and this tool together if the model itself is wrong;
+   complete removal is a de-adoption decision and the reusable planner fails it closed until
+   the owner uses the approved shadow/bootstrap path;
 4. keep the existing integration-admission consumer contract if it is still valid.
 
 Never respond to a bad generated plan by editing only the generated file. Fix the owning map,

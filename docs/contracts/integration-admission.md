@@ -54,8 +54,10 @@ secrets. A consumer may select an isolated self-hosted product-compute runner on
 fork/trust and cleanup controls are appropriate for candidate code. When the optional
 `component_map_path` exists in the candidate, the planner statically validates that map,
 rejects a stale generated config, and emits a report-only machine/Markdown impact artifact
-before planning; absent maps leave hand-written admission configs fully supported. Shadow mode
-reports that validation failure as a warning rather than a merge gate.
+before planning; absent maps leave hand-written admission configs fully supported only when the
+trusted base did not already adopt one. Removing an adopted map fails closed because the
+planner cannot distinguish de-adoption from generated-config tampering. Shadow mode reports
+that validation failure as a warning rather than a merge gate.
 
 ## Adoption order
 

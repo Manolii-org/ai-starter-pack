@@ -125,6 +125,7 @@ jobs:
       - name: Validate candidate component map and generated config
         id: component-map
         env:
+          BASE_SHA: ${{ inputs.base_sha }}
           COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
           CONFIG_PATH: ${{ inputs.config_path }}
           SHADOW: ${{ inputs.shadow }}
@@ -133,6 +134,15 @@ jobs:
           echo "present=false" >> "$GITHUB_OUTPUT"
           echo "valid=false" >> "$GITHUB_OUTPUT"
           if [ ! -f "$COMPONENT_MAP_PATH" ]; then
+            if git cat-file -e "${BASE_SHA}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
+              message="Base ref has a component map at ${COMPONENT_MAP_PATH}, but the candidate removed it; de-adoption cannot be validated automatically."
+              if [ "$SHADOW" = "true" ]; then
+                echo "::warning::${message}"
+                exit 0
+              fi
+              echo "::error::${message}"
+              exit 1
+            fi
             echo "No component map at ${COMPONENT_MAP_PATH}; hand-written admission config remains supported."
             exit 0
           fi

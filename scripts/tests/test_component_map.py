@@ -152,6 +152,7 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     assert "component-impact.json" in workflow
     assert "component-impact.md" in workflow
     assert "hand-written admission config remains supported" in workflow
+    assert "de-adoption cannot be validated automatically" in workflow
     assert "SHADOW" in workflow
 
     action = (ROOT / ".github/actions/component-impact/action.yml").read_text()
