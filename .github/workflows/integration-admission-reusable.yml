@@ -165,6 +165,8 @@ jobs:
 
       - name: Emit report-only component impact evidence
         if: ${{ steps.component-map.outputs.valid == 'true' }}
+        # GitHub same-commit self-repository syntax is pinned to the running commit.
+        # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
         uses: $/.github/actions/component-impact
         with:
           component_map_path: ${{ inputs.component_map_path }}
