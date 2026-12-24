@@ -211,6 +211,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           ref: ${{ needs.tag.outputs.tagged_sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Build source archive
         id: archive
@@ -231,6 +232,24 @@ jobs:
           fi
           sha256sum "$NAME" | tee "$NAME.sha256"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      - name: Build release metadata
+        id: metadata
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.tag.outputs.tagged_sha }}
+          REPO: ${{ github.repository }}
+          NAME: ${{ steps.archive.outputs.name }}
+          CONTENT_SHA256: ${{ needs.prepare.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          METADATA="ai-starter-pack-${TAG}-release-metadata.json"
+          NOTES="ai-starter-pack-${TAG}-release-notes.md"
+          python3 .github/scripts/build-pack-release-metadata.py \
+            --tag "$TAG" --source-sha "$SHA" --repository "$REPO" \
+            --archive "$NAME" --archive-contents-sha256 "$CONTENT_SHA256" \
+            --metadata-output "$METADATA" --notes-output "$NOTES"
+          echo "metadata=$METADATA" >> "$GITHUB_OUTPUT"
+          echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -248,16 +267,19 @@ jobs:
           TAG: ${{ inputs.tag }}
           REPO: ${{ github.repository }}
           NAME: ${{ steps.archive.outputs.name }}
+          METADATA: ${{ steps.metadata.outputs.metadata }}
+          NOTES: ${{ steps.metadata.outputs.notes }}
           SHA: ${{ needs.tag.outputs.tagged_sha }}
         run: |
           set -euo pipefail
           # With assets, gh uploads to a draft before publishing. Immutable
           # releases prevent adding assets after the release becomes public.
-          gh release create "$TAG" "$NAME" "$NAME.sha256" \
+          gh release create "$TAG" "$NAME" "$NAME.sha256" "$METADATA" "$NOTES" \
             --repo "$REPO" --verify-tag --generate-notes --latest --title "$TAG"
           {
             echo "### Release $TAG published"
             printf 'Archive source commit: `%s`\n' "$SHA"
+            printf 'Release metadata: `%s`; version notes: `%s`\n' "$METADATA" "$NOTES"
             echo "Verify with: gh attestation verify $NAME -R $REPO --signer-workflow $REPO/.github/workflows/release-tag.yml --source-ref refs/heads/main"
           } >> "$GITHUB_STEP_SUMMARY"
 

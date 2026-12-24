@@ -31,6 +31,14 @@ releases (for example `litellm-product-v*`), so "latest" can name a release
 that is not the pack. Always pin the 40-character commit, not the tag name:
 tags are discovery labels, commits are what you run.
 
+Every reviewed pack release also publishes `ai-starter-pack-vX.Y.Z-release-metadata.json`
+and `ai-starter-pack-vX.Y.Z-release-notes.md` assets with the source archive. The
+metadata records the supported reader range, immutable source revision, package
+digest, minimum compatible consumer, upgrade command, change summary and previous
+pin. Read it before upgrading; if the current pin is outside the supported reader
+range or below the minimum compatible consumer, treat the move as a migration
+rather than a routine update.
+
 ## New app: one command
 
 ```bash

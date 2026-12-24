@@ -321,17 +321,41 @@ def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
     args = tmp_path / "args"
     summary = tmp_path / "summary"
     name = "ai-starter-pack-v2.2.0.tar.gz"
+    metadata = "ai-starter-pack-v2.2.0-release-metadata.json"
+    notes = "ai-starter-pack-v2.2.0-release-notes.md"
     subprocess.run(["bash", "-c", step["run"]], check=True, timeout=10,
                    env={"PATH": f"{tmp_path}:{os.defpath}", "GH_ARGS": str(args),
                         "GITHUB_STEP_SUMMARY": str(summary), "NAME": name,
+                        "METADATA": metadata, "NOTES": notes,
                         "TAG": "v2.2.0", "REPO": "example/pack", "SHA": "a" * 40})
     # gh creates releases with assets as drafts and only publishes after upload.
     assert args.read_text().splitlines() == [
-        "release", "create", "v2.2.0", name, f"{name}.sha256", "--repo", "example/pack",
-        "--verify-tag", "--generate-notes", "--latest", "--title", "v2.2.0"]
+        "release", "create", "v2.2.0", name, f"{name}.sha256", metadata, notes,
+        "--repo", "example/pack", "--verify-tag", "--generate-notes", "--latest", "--title", "v2.2.0"]
     assert "Release v2.2.0 published" in summary.read_text()
+    assert f"Release metadata: `{metadata}`; version notes: `{notes}`" in summary.read_text()
     assert "--signer-workflow example/pack/.github/workflows/release-tag.yml" in summary.read_text()
     assert "--source-ref refs/heads/main" in summary.read_text()
+
+
+def test_publish_builds_release_metadata_from_exact_source():
+    publish = WORKFLOW["jobs"]["publish"]
+    checkout = publish["steps"][0]
+    metadata = next(s for s in publish["steps"] if s.get("name") == "Build release metadata")
+    assert checkout["with"]["ref"] == "${{ needs.tag.outputs.tagged_sha }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    assert metadata["env"] == {
+        "TAG": "${{ inputs.tag }}",
+        "SHA": "${{ needs.tag.outputs.tagged_sha }}",
+        "REPO": "${{ github.repository }}",
+        "NAME": "${{ steps.archive.outputs.name }}",
+        "CONTENT_SHA256": "${{ needs.prepare.outputs.archive_sha256 }}",
+    }
+    run = metadata["run"]
+    assert ".github/scripts/build-pack-release-metadata.py" in run
+    assert '--source-sha "$SHA"' in run
+    assert '--archive-contents-sha256 "$CONTENT_SHA256"' in run
+    assert "release-metadata.json" in run and "release-notes.md" in run
 
 
 @pytest.mark.parametrize("standing", [False, True])

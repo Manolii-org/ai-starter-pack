@@ -1,0 +1,145 @@
+"""Tests for .github/scripts/build-pack-release-metadata.py."""
+
+import gzip
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import jsonschema
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / ".github/scripts/build-pack-release-metadata.py"
+SCHEMA = json.loads((ROOT / "schemas/pack-release-metadata.v1.schema.json").read_text())
+spec = importlib.util.spec_from_file_location("pack_release_metadata", SCRIPT)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def commit(repo: Path, name: str, content: str, message: str) -> str:
+    (repo / name).write_text(content)
+    subprocess.run(["git", "-C", str(repo), "add", name], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", message],
+        check=True,
+    )
+    return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def released_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-qb", "main"], check=True)
+    first = commit(repo, "README.md", "one\n", "initial release")
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.0.0", first], check=True)
+    second = commit(repo, "feature.txt", "feature\n", "add feature")
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.1.0", second], check=True)
+    head = commit(repo, "fix.txt", "fix\n", "fix release metadata")
+    return repo, second, head
+
+
+def run_builder(repo: Path, source: str, tmp_path: Path, *extra: str):
+    archive = tmp_path / "ai-starter-pack-v2.2.0.tar.gz"
+    archive.write_bytes(gzip.compress(b"synthetic archive"))
+    contents_sha256 = hashlib.sha256(b"synthetic archive").hexdigest()
+    metadata = tmp_path / "metadata.json"
+    notes = tmp_path / "notes.md"
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "--tag", "v2.2.0", "--source-sha", source,
+            "--repository", "example/pack", "--archive", str(archive),
+            "--archive-contents-sha256", contents_sha256, "--metadata-output", str(metadata),
+            "--notes-output", str(notes), "--repo-checkout", str(repo),
+            "--generated-at", "2026-12-24T00:00:00Z", *extra,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return result, metadata, notes, archive
+
+
+def test_release_metadata_contains_distribution_contract(released_repo, tmp_path):
+    repo, previous, head = released_repo
+    result, metadata_path, notes_path, archive = run_builder(repo, head, tmp_path)
+    assert result.returncode == 0, result.stderr
+    metadata = json.loads(metadata_path.read_text())
+    jsonschema.validate(metadata, SCHEMA, format_checker=jsonschema.FormatChecker())
+    assert metadata["release"]["previous_pin"] == {
+        "tag": "v2.1.0", "immutable_source_revision": previous,
+    }
+    assert metadata["source"]["immutable_revision"] == head
+    assert metadata["package"]["archive_sha256"] == module.sha256_file(archive)
+    assert metadata["package"]["archive_contents_sha256"] == hashlib.sha256(b"synthetic archive").hexdigest()
+    assert metadata["compatibility"]["supported_reader_range"] == ">=2.0.0 <3.0.0"
+    assert metadata["compatibility"]["minimum_compatible_consumer"]["pack_release"] == "v2.0.0"
+    assert metadata["upgrade"]["command"] == f'copier update --vcs-ref="{head}" --defaults'
+    assert metadata["changes"]["summary"] == ["fix release metadata"]
+    notes = notes_path.read_text()
+    for text in ("Supported reader range", "Minimum compatible consumer", "Previous pin", "fix release metadata"):
+        assert text in notes
+
+
+def test_previous_pin_never_selects_a_newer_tag(released_repo, tmp_path):
+    repo, previous, head = released_repo
+    newer = commit(repo, "newer.txt", "newer\n", "future patch")
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.3.0", newer], check=True)
+    result, metadata_path, _notes, _archive = run_builder(repo, head, tmp_path)
+    assert result.returncode == 0, result.stderr
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["release"]["previous_pin"] == {
+        "tag": "v2.1.0", "immutable_source_revision": previous,
+    }
+
+
+def test_builder_rejects_archive_contents_digest_mismatch(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    result, _metadata, _notes, _archive = run_builder(
+        repo, head, tmp_path, "--archive-contents-sha256", "a" * 64,
+    )
+    assert result.returncode != 0
+    assert "archive contents do not match" in result.stderr
+
+
+def test_builder_rejects_non_commit_source(released_repo, tmp_path):
+    repo, _previous, _head = released_repo
+    result, _metadata, _notes, _archive = run_builder(repo, "f" * 40, tmp_path)
+    assert result.returncode != 0
+    assert "release metadata could not be built" in result.stderr
+
+
+def test_builder_rejects_malformed_tag(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    result, metadata, notes, archive = run_builder(repo, head, tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "--tag", "v2.2.0-rc.1", "--source-sha", head,
+            "--repository", "example/pack", "--archive", str(archive),
+            "--metadata-output", str(metadata), "--notes-output", str(notes), "--repo-checkout", str(repo),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "stable vX.Y.Z" in result.stderr
+
+
+def test_first_release_has_no_previous_pin(tmp_path):
+    repo = tmp_path / "first"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-qb", "main"], check=True)
+    head = commit(repo, "README.md", "one\n", "initial release")
+    result, metadata_path, notes_path, _archive = run_builder(repo, head, tmp_path)
+    assert result.returncode == 0, result.stderr
+    metadata = json.loads(metadata_path.read_text())
+    jsonschema.validate(metadata, SCHEMA, format_checker=jsonschema.FormatChecker())
+    assert metadata["release"]["previous_pin"] is None
+    assert metadata["changes"]["summary"] == []
+    assert "Previous pin: none" in notes_path.read_text()

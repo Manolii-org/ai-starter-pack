@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Build immutable release metadata and operator-facing notes for a Pack tag."""
+
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+MAX_COMMITS = 100
+MAX_SUBJECT = 200
+
+
+def parse_tag(value: str) -> tuple[int, int, int]:
+    match = TAG_RE.fullmatch(value)
+    if not match:
+        raise ValueError("tag must be a stable vX.Y.Z Pack release")
+    return tuple(int(part) for part in match.groups())
+
+
+def git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    return result.stdout.strip()
+
+
+def tag_sort_key(tag: str) -> tuple[int, int, int]:
+    return parse_tag(tag)
+
+
+def previous_stable_tag(repo: Path, tag: str) -> str | None:
+    target = parse_tag(tag)
+    tags = []
+    for candidate in git(repo, "tag", "--list", "v*").splitlines():
+        try:
+            key = tag_sort_key(candidate)
+        except ValueError:
+            continue
+        if key < target:
+            tags.append((key, candidate))
+    candidates = [name for _key, name in sorted(tags, reverse=True)]
+    return candidates[0] if candidates else None
+
+
+def commit_for_tag(repo: Path, tag: str) -> str:
+    value = git(repo, "rev-parse", f"{tag}^{{commit}}")
+    if not SHA_RE.fullmatch(value):
+        raise ValueError(f"{tag} does not resolve to one full commit SHA")
+    return value
+
+
+def change_subjects(repo: Path, previous_commit: str | None, source_sha: str) -> tuple[list[str], bool]:
+    if previous_commit is None:
+        return [], False
+    revision = f"{previous_commit}..{source_sha}"
+    output = git(repo, "log", "--format=%s", f"--max-count={MAX_COMMITS + 1}", revision)
+    rows = [row[:MAX_SUBJECT] for row in output.splitlines() if row.strip()]
+    truncated = len(rows) > MAX_COMMITS
+    return rows[:MAX_COMMITS], truncated
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_gzip_contents(path: Path) -> str:
+    digest = hashlib.sha256()
+    with gzip.open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compatibility_for(tag: str) -> dict:
+    major, _, _ = parse_tag(tag)
+    return {
+        "supported_reader_range": f">={major}.0.0 <{major + 1}.0.0",
+        "minimum_compatible_consumer": {
+            "pack_release": f"v{major}.0.0",
+            "manifest_reader": "ai-manifest major 1; schema 1.0 through 1.1",
+        },
+        "manifest_schema": {
+            "major": 1,
+            "supported_minors": ["1.0", "1.1"],
+            "unknown_minor": "fail_closed",
+        },
+    }
+
+
+def optional_hex_digest(value: str | None, label: str) -> str | None:
+    if value and not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(f"{label} must be lowercase hex")
+    return value or None
+
+
+def generated_timestamp(value: str | None) -> str:
+    if value:
+        if not value.endswith("Z"):
+            raise ValueError("generated-at must be UTC ISO time ending in Z")
+        dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def resolve_inputs(args: argparse.Namespace) -> dict:
+    repo = args.repo_checkout.resolve()
+    parse_tag(args.tag)
+    archive = args.archive.resolve()
+    if not SHA_RE.fullmatch(args.source_sha):
+        raise ValueError("source SHA must be one full lowercase commit SHA")
+    if not archive.is_file():
+        raise ValueError("source archive is missing")
+    source = git(repo, "rev-parse", f"{args.source_sha}^{{commit}}")
+    if source != args.source_sha:
+        raise ValueError("source SHA is not a commit in this checkout")
+    archive_contents_sha256 = optional_hex_digest(args.archive_contents_sha256, "archive contents SHA256")
+    if archive_contents_sha256 and sha256_gzip_contents(archive) != archive_contents_sha256:
+        raise ValueError("archive contents do not match the qualified source digest")
+    previous_tag = args.previous_tag or previous_stable_tag(repo, args.tag)
+    return {
+        "repo": repo,
+        "archive": archive,
+        "source": source,
+        "archive_contents_sha256": archive_contents_sha256,
+        "previous_tag": previous_tag,
+        "previous_commit": commit_for_tag(repo, previous_tag) if previous_tag else None,
+        "generated_at": generated_timestamp(args.generated_at),
+    }
+
+
+def build(args: argparse.Namespace) -> tuple[dict, str]:
+    resolved = resolve_inputs(args)
+    subjects, truncated = change_subjects(resolved["repo"], resolved["previous_commit"], resolved["source"])
+    package_sha = sha256_file(resolved["archive"])
+    previous_tag = resolved["previous_tag"]
+    previous_commit = resolved["previous_commit"]
+    metadata = {
+        "schema_version": 1,
+        "release": {
+            "kind": "ai-starter-pack",
+            "tag": args.tag,
+            "version": args.tag.removeprefix("v"),
+            "repository": args.repository,
+            "generated_at": resolved["generated_at"],
+            "previous_pin": (
+                {"tag": previous_tag, "immutable_source_revision": previous_commit}
+                if previous_tag and previous_commit else None
+            ),
+        },
+        "compatibility": compatibility_for(args.tag),
+        "source": {
+            "immutable_revision": resolved["source"],
+            "verification": "the workflow archive is built from this exact commit; its uncompressed digest is compared when qualified-release evidence is available",
+        },
+        "package": {
+            "archive_name": resolved["archive"].name,
+            "archive_sha256": package_sha,
+            "archive_contents_sha256": resolved["archive_contents_sha256"],
+        },
+        "upgrade": {
+            "command": f'copier update --vcs-ref="{resolved["source"]}" --defaults',
+            "resolver": "use a registry checkout at the same immutable source revision, then run ai-resolve --check",
+            "rollback": "git revert the upgrade commit, or restore the previous workflow caller SHA and version comment; do not use a Copier downgrade",
+        },
+        "changes": {
+            "summary": subjects,
+            "commit_count_reported": len(subjects),
+            "truncated": truncated,
+        },
+    }
+    notes = render_notes(metadata)
+    return metadata, notes
+
+
+def render_notes(metadata: dict) -> str:
+    release = metadata["release"]
+    compatibility = metadata["compatibility"]
+    package = metadata["package"]
+    upgrade = metadata["upgrade"]
+    previous = release["previous_pin"]
+    lines = [
+        f"# AI Starter Pack {release['tag']}",
+        "",
+        "## Release identity",
+        "",
+        f"- Immutable source revision: `{metadata['source']['immutable_revision']}`",
+        f"- Package: `{package['archive_name']}`",
+        f"- Package SHA256: `{package['archive_sha256']}`",
+        f"- Previous pin: `{previous['tag']}` at `{previous['immutable_source_revision']}`" if previous else "- Previous pin: none",
+        "",
+        "## Compatibility",
+        "",
+        f"- Supported reader range: `{compatibility['supported_reader_range']}`",
+        f"- Minimum compatible consumer: `{compatibility['minimum_compatible_consumer']['pack_release']}`",
+        f"- Manifest reader: {compatibility['minimum_compatible_consumer']['manifest_reader']}",
+        "",
+        "## Upgrade",
+        "",
+        "```bash",
+        upgrade["command"],
+        "```",
+        "",
+        upgrade["resolver"] + ".",
+        "",
+        "Rollback: " + upgrade["rollback"] + ".",
+        "",
+        "## Change summary",
+        "",
+    ]
+    if metadata["changes"]["summary"]:
+        lines.extend(f"- {row}" for row in metadata["changes"]["summary"])
+        if metadata["changes"]["truncated"]:
+            lines.append(f"- … truncated after {MAX_COMMITS} commits")
+    else:
+        lines.append("- No commit summary is available because this release has no previous stable pin in the checkout.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--repository", required=True)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--archive-contents-sha256")
+    parser.add_argument("--previous-tag")
+    parser.add_argument("--generated-at")
+    parser.add_argument("--metadata-output", type=Path, required=True)
+    parser.add_argument("--notes-output", type=Path, required=True)
+    parser.add_argument("--repo-checkout", type=Path, default=Path.cwd())
+    args = parser.parse_args()
+    try:
+        metadata, notes = build(args)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"release metadata could not be built: {exc}") from None
+    args.metadata_output.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    args.notes_output.write_text(notes, encoding="utf-8")
+    print(json.dumps({
+        "metadata": str(args.metadata_output),
+        "notes": str(args.notes_output),
+        "previous_pin": metadata["release"]["previous_pin"],
+        "commits": metadata["changes"]["commit_count_reported"],
+    }, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
