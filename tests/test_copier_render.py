@@ -1,4 +1,5 @@
 """Test suite for Copier template rendering (copier.yml)."""
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -544,49 +545,108 @@ else:
         assert "Ran 1 test" in portable.stderr, "the positive consumer smoke must execute"
 
 
-def test_component_map_rendered_install_upgrade_repeat_and_downgrade(default_render, tmp_path):
-    """Exercise the shipped project-map lifecycle through the rendered consumer runtime."""
-    script = default_render / "scripts/ci/component_map.py"
-    assert script.exists()
+def test_component_map_rendered_install_upgrade_repeat_and_downgrade(tmp_path):
+    """Upgrade real rendered consumers, repeat without drift and revert to the prior pin."""
+    old_ref = "4b0295e4f85ab9b62f9b498f53394c04e1d77d3c"
+    fixture_old = "v99.0.0"
+    fixture_new = "v99.0.1"
     fixtures = ROOT / "scripts/tests/fixtures/component-map"
-    for name in ("simple-app", "workspace", "api-worker", "mobile-client", "validation-only"):
-        project = tmp_path / name
-        shutil.copytree(fixtures / name, project)
-        config = project / "config"
-        config.mkdir()
-        map_path = config / "component-map.json"
-        generated_path = config / "integration-admission.json"
-        original_map = (project / "component-map.json").read_bytes()
-        map_path.write_bytes(original_map)
+    shapes = ("simple-app", "workspace", "api-worker", "mobile-client", "validation-only")
+    template = tmp_path / "template"
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
 
-        def run(*args):
-            subprocess.run(
-                [sys.executable, str(script), *map(str, args)],
-                cwd=project, capture_output=True, text=True, timeout=30, check=True,
+    def template_git(*args):
+        result = subprocess.run(["git", "-C", str(template), *args], env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, f"template git {args}: {result.stdout}{result.stderr}"
+        return result.stdout.strip()
+
+    clone = subprocess.run(
+        ["git", "clone", "--quiet", str(ROOT), str(template)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert clone.returncode == 0, clone.stdout + clone.stderr
+    template_git("tag", fixture_old, old_ref)
+    template_git("tag", fixture_new, "HEAD")
+
+    old_render = tmp_path / "old-render"
+    render_old = subprocess.run(
+        [sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", f"--vcs-ref={fixture_old}", str(template), str(old_render)],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert render_old.returncode == 0, render_old.stdout + render_old.stderr
+    assert not (old_render / "scripts/ci/component_map.py").exists()
+
+    def exercise(name):
+        project = tmp_path / f"consumer-{name}"
+        shutil.copytree(old_render, project)
+
+        def git(*args):
+            result = subprocess.run(["git", *args], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, f"{name} git {args}: {result.stdout}{result.stderr}"
+            return result.stdout.strip()
+
+        def copier(*args):
+            result = subprocess.run(
+                [sys.executable, "-m", "copier", *args],
+                cwd=project, env=env, capture_output=True, text=True, timeout=180,
             )
+            assert result.returncode == 0, f"{name} copier {args}: {result.stdout}{result.stderr}"
 
-        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
-        run("validate", "--root", project, "--map", map_path,
-            "--generated", generated_path, "--check-generated")
-        original_generated = generated_path.read_bytes()
+        def component_cli(*args):
+            result = subprocess.run(
+                [sys.executable, "scripts/ci/component_map.py", *map(str, args)],
+                cwd=project, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, f"{name} component map {args}: {result.stdout}{result.stderr}"
 
-        upgraded = json.loads(map_path.read_text())
-        component = upgraded["components"][min(upgraded["components"])]
-        component.setdefault("inputs", []).append("uv.lock")
-        map_path.write_text(json.dumps(upgraded, indent=2, sort_keys=True) + "\n")
-        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
-        run("validate", "--root", project, "--map", map_path,
-            "--generated", generated_path, "--check-generated")
-        upgraded_generated = generated_path.read_bytes()
-        assert upgraded_generated != original_generated
-        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
-        assert generated_path.read_bytes() == upgraded_generated
+        git("init", "-q", "-b", "main")
+        git("add", ".")
+        git("commit", "-qm", "old render")
+        old_answers = (project / ".copier-answers.yml").read_bytes()
 
-        map_path.write_bytes(original_map)
-        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
-        run("validate", "--root", project, "--map", map_path,
-            "--generated", generated_path, "--check-generated")
-        assert generated_path.read_bytes() == original_generated
+        copier("update", "--defaults", "--quiet", f"--vcs-ref={fixture_new}")
+        script = project / "scripts/ci/component_map.py"
+        assert script.exists()
+        git("add", ".")
+        git("commit", "-qm", "upgrade pack")
+        upgrade_commit = git("rev-parse", "HEAD")
+
+        fixture = fixtures / name
+        (project / "config").mkdir(exist_ok=True)
+        shutil.copy2(fixture / "component-map.json", project / "config/component-map.json")
+        if (fixture / "contracts").is_dir():
+            shutil.copytree(fixture / "contracts", project / "contracts", dirs_exist_ok=True)
+        map_path = project / "config/component-map.json"
+        generated_path = project / "config/integration-admission.json"
+        component_cli("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        component_cli("validate", "--root", project, "--map", map_path,
+                      "--generated", generated_path, "--check-generated")
+        git("add", ".")
+        git("commit", "-qm", "adopt component map")
+
+        copier("update", "--defaults", "--quiet", f"--vcs-ref={fixture_new}")
+        assert git("status", "--porcelain") == "", f"{name}: repeat upgrade produced a diff"
+
+        git("revert", "--no-edit", upgrade_commit)
+        assert not script.exists(), f"{name}: rollback retained the new runtime"
+        assert map_path.exists(), f"{name}: rollback discarded project-owned map state"
+        assert generated_path.exists(), f"{name}: rollback discarded project-owned generated evidence"
+        assert (project / ".copier-answers.yml").read_bytes() == old_answers
+        assert git("status", "--porcelain") == ""
+        return name
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        assert sorted(pool.map(exercise, shapes)) == sorted(shapes)
 
 
 def test_security_audit_tests_run_in_rendered_consumers(default_render, branded_render):

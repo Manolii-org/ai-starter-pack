@@ -2,6 +2,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -200,6 +201,45 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     assert plan_steps[impact_index]["uses"] == "./.integration-admission-pack/.github/actions/component-impact"
     assert plan_steps[impact_index]["if"] == "${{ steps.component-map.outputs.valid == 'true' }}"
     assert plan_steps[artifact_index]["if"] == plan_steps[impact_index]["if"]
+
+
+def test_component_impact_action_script_executes_against_pinned_runtime(tmp_path):
+    """Execute the composite step locally with the same relative action layout."""
+    project = copy_fixture(tmp_path, "simple-app")
+    config = project / "config"
+    config.mkdir()
+    shutil.move(str(project / "component-map.json"), config / "component-map.json")
+    scratch = project / ".integration-admission"
+    scratch.mkdir()
+    (scratch / "changed.json").write_text(json.dumps(["src/app.py"]))
+    summary = project / "step-summary.md"
+    summary.touch()
+    metadata = yaml.safe_load((ROOT / ".github/actions/component-impact/action.yml").read_text())
+    step = metadata["runs"]["steps"][0]
+    action_script = step["run"]
+    env = {
+        **os.environ,
+        "COMPONENT_MAP_SCRIPT": str(ROOT / ".github/actions/component-impact/../../../scripts/ci/component_map.py"),
+        "COMPONENT_MAP_PATH": "config/component-map.json",
+        "CONFIG_PATH": "config/integration-admission.json",
+        "CHANGED_FILES_JSON": ".integration-admission/changed.json",
+        "OUTPUT_JSON": ".integration-admission/component-impact.json",
+        "OUTPUT_MARKDOWN": ".integration-admission/component-impact.md",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", action_script],
+        cwd=project, env=env, capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads((scratch / "component-impact.json").read_text())
+    assert report["affected_components"] == ["app"]
+    assert report["components"]["app"]["reasons"] == ["direct_path_match"]
+    markdown = (scratch / "component-impact.md").read_text()
+    assert "direct_path_match" in markdown
+    rendered = summary.read_text()
+    assert "### Component impact" in rendered
+    assert markdown in rendered
 
 
 def test_api_worker_explicit_invalidation_and_pinned_external_contract(tmp_path):
