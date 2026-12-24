@@ -72,8 +72,9 @@ bounded repeated observations, not an atomic filesystem snapshot: concurrent
 writes that occur after an observation or fully reverse between observations
 cannot be ruled out. Observable changes fail closed.
 
-Execution and explicit-layout installation take an advisory lock on the local
-checkout directory. An overlapping invocation holds before it can replace or
+Execution and explicit-layout installation take an advisory lock for the local
+checkout (the checkout directory on POSIX; a state lock file byte-lock on
+Windows). An overlapping invocation holds before it can replace or
 remove another run's receipt. Separate worktrees continue independently.
 Planning remains read-only. Cached and fresh passes both require any local
 recovery journal to be complete when the receipt is published.
