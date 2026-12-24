@@ -316,9 +316,9 @@ jobs:
       pull-requests: write
       issues: write
       statuses: write
-    uses: Manolii-org/ai-starter-pack/.github/workflows/codex-automation-worker-reusable.yml@<PACK_SHA>
+    uses: Manolii-org/ai-starter-pack/.github/workflows/codex-automation-worker-reusable.yml@<PACK_SHA> # vX.Y.Z
     with:
-      pack_sha: <PACK_SHA>
+      pack_sha: <PACK_SHA> # vX.Y.Z — same release as the uses: pin
       enabled: ${{ vars.CODEX_AUTOMATION_ENABLED != 'false' }}
       publish: ${{ vars.CODEX_AUTOMATION_PUBLISH == 'true' }}
     secrets:
