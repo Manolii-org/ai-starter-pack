@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,12 @@ def load(path=ROOT / 'scripts/lib/sast_evidence.py'):
     # Generated plugin/registry copies are immutable public inputs. Execute the
     # trusted bytes without writing bytecode beside them; an ignored __pycache__
     # is still an extra file to the delivery-component verifier.
-    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
     return module
 
 

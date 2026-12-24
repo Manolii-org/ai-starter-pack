@@ -126,9 +126,12 @@ incomplete evidence signal.
 The generated `config/integration-admission.json` is consumed exactly as described in
 [integration-admission.md](integration-admission.md). The reusable workflow validates the map,
 rejects stale generated state, and emits a report-only machine impact artifact plus a bounded
-CI summary; it never executes component commands from that report. Keep the reusable workflow
-in `shadow: true` first, compare its plan against the incumbent checks, and retire no incumbent
-check until the required observation window and owner approval allow replacement.
+CI summary; it never executes component commands from that report. The report action is
+referenced with GitHub's same-commit `$/` self-repository syntax rather than a workspace
+path; the action explicitly invokes the component-map runtime hydrated from the pinned pack.
+Keep the reusable workflow in `shadow: true` first, compare its plan against the incumbent
+checks, and retire no incumbent check until the required observation window and owner
+approval allow replacement.
 
 A caller still owns event admission, trusted base/head SHAs, workflow execution, evidence
 publication, deployment approval and recovery. Component Map does not weaken those controls;

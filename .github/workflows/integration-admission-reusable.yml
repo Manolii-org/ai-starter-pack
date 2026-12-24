@@ -78,7 +78,6 @@ jobs:
           sparse-checkout: |
             scripts/ci/integration_admission.py
             scripts/ci/component_map.py
-            .github/actions/component-impact/action.yml
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -166,13 +165,14 @@ jobs:
 
       - name: Emit report-only component impact evidence
         if: ${{ steps.component-map.outputs.valid == 'true' }}
-        uses: ./.integration-admission-pack/.github/actions/component-impact
+        uses: $/.github/actions/component-impact
         with:
           component_map_path: ${{ inputs.component_map_path }}
           config_path: ${{ inputs.config_path }}
           changed_files_json: .integration-admission/changed.json
           output_json: .integration-admission/component-impact.json
           output_markdown: .integration-admission/component-impact.md
+          component_map_script: .integration-admission-pack/scripts/ci/component_map.py
 
       - name: Plan admission
         id: plan

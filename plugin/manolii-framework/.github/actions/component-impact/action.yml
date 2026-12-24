@@ -16,13 +16,16 @@ inputs:
   output_markdown:
     description: Markdown impact report destination.
     default: .integration-admission/component-impact.md
+  component_map_script:
+    description: Repository-relative trusted component-map runtime path.
+    default: .integration-admission-pack/scripts/ci/component_map.py
 runs:
   using: composite
   steps:
     - name: Emit report-only impact evidence
       shell: bash -euo pipefail {0}
       env:
-        COMPONENT_MAP_SCRIPT: ${{ github.action_path }}/../../../scripts/ci/component_map.py
+        COMPONENT_MAP_SCRIPT: ${{ inputs.component_map_script }}
         COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
         CONFIG_PATH: ${{ inputs.config_path }}
         CHANGED_FILES_JSON: ${{ inputs.changed_files_json }}

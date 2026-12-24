@@ -175,8 +175,8 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     assert "scripts/ci/component_map.py" in workflow
     assert "--check-generated" in workflow
     assert "Emit report-only component impact evidence" in workflow
-    assert "./.integration-admission-pack/.github/actions/component-impact" in workflow
-    assert ".github/actions/component-impact/action.yml" in workflow
+    assert "$/.github/actions/component-impact" in workflow
+    assert "component_map_script: .integration-admission-pack/scripts/ci/component_map.py" in workflow
     assert "component-impact.json" in workflow
     assert "component-impact.md" in workflow
     assert "hand-written admission config remains supported" in workflow
@@ -198,13 +198,13 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     planner_index = names.index("Plan admission")
     artifact_index = names.index("Upload component impact evidence")
     assert validate_index < impact_index < planner_index < artifact_index
-    assert plan_steps[impact_index]["uses"] == "./.integration-admission-pack/.github/actions/component-impact"
+    assert plan_steps[impact_index]["uses"] == "$/.github/actions/component-impact"
     assert plan_steps[impact_index]["if"] == "${{ steps.component-map.outputs.valid == 'true' }}"
     assert plan_steps[artifact_index]["if"] == plan_steps[impact_index]["if"]
 
 
 def test_component_impact_action_script_executes_against_pinned_runtime(tmp_path):
-    """Execute the composite step locally with the same relative action layout."""
+    """Execute the composite step locally against the pinned trusted runtime."""
     project = copy_fixture(tmp_path, "simple-app")
     config = project / "config"
     config.mkdir()
@@ -215,6 +215,7 @@ def test_component_impact_action_script_executes_against_pinned_runtime(tmp_path
     summary = project / "step-summary.md"
     summary.touch()
     metadata = yaml.safe_load((ROOT / ".github/actions/component-impact/action.yml").read_text())
+    assert metadata["inputs"]["component_map_script"]["default"] == ".integration-admission-pack/scripts/ci/component_map.py"
     step = metadata["runs"]["steps"][0]
     action_script = step["run"]
     env = {
