@@ -571,7 +571,7 @@ def test_component_map_rendered_install_upgrade_repeat_and_downgrade(tmp_path):
         return result.stdout.strip()
 
     clone = subprocess.run(
-        ["git", "clone", "--quiet", str(ROOT), str(template)],
+        ["git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(template)],
         env=env, capture_output=True, text=True, timeout=120,
     )
     assert clone.returncode == 0, clone.stdout + clone.stderr
