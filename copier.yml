@@ -34,6 +34,29 @@ org_name:
   help: GitHub org the rendered instance belongs to
   default: "{% if install_mode == 'branded' %}manolii-org{% else %}your-org{% endif %}"
 
+# ── Repository identity ─────────────────────────────────────────────────────
+# Universe ids are the public capability-manifest scopes, not credentials. A
+# project outside those universes gets no repo-context manifest because the
+# governing schema only admits registered ecosystem universes.
+universe:
+  type: str
+  when: false
+  default: "{% if org_name.lower() in ['manolii', 'manolii-org'] %}manolii{% elif org_name.lower() in ['buro', 'buro-built'] %}buro{% elif org_name.lower() in ['impaktful', 'impaktful-platform'] %}impaktful{% elif org_name.lower() == 'cpdcheck' %}cpdcheck{% else %}unregistered{% endif %}"
+
+ip_owner:
+  type: str
+  help: Legal entity or organisation that owns this repository's IP
+  default: "{% if universe == 'manolii' %}Manolii Pty Ltd{% elif universe == 'buro' %}Buro Built{% elif universe == 'impaktful' %}Impaktful Pty Ltd{% elif universe == 'cpdcheck' %}Ensombl Pty Ltd{% else %}{{ org_name }}{% endif %}"
+
+code_owner:
+  type: str
+  help: Optional GitHub reviewer owner for CODEOWNERS, as @user or @org/team; empty means no reviewer assignment is invented
+  default: ""
+  validator: >-
+    {% if code_owner and (not code_owner.startswith('@') or ' ' in code_owner or '\\n' in code_owner or '\\r' in code_owner) %}
+    code_owner must be empty or one GitHub owner in @user or @org/team form
+    {% endif %}
+
 # ── Feature flags (all default off — ADR-0023 Decision 5 tenet 3) ───────────
 oss_routing:
   type: bool
@@ -222,9 +245,9 @@ _exclude:
   - scripts/ci/complexity_advisory.py
   - config/complexity-advisory-requirements.txt
   - tests/test_complexity_advisory.py
-  # The pack's own leaf context manifest (master context governance); a rendered
-  # instance must author its own, never inherit the template's identity.
-  - /.ai/repo-context.yaml
+  # The pack's own leaf context manifest (master context governance) is paired
+  # with .ai/repo-context.yaml.jinja. Copier's deterministic templated-sibling
+  # rule renders the consumer-owned manifest instead of copying this identity.
   # Pack estate policy. consumer_repository is this repo; a rendered consumer
   # must commit its own admission file rather than inherit this one.
   - /.ai/capabilities.json
@@ -445,6 +468,9 @@ _exclude:
   - docs/pipeline-integrity.md
   - deploy/litellm-proxy/advisor-capacity-ops.yaml
   - config/feature-train-policy.yaml
+  # Registered ecosystem universes receive a governed leaf context manifest.
+  # Unregistered projects do not: the governing schema has no unregistered enum.
+  - "{% if universe == 'unregistered' %}.ai/repo-context.yaml{% endif %}"
   # Feature-dependent files. Empty rendered entries are ignored by Copier;
   # each exclusion is active only while its corresponding flag is disabled.
   - "{% if not oss_routing %}docs/us-oss-eligibility-matrix.md{% endif %}"
@@ -507,4 +533,6 @@ _skip_if_exists:
   - .claude/model-routing.json
   - .claude/mcp.json
   - .claude/hooks/session-start.sh
+  - .ai/repo-context.yaml
+  - .github/CODEOWNERS
   - ai-manifest.yaml
