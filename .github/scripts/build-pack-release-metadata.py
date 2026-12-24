@@ -38,7 +38,24 @@ def tag_sort_key(tag: str) -> tuple[int, int, int]:
     return parse_tag(tag)
 
 
-def previous_stable_tag(repo: Path, tag: str) -> str | None:
+def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    # `git merge-base --is-ancestor` exits 0 when true, 1 when false. Use it
+    # directly so we can distinguish "not an ancestor" from a git failure.
+    result = subprocess.run(
+        [
+            "git", "-C", str(repo), "merge-base", "--is-ancestor",
+            ancestor, descendant,
+        ],
+        capture_output=True, text=True, timeout=20,
+    )
+    if result.returncode in (0, 1):
+        return result.returncode == 0
+    raise subprocess.SubprocessError(
+        f"git merge-base --is-ancestor failed: {result.stderr.strip()}"
+    )
+
+
+def previous_stable_tag(repo: Path, tag: str, source_sha: str | None = None) -> str | None:
     target = parse_tag(tag)
     tags = []
     for candidate in git(repo, "tag", "--list", "v*").splitlines():
@@ -48,8 +65,16 @@ def previous_stable_tag(repo: Path, tag: str) -> str | None:
             continue
         if key < target:
             tags.append((key, candidate))
-    candidates = [name for _key, name in sorted(tags, reverse=True)]
-    return candidates[0] if candidates else None
+    for _key, name in sorted(tags, reverse=True):
+        if source_sha is None:
+            return name
+        try:
+            candidate_commit = commit_for_tag(repo, name)
+        except (ValueError, subprocess.SubprocessError):
+            continue
+        if is_ancestor(repo, candidate_commit, source_sha):
+            return name
+    return None
 
 
 def commit_for_tag(repo: Path, tag: str) -> str:
@@ -130,7 +155,7 @@ def resolve_inputs(args: argparse.Namespace) -> dict:
     archive_contents_sha256 = optional_hex_digest(args.archive_contents_sha256, "archive contents SHA256")
     if archive_contents_sha256 and sha256_gzip_contents(archive) != archive_contents_sha256:
         raise ValueError("archive contents do not match the qualified source digest")
-    previous_tag = args.previous_tag or previous_stable_tag(repo, args.tag)
+    previous_tag = args.previous_tag or previous_stable_tag(repo, args.tag, source)
     return {
         "repo": repo,
         "archive": archive,
@@ -226,7 +251,10 @@ def render_notes(metadata: dict) -> str:
         if metadata["changes"]["truncated"]:
             lines.append(f"- … truncated after {MAX_COMMITS} commits")
     else:
-        lines.append("- No commit summary is available because this release has no previous stable pin in the checkout.")
+        if previous is None:
+            lines.append("- No commit summary is available because this release has no previous stable pin in the checkout.")
+        else:
+            lines.append(f"- No new commits since the previous pin `{previous['tag']}`.")
     lines.append("")
     return "\n".join(lines)
 
