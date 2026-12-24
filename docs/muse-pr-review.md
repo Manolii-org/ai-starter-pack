@@ -86,11 +86,15 @@ Codex review.
    A clean answer must also show its work, or it is not a review. Its summary
    must describe the change (a stub such as "Placeholder" does not), and its
    `reviewed` list must name every changed file with a note on what was checked
-   (at least 40 of them in a larger diff). Otherwise Muse is asked once more,
-   within the same time limit. If the second answer falls short too, nothing is
-   posted, the run warns, and the head has no Muse coverage. A blocking answer
-   is always published. This check rejects empty and incomplete answers; it
-   cannot prove that a note is true.
+   (at least 40 of them in a larger diff). A path that `git` quotes inside its
+   header — one with control or non-ASCII characters — or one longer than 250
+   characters is never required: it cannot be named in a note, and a smaller
+   diff of only such paths is treated as already complete. Otherwise Muse is
+   asked once more, inside the same time limit and only when at least 60
+   seconds of that limit remain. If the second answer falls short too, nothing
+   is posted, the run warns, and the head has no Muse coverage. A blocking
+   answer is always published. This check rejects empty and incomplete answers;
+   it cannot prove that a note is true.
 9. Before publishing, the fallback re-checks the live PR the same way: head,
    hold labels, allowed base branch and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
