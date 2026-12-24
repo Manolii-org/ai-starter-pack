@@ -23,6 +23,31 @@ promote) while the **prod alias stays held**.
 apps, and this pack itself. Do not copy dirty-staging into Knowledge Layer,
 Lead-Converter, scrape, cryptotrading, or master.
 
+## Separate staging and production branches
+
+Repos that release from a long-lived `staging` branch to a separate production
+branch (`prod` or `main`) work **staging first**: the version bump and every fix
+land on `staging` before they reach production, so nothing has to be copied back.
+
+- **Default:** release PR straight from `staging`, after the bump has merged there.
+- **Release branch** (only when `staging` must keep moving): cut it from the
+  `staging` commit that already has the bump. Validation fixes land on `staging`
+  first, then are cherry-picked (`git cherry-pick -x`) onto the release branch.
+- **Urgent hotfix:** the one exception. Copy it back to `staging` the same day.
+
+Check a release candidate before opening its PR. It prints nothing when
+`staging` already has everything:
+
+```bash
+git fetch origin && git diff --stat origin/staging "$(git merge-tree --write-tree origin/staging HEAD | head -n1)"
+```
+
+Do **not** build automation that opens copy-back PRs: it needs a stored write
+credential to fix a problem this order avoids. An advisory warning on production
+PRs plus one reminder issue, both on the default `GITHUB_TOKEN`, is enough.
+
+## Adoption
+
 Do **not** bump consumer `@v*` pins for this language (G-P0). Do **not**
 activate Integration Admission on every PR as a Wave H default
 (`docs/contracts/integration-admission.md`).
