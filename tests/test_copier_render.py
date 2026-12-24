@@ -291,9 +291,9 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
         assert default_files - lean_files == lean_only
 
 
-@pytest.mark.parametrize(
-    ("flags", "expected"),
-    [
+def test_rendered_readme_counts_match_rendered_tree():
+    """Every advertised component count describes the selected render."""
+    cases = [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
               "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 48}),
         ({flag: "true" for flag in FEATURE_FLAGS},
@@ -311,31 +311,36 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
         ({"isolation_profile": "strict", "cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
               "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 48}),
-    ],
-)
-def test_rendered_readme_counts_match_rendered_tree(flags, expected):
-    """Every advertised component count describes the selected render."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        dst = Path(tmpdir) / "render"
-        dst.mkdir()
-        render(dst, **flags)
-        readme = (dst / "README-STARTER-PACK.md").read_text(encoding="utf-8")
-        locations = {
-            "Hooks": (".claude/hooks", "files"),
-            "Commands": (".claude/commands", "files"),
-            "Skills": (".claude/skills", "dirs"),
-            "Agents": (".claude/agents", "files"),
-            "Scripts": ("scripts", "files"),
-            "Husky": (".husky", "files"),
-            "CI": (".github/workflows", "files"),
-            "Docs": ("docs", "files"),
-        }
-        for label, count in expected.items():
-            directory, unit = locations[label]
-            entries = list((dst / directory).iterdir())
-            actual = sum(p.is_dir() if unit == "dirs" else p.is_file() for p in entries)
-            assert actual == count, f"test expectation drift for {label}"
-            assert re.search(rf"\*\*{label}\*\*.*\({actual} {unit}\)", readme)
+    ]
+
+    def check(case):
+        flags, expected = case
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dst = Path(tmpdir) / "render"
+            dst.mkdir()
+            render(dst, **flags)
+            readme = (dst / "README-STARTER-PACK.md").read_text(encoding="utf-8")
+            locations = {
+                "Hooks": (".claude/hooks", "files"),
+                "Commands": (".claude/commands", "files"),
+                "Skills": (".claude/skills", "dirs"),
+                "Agents": (".claude/agents", "files"),
+                "Scripts": ("scripts", "files"),
+                "Husky": (".husky", "files"),
+                "CI": (".github/workflows", "files"),
+                "Docs": ("docs", "files"),
+            }
+            for label, count in expected.items():
+                directory, unit = locations[label]
+                entries = list((dst / directory).iterdir())
+                actual = sum(p.is_dir() if unit == "dirs" else p.is_file() for p in entries)
+                assert actual == count, f"test expectation drift for {label}"
+                assert re.search(rf"\*\*{label}\*\*.*\({actual} {unit}\)", readme)
+
+    # The independent Copier renders dominate this lane; parallelism preserves
+    # the assertions while keeping each validation command inside its budget.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        list(pool.map(check, cases))
 
 
 def test_validation_layout_distribution_boundary(default_render, branded_render):
@@ -645,7 +650,7 @@ def test_component_map_rendered_install_upgrade_repeat_and_downgrade(tmp_path):
         assert git("status", "--porcelain") == ""
         return name
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(shapes)) as pool:
         assert sorted(pool.map(exercise, shapes)) == sorted(shapes)
 
 
