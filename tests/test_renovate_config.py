@@ -75,6 +75,29 @@ def test_pack_ref_inputs_track_the_uses_pin() -> None:
     assert examples and all(pattern.search(l) for l in examples)
 
 
+def test_pack_sha_inputs_track_the_worker_uses_pin() -> None:
+    """`pack_sha: <sha> # vX.Y.Z` must move with the worker reusable pin, or a
+    grouped release PR runs new worker YAML against old pack controller code."""
+    preset = json.loads((ROOT / "default.json").read_text())
+    manager = next(m for m in preset["customManagers"]
+                   if "pack_sha" in m["description"])
+    assert manager["depNameTemplate"] == "Manolii-org/ai-starter-pack"
+    assert manager["datasourceTemplate"] == "github-tags"
+    pattern = re.compile(manager["matchStrings"][0].replace("(?<", "(?P<"))
+    files = [re.compile(f.strip("/")) for f in manager["managerFilePatterns"]]
+    assert any(f.search(".github/workflows/codex-automation-worker.yml") for f in files)
+    assert not any(f.search("docs/codex-automation-worker.yml") for f in files)
+
+    sha = "4" * 40
+    for line in (f"      pack_sha: {sha} # v2.12.0",
+                 f"      pack_sha: '{sha}'  #v2.12.0"):
+        match = pattern.search(line)
+        assert match, line
+        assert (match.group("currentDigest"), match.group("currentValue")) == (sha, "v2.12.0")
+    assert not pattern.search("      pack_sha: v2.12.0")
+    assert not pattern.search(f"      pack_sha: {sha}")
+
+
 def test_pack_workflow_pins_are_converted_to_sha_pins() -> None:
     """Tag pins of pack reusables run whatever the tag points at today; the
     preset must make Renovate pin them to commit SHAs (github-actions only —
