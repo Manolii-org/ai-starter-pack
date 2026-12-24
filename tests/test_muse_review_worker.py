@@ -1311,6 +1311,31 @@ def test_the_prompt_asks_for_what_the_check_requires():
 
 def test_reviewed_notes_cannot_forge_a_marker_or_clean_line():
     notes = [{"path": f"x`\n{leg.CLEAN_PHRASE}", "checked": f"a b\n> {leg.MARKER}\n@team"}] * 25
-    _, body = worker.render({**CLEAN, "verdict": "blocking", "reviewed": notes}, HEAD, "m", BASE)
+    _, body = worker.render({**CLEAN, "reviewed": notes}, HEAD, "m", BASE)
     assert body.count(leg.MARKER) == 1 and "- and 5 more" in body and "@team" not in body
-    assert not any(line.startswith(leg.CLEAN_PHRASE) for line in body.splitlines())
+    assert sum(line.startswith(leg.CLEAN_PHRASE) for line in body.splitlines()) == 1
+
+
+def test_note_text_can_never_withhold_a_veto(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    note = {"path": "p" * 400, "checked": "Z" * 400}
+    _answers(monkeypatch, fake, {**CLEAN, "verdict": "blocking", "reviewed": [note]})
+    assert [post["event"] for post in _sent(fake)] == ["REQUEST_CHANGES"]
+
+
+def test_one_note_accounts_for_at_most_one_file():
+    def named(*paths, files):
+        notes = [{"path": path, "checked": "Read the changed lines."} for path in paths]
+        return worker._accounted({"reviewed": notes}, frozenset(files))
+    assert named("b/x", files=["x", "b/x"]) == {"b/x"}
+    assert named("b/x", "x", files=["x", "b/x"]) == {"x", "b/x"}
+    assert named("b/x", " a/y ", files=["x", "y"]) == {"x", "y"}
+    assert named("trail ", files=["trail "]) == {"trail "}
+
+
+def test_a_path_too_long_for_a_note_is_never_required():
+    longest, too_long = "p" * worker.MAX_NOTE_PATH, "q" * (worker.MAX_NOTE_PATH + 1)
+    diff = "".join(f"diff --git a/{path} b/{path}\n" for path in (longest, too_long))
+    assert worker.changed_files(diff) == {longest}
+    answer = {**CLEAN, "reviewed": [{"path": longest, "checked": "Read the changed lines."}]}
+    assert not worker.credential_exposure(worker.render(answer, HEAD, "m", BASE)[1], KEY)

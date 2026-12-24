@@ -66,6 +66,7 @@ MAX_JSON_BYTES = 8_000_000  # A review page can hold 100 long bot bodies; never 
 MIN_CLI = (1, 4, 9)
 MAX_FINDINGS = 20
 MAX_REVIEWED = 60
+MAX_NOTE_PATH = 250  # Below LONG_TOKEN, so a note path alone never withholds a review.
 REQUIRED_REVIEWED = 40  # A larger PR must account for at least this many of its files.
 SHOWN_REVIEWED = 20
 MIN_NOTE_WORDS = 3
@@ -123,7 +124,7 @@ SCHEMA = {
                 "additionalProperties": False,
                 "required": ["path", "checked"],
                 "properties": {
-                    "path": {"type": "string", "maxLength": 300},
+                    "path": {"type": "string", "maxLength": MAX_NOTE_PATH},
                     "checked": {"type": "string", "maxLength": 200},
                 },
             },
@@ -380,8 +381,9 @@ def changed_files(diff: str) -> frozenset[str]:
     """Changed paths from the diff's own headers.
 
     Content lines always start with ' ', '+', '-' or '\\', so PR text cannot add
-    a header. A path git quotes (control or non-ASCII characters) is left out:
-    it is never required, so it can never cost the PR a real review.
+    a header. A path git quotes (control or non-ASCII characters), or one longer
+    than a note may name, is left out: it is never required, so it can never
+    cost the PR a real review.
     """
     files = set()
     for line in diff.split("\n"):  # not splitlines(): \r or U+2028 inside PR text is not a new diff line
@@ -389,14 +391,20 @@ def changed_files(diff: str) -> frozenset[str]:
             files.add(_header_path(line[len("diff --git "):]))
         elif line.startswith("rename to ") and not line.startswith('rename to "'):
             files.add(line[len("rename to "):])
-    return frozenset(files - {""})
+    return frozenset(path for path in files if 0 < len(path) <= MAX_NOTE_PATH)
+
+
+def _named_file(path: str, files: frozenset[str]) -> str:
+    """The one changed file a note names: exactly, else without padding or a diff prefix."""
+    bare = path.strip()
+    unprefixed = bare[2:] if bare.startswith(("a/", "b/")) else bare
+    return next((name for name in (path, bare, unprefixed) if name in files), "")
 
 
 def _accounted(result: dict, files: frozenset[str]) -> set[str]:
     """The changed files the answer names with a real note on what was checked."""
-    named = {item["path"].strip() for item in result["reviewed"]
-             if leg.distinct_words(item["checked"]) >= MIN_NOTE_WORDS}
-    return {path for path in files if named & {path, f"a/{path}", f"b/{path}"}}
+    return {_named_file(item["path"], files) for item in result["reviewed"]
+            if leg.distinct_words(item["checked"]) >= MIN_NOTE_WORDS} - {""}
 
 
 def unaccounted(result: dict, files: frozenset[str]) -> str:
@@ -512,12 +520,15 @@ def credential_exposure(text: str, key: str) -> bool:
     return False
 
 
-def _reviewed_lines(reviewed: list) -> list[str]:
-    """What Muse says it checked, one neutral line per file."""
-    if not reviewed:
+def _reviewed_lines(reviewed: list, decided: str) -> list[str]:
+    """What Muse says it checked, one neutral line per file, on a clean review only.
+
+    A veto leaves them out, so it never depends on note text passing the credential screen.
+    """
+    if decided != "clean" or not reviewed:
         return []
     lines = ["", "Files checked:"]
-    lines += [f"- `{_flat(item['path'], 300).replace('`', '')}` {_flat(item['checked'], 200)}"
+    lines += [f"- `{_flat(item['path'], MAX_NOTE_PATH).replace('`', '')}` {_flat(item['checked'], 200)}"
               for item in reviewed[:SHOWN_REVIEWED]]
     if len(reviewed) > SHOWN_REVIEWED:
         lines.append(f"- and {len(reviewed) - SHOWN_REVIEWED} more")
@@ -537,7 +548,7 @@ def render(result: dict, head: str, model: str, base: str = "") -> tuple[str, st
         where = _flat(item["path"], 300) + (f":{item['line']}" if item["line"] is not None else "")
         lines.append(f"- **{item['severity']}** `{where.replace('`', '')}` {_flat(item['title'], 200)}"
                      f" — {_flat(item['detail'], 1500)}")
-    lines += _reviewed_lines(result["reviewed"])
+    lines += _reviewed_lines(result["reviewed"], decided)
     lines += ["", f"<sub>Model `{model}` · head `{head}` · subscription review</sub>", "",
               leg.MARKER, f"{leg.PUBLICATION_PREFIX}{json.dumps(meta, sort_keys=True, separators=(',', ':'))} -->"]
     if base:
