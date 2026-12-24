@@ -199,6 +199,7 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     artifact_index = names.index("Upload component impact evidence")
     assert validate_index < impact_index < planner_index < artifact_index
     assert plan_steps[impact_index]["uses"] == "$/.github/actions/component-impact"
+    assert plan_steps[impact_index]["with"]["component_map_script"] == ".integration-admission-pack/scripts/ci/component_map.py"
     assert plan_steps[impact_index]["if"] == "${{ steps.component-map.outputs.valid == 'true' }}"
     assert plan_steps[artifact_index]["if"] == plan_steps[impact_index]["if"]
 
@@ -215,7 +216,10 @@ def test_component_impact_action_script_executes_against_pinned_runtime(tmp_path
     summary = project / "step-summary.md"
     summary.touch()
     metadata = yaml.safe_load((ROOT / ".github/actions/component-impact/action.yml").read_text())
-    assert metadata["inputs"]["component_map_script"]["default"] == ".integration-admission-pack/scripts/ci/component_map.py"
+    assert metadata["inputs"]["component_map_script"] == {
+        "description": "Repository-relative trusted component-map runtime path.",
+        "required": True,
+    }
     step = metadata["runs"]["steps"][0]
     action_script = step["run"]
     env = {

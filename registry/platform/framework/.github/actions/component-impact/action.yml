@@ -18,7 +18,7 @@ inputs:
     default: .integration-admission/component-impact.md
   component_map_script:
     description: Repository-relative trusted component-map runtime path.
-    default: .integration-admission-pack/scripts/ci/component_map.py
+    required: true
 runs:
   using: composite
   steps:
