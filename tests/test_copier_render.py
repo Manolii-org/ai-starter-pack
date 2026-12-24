@@ -445,6 +445,7 @@ def test_release_capability_distribution_boundary(default_render, branded_render
         "schemas/release-manifest.v2.schema.json",
         "schemas/release-source-policy.v1.schema.json",
         "schemas/release-adoption.v1.schema.json",
+        ".github/actions/component-impact/action.yml",
         ".github/actions/validate-release-manifest/action.yml",
         ".github/actions/validate-release-manifest/release_manifest.py",
         ".github/actions/validate-release-manifest/release_state.py",
@@ -570,7 +571,7 @@ def test_component_map_rendered_install_upgrade_repeat_and_downgrade(default_ren
         original_generated = generated_path.read_bytes()
 
         upgraded = json.loads(map_path.read_text())
-        component = upgraded["components"][sorted(upgraded["components"])[0]]
+        component = upgraded["components"][min(upgraded["components"])]
         component.setdefault("inputs", []).append("uv.lock")
         map_path.write_text(json.dumps(upgraded, indent=2, sort_keys=True) + "\n")
         run("compile", "--root", project, "--map", map_path, "--output", generated_path)

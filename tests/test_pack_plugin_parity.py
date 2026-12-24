@@ -102,6 +102,9 @@ def test_component_map_distribution_has_no_drift() -> None:
         assert (ROOT / prefix / "schemas/component-map.v1.schema.json").read_bytes() == (
             ROOT / "schemas/component-map.v1.schema.json"
         ).read_bytes()
+        assert (ROOT / prefix / ".github/actions/component-impact/action.yml").read_bytes() == (
+            ROOT / ".github/actions/component-impact/action.yml"
+        ).read_bytes()
 
 
 def test_review_evidence_and_companion_ship_without_drift():

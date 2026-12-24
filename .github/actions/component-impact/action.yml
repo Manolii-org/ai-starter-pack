@@ -1,0 +1,53 @@
+name: Component impact report
+description: Emit deterministic report-only component impact evidence without executing component checks.
+inputs:
+  component_map_path:
+    description: Repository-relative project component map path.
+    required: true
+  config_path:
+    description: Repository-relative generated integration-admission config path.
+    required: true
+  changed_files_json:
+    description: JSON array of changed repository-relative files.
+    default: .integration-admission/changed.json
+  output_json:
+    description: Machine-readable impact report destination.
+    default: .integration-admission/component-impact.json
+  output_markdown:
+    description: Markdown impact report destination.
+    default: .integration-admission/component-impact.md
+runs:
+  using: composite
+  steps:
+    - name: Emit report-only impact evidence
+      shell: bash -euo pipefail {0}
+      env:
+        COMPONENT_MAP_SCRIPT: ${{ github.action_path }}/../../../scripts/ci/component_map.py
+        COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
+        CONFIG_PATH: ${{ inputs.config_path }}
+        CHANGED_FILES_JSON: ${{ inputs.changed_files_json }}
+        OUTPUT_JSON: ${{ inputs.output_json }}
+        OUTPUT_MARKDOWN: ${{ inputs.output_markdown }}
+      run: |
+        if [ ! -f "$COMPONENT_MAP_SCRIPT" ]; then
+          echo "::error::Pinned component-map runtime is unavailable at ${COMPONENT_MAP_SCRIPT}."
+          exit 1
+        fi
+        set +e
+        python3 "$COMPONENT_MAP_SCRIPT" impact \
+          --root . --map "$COMPONENT_MAP_PATH" \
+          --changed-files-json "$CHANGED_FILES_JSON" \
+          --generated-path "$CONFIG_PATH" \
+          --output "$OUTPUT_JSON" \
+          --summary "$OUTPUT_MARKDOWN"
+        status=$?
+        set -e
+        if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+          echo "::error::Component impact report generation failed (status ${status})."
+          exit "$status"
+        fi
+        echo "### Component impact" >> "$GITHUB_STEP_SUMMARY"
+        echo '<details><summary>Report-only dependency impact</summary>' >> "$GITHUB_STEP_SUMMARY"
+        echo >> "$GITHUB_STEP_SUMMARY"
+        python3 -c 'import os; s=open(os.environ["OUTPUT_MARKDOWN"], encoding="utf-8").read(); truncated=len(s)>65536; h=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); h.write(s[:65536]); h.write("\n\n_Truncated; see the workflow artifact for the complete report._\n" if truncated else ""); h.close()'
+        echo '</details>' >> "$GITHUB_STEP_SUMMARY"

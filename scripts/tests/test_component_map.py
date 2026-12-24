@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,9 @@ def test_shipped_schema_is_valid_and_accepts_synthetic_project_shapes():
     example = json.loads((ROOT / "config/component-map.example.json").read_text())
     assert list(validator.iter_errors(example)) == []
     assert component_map.validate_component_map(example, verify_pins=False)["components"]["app"]
+    invalid = json.loads((FIXTURES / "simple-app/component-map.json").read_text())
+    invalid["components"]["app"]["paths"] = ["../outside.py"]
+    assert list(validator.iter_errors(invalid))
 
 
 @pytest.mark.parametrize("name", ["simple-app", "workspace", "api-worker", "mobile-client", "validation-only"])
@@ -74,7 +78,7 @@ def test_project_shape_install_upgrade_repeat_and_downgrade(tmp_path, name):
     original_generated = generated_path.read_bytes()
 
     upgraded = json.loads(map_path.read_text())
-    component = upgraded["components"][sorted(upgraded["components"])[0]]
+    component = upgraded["components"][min(upgraded["components"])]
     component.setdefault("inputs", []).append("uv.lock")
     map_path.write_text(json.dumps(upgraded, indent=2, sort_keys=True) + "\n")
     compile_map()
@@ -142,11 +146,28 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     assert "scripts/ci/component_map.py" in workflow
     assert "--check-generated" in workflow
     assert "Emit report-only component impact evidence" in workflow
+    assert "./.integration-admission-pack/.github/actions/component-impact" in workflow
+    assert ".github/actions/component-impact/action.yml" in workflow
     assert "component-impact.json" in workflow
     assert "component-impact.md" in workflow
-    assert "GITHUB_STEP_SUMMARY" in workflow
     assert "hand-written admission config remains supported" in workflow
     assert "SHADOW" in workflow
+
+    action = (ROOT / ".github/actions/component-impact/action.yml").read_text()
+    assert "GITHUB_STEP_SUMMARY" in action
+    assert "python3 \"$COMPONENT_MAP_SCRIPT\" impact" in action
+
+    parsed = yaml.safe_load(workflow)
+    plan_steps = parsed["jobs"]["plan"]["steps"]
+    names = [step.get("name", "") for step in plan_steps]
+    validate_index = names.index("Validate candidate component map and generated config")
+    impact_index = names.index("Emit report-only component impact evidence")
+    planner_index = names.index("Plan admission")
+    artifact_index = names.index("Upload component impact evidence")
+    assert validate_index < impact_index < planner_index < artifact_index
+    assert plan_steps[impact_index]["uses"] == "./.integration-admission-pack/.github/actions/component-impact"
+    assert plan_steps[impact_index]["if"] == "${{ steps.component-map.outputs.valid == 'true' }}"
+    assert plan_steps[artifact_index]["if"] == plan_steps[impact_index]["if"]
 
 
 def test_api_worker_explicit_invalidation_and_pinned_external_contract(tmp_path):
@@ -235,6 +256,32 @@ def test_alias_resolution_and_duplicate_active_alias_rejection(tmp_path):
     changed["components"]["other"]["aliases"] = ["simpleweb"]
     with pytest.raises(component_map.ComponentMapError, match="duplicated"):
         component_map.validate_component_map(changed, root=root)
+
+
+@pytest.mark.parametrize(
+    ("field", "pattern"),
+    [
+        ("paths", "../outside.py"),
+        ("paths", "/absolute.py"),
+        ("inputs", "src\\\\input.py"),
+        ("inputs", "src//input.py"),
+    ],
+)
+def test_non_portable_path_patterns_fail_closed(tmp_path, field, pattern):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    value["components"]["app"][field] = [pattern]
+    with pytest.raises(component_map.ComponentMapError, match="portable|canonical"):
+        component_map.validate_component_map(value, root=root)
+
+
+def test_impact_input_bounds_fail_closed(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    with pytest.raises(component_map.ComponentMapError, match="changed files exceed"):
+        component_map.build_impact(value, [f"src/{index}.py" for index in range(component_map.MAX_CHANGED_FILES + 1)])
+    with pytest.raises(component_map.ComponentMapError, match="stay inside"):
+        component_map.build_impact(value, ["../outside.py"])
 
 
 def test_dependency_cycle_unknown_reference_and_retired_contract_fail_closed(tmp_path):

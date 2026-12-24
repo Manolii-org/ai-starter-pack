@@ -78,6 +78,7 @@ jobs:
           sparse-checkout: |
             scripts/ci/integration_admission.py
             scripts/ci/component_map.py
+            .github/actions/component-impact/action.yml
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -155,29 +156,13 @@ jobs:
 
       - name: Emit report-only component impact evidence
         if: ${{ steps.component-map.outputs.valid == 'true' }}
-        env:
-          COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
-          CONFIG_PATH: ${{ inputs.config_path }}
-        shell: bash -euo pipefail {0}
-        run: |
-          set +e
-          python3 .integration-admission-pack/scripts/ci/component_map.py impact \
-            --root . --map "$COMPONENT_MAP_PATH" \
-            --changed-files-json .integration-admission/changed.json \
-            --generated-path "$CONFIG_PATH" \
-            --output .integration-admission/component-impact.json \
-            --summary .integration-admission/component-impact.md
-          status=$?
-          set -e
-          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
-            echo "::error::Component impact report generation failed (status ${status})."
-            exit "$status"
-          fi
-          echo "### Component impact" >> "$GITHUB_STEP_SUMMARY"
-          echo '<details><summary>Report-only dependency impact</summary>' >> "$GITHUB_STEP_SUMMARY"
-          echo >> "$GITHUB_STEP_SUMMARY"
-          python3 -c 'import os; s=open(".integration-admission/component-impact.md", encoding="utf-8").read(); truncated=len(s)>65536; h=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); h.write(s[:65536]); h.write("\n\n_Truncated; see the workflow artifact for the complete report._\n" if truncated else ""); h.close()'
-          echo '</details>' >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.integration-admission-pack/.github/actions/component-impact
+        with:
+          component_map_path: ${{ inputs.component_map_path }}
+          config_path: ${{ inputs.config_path }}
+          changed_files_json: .integration-admission/changed.json
+          output_json: .integration-admission/component-impact.json
+          output_markdown: .integration-admission/component-impact.md
 
       - name: Plan admission
         id: plan

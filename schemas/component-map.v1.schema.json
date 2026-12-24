@@ -15,7 +15,7 @@
     "global_invalidators": {
       "type": "array",
       "maxItems": 1024,
-      "items": {"type": "string", "minLength": 1},
+      "items": {"$ref": "#/$defs/relativeFile"},
       "uniqueItems": true,
       "default": []
     },
@@ -51,6 +51,8 @@
     "relativeFile": {
       "type": "string",
       "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^\\S(?:.*\\S)?$",
       "not": {"pattern": "(^|/)(\\.|\\.\\.)(/|$)|^/|/$|\\\\|//"}
     },
     "relativePath": {
@@ -90,11 +92,17 @@
         "paths": {
           "type": "array",
           "maxItems": 1024,
-          "items": {"type": "string", "minLength": 1},
+          "items": {"$ref": "#/$defs/relativeFile"},
           "uniqueItems": true,
           "minItems": 1
         },
-        "inputs": {"$ref": "#/$defs/stringList"},
+        "inputs": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {"$ref": "#/$defs/relativeFile"},
+          "uniqueItems": true,
+          "default": []
+        },
         "checks": {
           "type": "array",
           "maxItems": 1024,

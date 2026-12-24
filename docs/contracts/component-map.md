@@ -15,6 +15,8 @@ release, deploy, mutate a service, or grant any provider authority.
 - `schemas/component-map.v1.schema.json` — external editor/schema contract.
 - `scripts/ci/component_map.py` — stdlib-only offline validator, compiler, impact planner,
   explainer and replay checker.
+- `.github/actions/component-impact/action.yml` — thin pinned report-only CI caller; it emits
+  the machine report, Markdown explanation and bounded workflow summary without executing checks.
 
 A simple application can start with one component:
 
@@ -54,7 +56,11 @@ repository. An external contract names its producer and a pinned in-repository s
 a lowercase hex SHA-256. Validation fails if that file is absent, escapes the repository, is
 symlinked, is too large, or no longer matches the pin. Declaration size, nesting depth,
 component count, contract count and total pinned snapshot bytes are bounded because candidate
-input is untrusted.
+input is untrusted. Path and input patterns are portable forward-slash repository-relative
+globs of at most 1024 characters: absolute paths, Windows separators, dot traversal, empty
+segments and surrounding whitespace fail closed before any filesystem use. Impact input is
+limited to 4096 distinct changed files; larger inputs fail closed rather than consuming the
+trusted planning lane.
 
 `retired` components remain useful history but are not executable. They cannot hold active
 deployment targets, own contracts, or satisfy active references. Active aliases must be
