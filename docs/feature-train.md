@@ -30,8 +30,8 @@ branch (`prod` or `main`) work **staging first**: the version bump and every fix
 land on `staging` before they reach production, so nothing has to be copied back.
 
 - **Default:** release PR straight from `staging`, after the bump has merged there.
-  Use a merge commit, not a squash: a squash hides the shared history, so the
-  next release conflicts.
+  Use a merge commit, not a squash: a squash hides the shared history, so later
+  releases can conflict.
 - **Release branch** (only when `staging` must keep moving): cut it from the
   `staging` commit that already has the bump. Validation fixes land on `staging`
   first, then are cherry-picked (`git cherry-pick -x`) onto the release branch.
@@ -53,7 +53,10 @@ a release branch is missing something newer on `staging`; that is normal after a
 freeze.
 
 After a hotfix, run the same check with `origin/<production branch>` in place of
-`HEAD`, and treat the copy-back as done only when it lists nothing.
+`HEAD`, and treat the copy-back as done only when it lists nothing. One case it
+cannot see: if the hotfix undoes a change that is also on `staging`, revert that
+change on `staging` too and confirm it by hand. Otherwise the next release ships
+it again.
 
 Do **not** build automation that opens copy-back PRs. A PR opened with the default
 `GITHUB_TOKEN` does not start the normal CI checks, so it needs a separate stored
