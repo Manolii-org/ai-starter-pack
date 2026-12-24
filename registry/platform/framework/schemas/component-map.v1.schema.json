@@ -118,16 +118,6 @@
         "lifecycle": {"enum": ["active", "deprecated", "retired"]},
         "lane": {"type": "string", "minLength": 1, "default": "default"},
         "working_directory": {"$ref": "#/$defs/relativePath", "default": "."},
-        "evidence_policy": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "reuse": {"enum": ["provenance_bound", "exact_only", "never"]},
-            "stale_after_days": {"type": "integer", "minimum": 1, "maximum": 3650},
-            "required": {"$ref": "#/$defs/stringList"}
-          },
-          "default": {"reuse": "provenance_bound", "stale_after_days": 7, "required": []}
-        },
         "deployment_targets": {
           "type": "array",
           "maxItems": 256,

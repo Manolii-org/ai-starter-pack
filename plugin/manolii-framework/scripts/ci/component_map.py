@@ -196,25 +196,6 @@ def _validate_source(value: Any, component: str, repository: str) -> dict[str, s
     return {"repository": source_repository, "path": source_path}
 
 
-def _validate_evidence(value: Any, component: str) -> dict[str, Any]:
-    where = f"components.{component}.evidence_policy"
-    if value is None:
-        return {"reuse": "provenance_bound", "stale_after_days": 7, "required": []}
-    if not isinstance(value, dict) or set(value) - {"reuse", "stale_after_days", "required"}:
-        raise ComponentMapError(f"{where} has unknown keys or is not an object")
-    result = {
-        "reuse": value.get("reuse", "provenance_bound"),
-        "stale_after_days": value.get("stale_after_days", 7),
-        "required": value.get("required", []),
-    }
-    if result["reuse"] not in {"provenance_bound", "exact_only", "never"}:
-        raise ComponentMapError(f"{where}.reuse must be provenance_bound, exact_only or never")
-    if not isinstance(result["stale_after_days"], int) or isinstance(result["stale_after_days"], bool) or not 1 <= result["stale_after_days"] <= 3650:
-        raise ComponentMapError(f"{where}.stale_after_days must be an integer from 1 to 3650")
-    result["required"] = _strings(result["required"], f"{where}.required")
-    return result
-
-
 def _validate_targets(value: Any, component: str) -> list[dict[str, Any]]:
     where = f"components.{component}.deployment_targets"
     if value is None:
@@ -344,7 +325,7 @@ def validate_component_map(raw: Any, *, root: Path | None = None, verify_pins: b
     component_keys = {
         "application", "type", "owner", "source", "paths", "inputs", "checks", "depends_on",
         "invalidates", "exports_contracts", "consumes_contracts", "aliases", "lifecycle",
-        "lane", "working_directory", "evidence_policy", "deployment_targets", "recovery_reference",
+        "lane", "working_directory", "deployment_targets", "recovery_reference",
     }
     for component_id, value in components.items():
         _identifier(component_id, f"component id {component_id!r}")
@@ -390,7 +371,6 @@ def validate_component_map(raw: Any, *, root: Path | None = None, verify_pins: b
             "working_directory": _safe_relative(
                 value.get("working_directory", "."), f"{where}.working_directory", allow_dot=True
             ),
-            "evidence_policy": _validate_evidence(value.get("evidence_policy"), component_id),
             "deployment_targets": _validate_targets(value.get("deployment_targets"), component_id),
         }
         for key in ("application", "type", "owner", "lane"):
@@ -400,9 +380,8 @@ def validate_component_map(raw: Any, *, root: Path | None = None, verify_pins: b
             raise ComponentMapError(f"{where}.lifecycle must be active, deprecated or retired")
         if component_id in component["depends_on"] or component_id in component["invalidates"]:
             raise ComponentMapError(f"{where} must not reference itself")
-        for key in ("evidence_policy", "deployment_targets"):
-            if key in value and value[key] is None:
-                raise ComponentMapError(f"{where}.{key} must not be null")
+        if "deployment_targets" in value and value["deployment_targets"] is None:
+            raise ComponentMapError(f"{where}.deployment_targets must not be null")
         if value.get("recovery_reference") is not None:
             component["recovery_reference"] = _safe_relative(
                 value["recovery_reference"], f"{where}.recovery_reference"
@@ -669,7 +648,6 @@ def _component_report(component: dict[str, Any], reasons: set[str], matched: lis
         "exports_contracts": sorted(component["exports_contracts"]),
         "consumes_contracts": sorted(component["consumes_contracts"]),
         "aliases": sorted(component["aliases"]),
-        "evidence_policy": component["evidence_policy"],
         "deployment_targets": component["deployment_targets"],
     }
     if "recovery_reference" in component:
@@ -778,7 +756,6 @@ def build_impact(
             "application": component_map["components"][name]["application"],
             "owner": component_map["components"][name]["owner"],
             "deployment_targets": component_map["components"][name]["deployment_targets"],
-            "evidence_policy": component_map["components"][name]["evidence_policy"],
             "selection": "initial" if reasons.get(name, set()) & {"direct_path_match", "explicit_selection"} else "dependent_evidence",
             "reasons": sorted(reasons.get(name, set())),
             **({"recovery_reference": component_map["components"][name]["recovery_reference"]}
@@ -1119,11 +1096,6 @@ def main(argv: list[str] | None = None) -> int:
                         "consumes_contracts": [],
                         "aliases": [],
                         "lifecycle": "active",
-                        "evidence_policy": {
-                            "reuse": "provenance_bound",
-                            "stale_after_days": 7,
-                            "required": [],
-                        },
                         "deployment_targets": [],
                     }
                 },
