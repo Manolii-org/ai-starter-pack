@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Amp is now a supported coding-platform provider and native-guidance surface: `agent-check.py --provider amp`, the finalise gate accepts `--hook amp` (Claude-shaped payloads, deny exits 2), schema enums (`ai-manifest`, `registry-scope`) gain `amp`, and native guidance delivers operational skills to `.agents/skills` for Amp consumers. `pr_ownership_sweep.py` default prefixes gain `amp/`. Additive; no existing surface changes. The Amp project plugin itself is generated in the master repo by `scripts/generate-amp-plugin.py` (see `docs/amp-parity.md` there); it is not part of this pack.
+
 - Muse reuses a published comparison across a forward base push when the head and merge base are unchanged. The base-bound merge reader accepts the same GitHub proof with repository read access and requires an exact tip otherwise. Ambiguous comparison markers cannot establish coverage. Failed cleanup of older vetoes warns without discarding current coverage. A failed Muse install, key lookup or provider call now reports `reviewed=false` without failing the advisory caller. The review step runs only after a successful pinned install.
 
 - Muse Code fallback keeps a review across a base move only when the PR's diff is unchanged. Besides the base tip being strictly ahead of the admitted base, the head's merge base with the live tip must equal its merge base with the admitted base. Otherwise the base absorbed commits the PR carried (an earlier stacked change landing first), the PR's diff shrank, and a review of the admitted comparison could veto code no longer in the PR; the run stops instead. An unreadable merge base also stops it.

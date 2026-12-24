@@ -18,12 +18,12 @@ from time import monotonic
 NAMES = ("adaptable-development", "design-feature-adoption", "compatibility-improvement")
 CONTINUATION = "autonomy-follow-through"
 RELEASE_VERIFICATION = "release-verification"
-OPERATIONAL_SURFACE_ROOTS = {"codex": ".agents/skills", "cursor": ".cursor/skills"}
+OPERATIONAL_SURFACE_ROOTS = {"codex": ".agents/skills", "cursor": ".cursor/skills", "amp": ".agents/skills"}
 LOCK = ".ai/native-guidance-lock.json"
 BEGIN = b"<!-- ai-starter-pack:development-policy:begin -->"
 END = b"<!-- ai-starter-pack:development-policy:end -->"
 SCHEMA = "native-guidance/v1"
-SURFACES = {"claude-code", "codex", "cursor", "devin"}
+SURFACES = {"claude-code", "codex", "cursor", "devin", "amp"}
 
 
 def digest(data: bytes) -> str:
@@ -267,7 +267,7 @@ def _resolve(args, root, resolver, manifest, registry, index):
         if surface not in SURFACES:
             print(f"  note    surface '{surface}' is advisory-only for native guidance")
     if not surfaces:
-        raise ValueError("native policy supports claude-code, codex, cursor and devin only")
+        raise ValueError("native policy supports claude-code, codex, cursor, devin and amp only")
     plan = resolver.Plan()
     for req in manifest["requires"]:
         resolver.plan_requirement(req["plugin"], req["ref"], str(manifest["universe"]),

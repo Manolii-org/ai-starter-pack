@@ -2022,7 +2022,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--base")
-    parser.add_argument("--provider", choices=["claude", "codex", "cursor", "devin", "unknown"], default="unknown")
+    parser.add_argument("--provider", choices=["claude", "codex", "cursor", "devin", "amp", "unknown"], default="unknown")
     parser.add_argument("--plan", "--dry-run", dest="plan", action="store_true")
     parser.add_argument("--select-only", action="store_true", help="with --plan, classify without tool probes or readiness evidence")
     parser.add_argument("--provision", action="store_true", help="install selected development dependencies once per input/tool digest")

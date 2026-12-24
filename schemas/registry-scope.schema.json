@@ -27,7 +27,7 @@
     "description": { "type": "string" },
     "surfaces": {
       "type": "array",
-      "items": { "enum": ["claude-code", "devin", "cursor", "codex", "openhands"] },
+      "items": { "enum": ["claude-code", "devin", "cursor", "codex", "openhands", "amp"] },
       "uniqueItems": true
     },
     "promotion_policy": {
