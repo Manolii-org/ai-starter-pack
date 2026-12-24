@@ -10,6 +10,7 @@ import review_independence as ri
 
 @pytest.mark.parametrize(("texts", "expected"), [
     (("body\n\nX-Originating-Agent: codex\n",), "codex"),
+    (("X-Originating-Agent: amp",), "amp"),
     (("X-Originating-Agent: claude-web",), "claude"),
     (("X-Originating-Agent: cursor-cloud",), "cursor"),
     (("X-Originating-Agent: managed-cli",), ri.UNKNOWN),
@@ -53,6 +54,8 @@ def test_reviewers_exclude_the_author(author, order, expected):
 def test_hold_only_when_this_lane_would_review_its_own_change():
     assert ri.hold(["codex"], "X-Originating-Agent: claude-web") is None
     assert ri.hold(["codex"], "no trailers") is None
+    # Amp-authored work is reviewed by Codex, never held as its own reviewer.
+    assert ri.hold(["codex"], "X-Originating-Agent: amp") is None
     assert ri.hold(["codex"], "X-Originating-Agent: codex") == {
         "state": "held", "reason": ri.REASON, "authoring_provider": "codex"}
     # Unknown author: treated as possibly the reviewer.
