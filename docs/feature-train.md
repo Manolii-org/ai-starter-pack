@@ -45,11 +45,18 @@ git fetch origin && git diff --stat origin/staging "$(git merge-tree --write-tre
 
 A listed file is either missing from `staging` or edited on both sides (a
 conflict), so look before copying anything. A change `staging` has since reverted
-is not listed: confirm that it should still ship.
+is not listed: confirm that it should still ship. The check does not say whether
+a release branch is missing something newer on `staging`; that is normal after a
+freeze.
 
-Do **not** build automation that opens copy-back PRs: it needs a stored write
-credential to fix a problem this order avoids. An advisory warning on production
-PRs plus one reminder issue, both on the default `GITHUB_TOKEN`, is enough.
+After a hotfix, run the same check with `origin/<production branch>` in place of
+`HEAD`, and treat the copy-back as done only when it lists nothing.
+
+Do **not** build automation that opens copy-back PRs. A PR opened with the default
+`GITHUB_TOKEN` does not start the normal CI checks, so it needs a separate stored
+write credential, all to fix a problem this order avoids. An advisory warning on
+production PRs (read-only) plus one reminder issue that stays open until the
+copy-back lands (`issues: write`) is enough; the default token covers both.
 
 ## Adoption
 
