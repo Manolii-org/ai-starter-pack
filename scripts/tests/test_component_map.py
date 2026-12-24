@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,9 @@ def test_reusable_workflow_validates_map_without_changing_handwritten_adoption()
     action = (ROOT / ".github/actions/component-impact/action.yml").read_text()
     assert "GITHUB_STEP_SUMMARY" in action
     assert "python3 \"$COMPONENT_MAP_SCRIPT\" impact" in action
+    action_script = yaml.safe_load(action)["runs"]["steps"][0]["run"]
+    syntax = subprocess.run(["bash", "-n"], input=action_script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
 
     parsed = yaml.safe_load(workflow)
     plan_steps = parsed["jobs"]["plan"]["steps"]

@@ -30,6 +30,8 @@ MAX_LIST_ITEMS = 1024
 MAX_TARGET_ITEMS = 256
 MAX_JSON_INPUT_BYTES = 10 * 1024 * 1024
 MAX_JSON_DEPTH = 128
+MAX_CHANGED_FILES = 4096
+MAX_PATH_CHARS = 1024
 _IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -78,8 +80,8 @@ def _strings(value: Any, where: str, *, nonempty: bool = False) -> list[str]:
 
 
 def _safe_relative(value: Any, where: str, *, allow_dot: bool = False) -> str:
-    if not isinstance(value, str) or not value:
-        raise ComponentMapError(f"{where} must be a non-empty relative path")
+    if not isinstance(value, str) or not value or value != value.strip() or len(value) > MAX_PATH_CHARS:
+        raise ComponentMapError(f"{where} must be a non-empty portable relative path within {MAX_PATH_CHARS} characters")
     if "\\" in value or value.startswith("/"):
         raise ComponentMapError(f"{where} must use portable forward-slash relative paths")
     parts = value.split("/")
@@ -90,6 +92,25 @@ def _safe_relative(value: Any, where: str, *, allow_dot: bool = False) -> str:
     if value != "." and any(part == "." for part in parts):
         raise ComponentMapError(f"{where} must not contain redundant dot segments")
     return value
+
+
+def _safe_pattern(value: Any, where: str) -> str:
+    """Validate a portable repository-relative glob without accessing the filesystem."""
+    if not isinstance(value, str) or not value or value != value.strip() or len(value) > MAX_PATH_CHARS:
+        raise ComponentMapError(f"{where} entries must be non-empty portable path patterns within {MAX_PATH_CHARS} characters")
+    if "\\" in value or value.startswith("/"):
+        raise ComponentMapError(f"{where} entries must use portable forward-slash relative paths")
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ComponentMapError(f"{where} entries must be canonical and stay inside the repository")
+    return value
+
+
+def _patterns(value: Any, where: str, *, nonempty: bool = False) -> list[str]:
+    return [
+        _safe_pattern(item, where)
+        for item in _strings(value, where, nonempty=nonempty)
+    ]
 
 
 def _identifier(value: Any, where: str) -> str:
@@ -274,7 +295,7 @@ def validate_component_map(raw: Any, *, root: Path | None = None, verify_pins: b
         raise ComponentMapError("required_context must be a non-empty string")
     if result["unknown_paths"] not in {"block", "all"}:
         raise ComponentMapError("unknown_paths must be block or all")
-    result["global_invalidators"] = _strings(
+    result["global_invalidators"] = _patterns(
         result["global_invalidators"], "global_invalidators"
     )
 
@@ -341,8 +362,8 @@ def validate_component_map(raw: Any, *, root: Path | None = None, verify_pins: b
             "type": value["type"],
             "owner": value["owner"],
             "source": _validate_source(value["source"], component_id, repository),
-            "paths": _strings(value["paths"], f"{where}.paths", nonempty=True),
-            "inputs": _strings(value.get("inputs", []), f"{where}.inputs"),
+            "paths": _patterns(value["paths"], f"{where}.paths", nonempty=True),
+            "inputs": _patterns(value.get("inputs", []), f"{where}.inputs"),
             "checks": _strings(value["checks"], f"{where}.checks", nonempty=True),
             "depends_on": [
                 _identifier(item, f"{where}.depends_on entry")
@@ -664,6 +685,10 @@ def build_impact(
     selected = selected or []
     if any(not isinstance(path, str) or not path for path in changed):
         raise ComponentMapError("changed files must be non-empty strings")
+    if len(set(changed)) > MAX_CHANGED_FILES:
+        raise ComponentMapError(f"changed files exceed {MAX_CHANGED_FILES} entries")
+    for path in changed:
+        _safe_relative(path, "changed files")
     if any(not isinstance(name, str) or not name for name in selected):
         raise ComponentMapError("selected components must be non-empty strings")
     changed = sorted(set(changed))
