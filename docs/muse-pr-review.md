@@ -82,6 +82,15 @@ Codex review.
    PR code is never checked out or executed.
 8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
+
+   A clean answer must also show its work, or it is not a review. Its summary
+   must describe the change (a stub such as "Placeholder" does not), and its
+   `reviewed` list must name every changed file with a note on what was checked
+   (at least 40 of them in a larger diff). Otherwise Muse is asked once more,
+   within the same time limit. If the second answer falls short too, nothing is
+   posted, the run warns, and the head has no Muse coverage. A blocking answer
+   is always published. This check rejects empty and incomplete answers; it
+   cannot prove that a note is true.
 9. Before publishing, the fallback re-checks the live PR the same way: head,
    hold labels, allowed base branch and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
@@ -286,7 +295,10 @@ The leg trusts a review only when all of these hold:
   - `<!-- muse-pr-review:v1 -->`;
   - exactly one typed publication line naming the same head;
   - for a clean verdict, the exact line
-    `Muse Code found no blocking issues on this commit.`
+    `Muse Code found no blocking issues on this commit.`;
+  - for a clean verdict with no findings, a summary of at least five different
+    words. A stub is no evidence, including one an older worker published, so
+    a rerun of the fallback reviews that head again.
 
 The publisher renders every line of model text on a single flattened line, with:
 
