@@ -716,6 +716,7 @@
       "commands": [
         [
           ".ai/agent-checks/release-venv/bin/python",
+          "-B",
           "-m",
           "pytest",
           "tests/test_protected_review.py",

@@ -29,7 +29,10 @@ def write_scanner_contract(directory):
 def load(path=ROOT / 'scripts/lib/sast_evidence.py'):
     spec = importlib.util.spec_from_file_location('sast_test_' + hashlib.sha256(str(path).encode()).hexdigest(), path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Generated plugin/registry copies are immutable public inputs. Execute the
+    # trusted bytes without writing bytecode beside them; an ignored __pycache__
+    # is still an extra file to the delivery-component verifier.
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
     return module
 
 
@@ -320,6 +323,7 @@ def test_generated_producer_verifier_is_identical(layout, source, tmp_path):
     if not other.exists():
         pytest.skip('generated helper absent from this rendered consumer')
     assert other.read_bytes() == (ROOT/'scripts/lib/sast_evidence.py').read_bytes()
+    bytecode_before = set(other.parent.rglob('*.pyc'))
     module = load(other)
     root, env, _ = source
     run, calls = fake_run(module, findings=True)
@@ -328,6 +332,7 @@ def test_generated_producer_verifier_is_identical(layout, source, tmp_path):
     raw = (directory/'sast-evidence.json').read_bytes()
     verified = module.verify(root, directory, env, module.digest(raw), evidence['findings_sha256'], 'success')
     assert verified['complete'] is True and len(verified['entries']) == 4 and len(calls) == 4
+    assert set(other.parent.rglob('*.pyc')) == bytecode_before
 
 
 
