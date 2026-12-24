@@ -48,7 +48,7 @@ Each active or deprecated component has a stable lowercase identifier and declar
 - accepted aliases for renamed components;
 - lifecycle (`active`, `deprecated`, `retired`);
 - validation commands, lane and working directory;
-- evidence policy, deployment targets, verification and recovery references.
+- deployment targets, required evidence, verification and recovery references.
 
 A component in this project map must belong to the project repository. Cross-repository
 coupling is represented as an external contract, not as executable ownership of another
@@ -67,9 +67,9 @@ deployment targets, own contracts, or satisfy active references. Active aliases 
 unambiguous; dependency cycles, unknown components/contracts, self-references and duplicate
 contract owners fail closed.
 
-In this v1 foundation, `evidence_policy` is carried into impact and release metadata. The
-existing Integration Admission provenance-bound reuse rules remain authoritative; the policy
-field does not weaken or replace them.
+Evidence reuse validation remains owned by the existing Integration Admission
+provenance-bound contract. Component Map carries target evidence requirements into impact and
+release metadata, but does not weaken, replace or redefine those reuse rules.
 
 ## Compile and keep generated state current
 

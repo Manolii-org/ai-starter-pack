@@ -28,13 +28,6 @@
       "lifecycle": "active",
       "lane": "python",
       "working_directory": ".",
-      "evidence_policy": {
-        "reuse": "provenance_bound",
-        "stale_after_days": 7,
-        "required": [
-          "unit-tests"
-        ]
-      },
       "deployment_targets": [
         {
           "target": "staging",

@@ -25,13 +25,6 @@
           ]
         }
       ],
-      "evidence_policy": {
-        "required": [
-          "unit-tests"
-        ],
-        "reuse": "provenance_bound",
-        "stale_after_days": 7
-      },
       "exports_contracts": [],
       "inputs": [
         "pyproject.toml"

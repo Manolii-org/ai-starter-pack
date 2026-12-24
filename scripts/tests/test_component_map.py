@@ -140,6 +140,33 @@ def test_impact_closure_matches_existing_integration_admission_engine(tmp_path):
         assert set(report["affected_components"]) == expected
 
 
+def test_compiled_and_handwritten_v1_configs_remain_readable(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    compiled = component_map.compile_integration_config(value)
+    integration = component_map._integration_module()
+    compiled_path = tmp_path / "compiled.json"
+    compiled_path.write_text(component_map.formatted(compiled))
+    assert integration.load_config(compiled_path)["surfaces"]["app"]["commands"] == [
+        "python3 -m pytest"
+    ]
+
+    handwritten = {
+        "schema_version": 1,
+        "required_context": "Integration Admission",
+        "surfaces": {
+            "legacy": {
+                "paths": ["legacy/**"],
+                "commands": ["legacy-test"],
+            }
+        },
+    }
+    handwritten_path = tmp_path / "handwritten.json"
+    handwritten_path.write_text(json.dumps(handwritten))
+    loaded = integration.load_config(handwritten_path)
+    assert integration.affected_surfaces(loaded, ["legacy/service.py"])[0] == {"legacy"}
+
+
 def test_reusable_workflow_validates_map_without_changing_handwritten_adoption():
     workflow = (ROOT / ".github/workflows/integration-admission-reusable.yml").read_text()
     assert "component_map_path:" in workflow
@@ -438,10 +465,10 @@ def test_source_repository_alias_collisions_and_external_shadowing_fail_closed(t
     with pytest.raises(component_map.ComponentMapError, match="collides"):
         component_map.validate_component_map(collision, root=root)
 
-    null_policy = copy.deepcopy(value)
-    null_policy["components"]["app"]["evidence_policy"] = None
+    null_targets = copy.deepcopy(value)
+    null_targets["components"]["app"]["deployment_targets"] = None
     with pytest.raises(component_map.ComponentMapError, match="must not be null"):
-        component_map.validate_component_map(null_policy, root=root)
+        component_map.validate_component_map(null_targets, root=root)
 
     shadowed = copy.deepcopy(value)
     shadowed["external_contracts"] = {"upstream": {
