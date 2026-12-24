@@ -97,6 +97,11 @@ def test_pack_sha_inputs_track_the_worker_uses_pin() -> None:
     assert not pattern.search("      pack_sha: v2.12.0")
     assert not pattern.search(f"      pack_sha: {sha}")
 
+    # The hosted-worker setup example carries the version comment needed for discovery.
+    doc = (ROOT / "docs/codex-automation-runtime.md").read_text()
+    example = next(line for line in doc.splitlines() if re.match(r"\s*pack_sha:", line))
+    assert re.search(r"#\s*(v\d+\.\d+\.\d+|vX\.Y\.Z)", example)
+
 
 def test_pack_workflow_pins_are_converted_to_sha_pins() -> None:
     """Tag pins of pack reusables run whatever the tag points at today; the
