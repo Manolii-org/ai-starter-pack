@@ -42,7 +42,7 @@ candidate back into `staging` would change, so no output means nothing needs
 copying back:
 
 ```bash
-git fetch origin && T=$(git merge-tree --write-tree origin/staging HEAD) && git diff --stat origin/staging "$T" || echo "Conflict or error: compare by hand"
+git fetch origin && T=$(git merge-tree --write-tree origin/staging HEAD) && git diff --stat --ignore-submodules=none origin/staging "$T" || echo "Conflict or error: compare by hand"
 ```
 
 A listed file has changes `staging` lacks, and `staging` may have its own newer
