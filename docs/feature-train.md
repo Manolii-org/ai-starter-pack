@@ -35,12 +35,17 @@ land on `staging` before they reach production, so nothing has to be copied back
   first, then are cherry-picked (`git cherry-pick -x`) onto the release branch.
 - **Urgent hotfix:** the one exception. Copy it back to `staging` the same day.
 
-Check a release candidate before opening its PR. It prints nothing when
-`staging` already has everything:
+Check a release candidate before opening its PR. It asks what merging the
+candidate back into `staging` would change, so no output means nothing needs
+copying back:
 
 ```bash
 git fetch origin && git diff --stat origin/staging "$(git merge-tree --write-tree origin/staging HEAD | head -n1)"
 ```
+
+A listed file is either missing from `staging` or edited on both sides (a
+conflict), so look before copying anything. A change `staging` has since reverted
+is not listed: confirm that it should still ship.
 
 Do **not** build automation that opens copy-back PRs: it needs a stored write
 credential to fix a problem this order avoids. An advisory warning on production
