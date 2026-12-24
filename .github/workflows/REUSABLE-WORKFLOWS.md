@@ -693,8 +693,13 @@ requests only Contents write permission. A mint failure holds publication
 and keeps the candidate with its owner. An App-only caller can omit `GH_PAT`.
 
 **Optional `workflow_run`:** The reusable supports `workflow_run` triggers to retry
-failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail).
-Autofix will only run on Pull Requests, not scheduled runs or other workflow_run events.
+failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail)
+for both `pull_request` and `pull_request_target` source runs. Autofix will only
+run on Pull Requests, not scheduled runs or other workflow_run events. A
+`pull_request_target` run can have an empty `pull_requests` array even for a
+same-repo PR; the resolver then uses the run's same-repository `head_branch` /
+`head_sha` metadata, requires exactly one matching open same-owner PR, and
+revalidates the live PR head before execution.
 
 **Native review routing:** Approved native Codex/CodeRabbit bot events are admitted
 directly using immutable IDs; optional `AUTOFIX_TRUSTED_REVIEWER_IDS` replaces the
@@ -727,13 +732,15 @@ on:
     types: [completed]
 
 # workflow_run payloads carry no pull_request/issue context — fall through to
-# the completed run's PR number, else its run id, so completions for different
-# PRs do not share a group. Never cancel in progress: every PR comment
+# the completed run's PR number or head branch, else its run id, so completions
+# for different PRs do not share a group. pull_request_target metadata often
+# leaves pull_requests empty while still carrying the PR head_branch. Never
+# cancel in progress: every PR comment
 # (review bots, deploy bots, the relay) starts this workflow, and with
 # cancel-in-progress a comment the reusable then skips would cancel an agent
 # mid-fix. Queued runs re-check the loop-break and budget gates when they start.
 concurrency:
-  group: pr-autofix-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || format('run-{0}', github.event.workflow_run.id) || github.run_id }}
+  group: pr-autofix-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch || format('run-{0}', github.event.workflow_run.id) || github.run_id }}
   cancel-in-progress: false
 
 permissions:
