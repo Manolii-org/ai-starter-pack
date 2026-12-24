@@ -40,9 +40,13 @@ is a closed enum.
    YAML alone. A backend joins the router only with a create function, a
    session-id extractor, a closure path, and a reconciler matcher. Until
    then it runs as its own lane beside the router.
-3. Reviewer independence: every authoring origin maps to its own provider
-   in `scripts/ci/review_independence.py`. An unmapped origin is held as
-   unknown. Never map an origin to the reviewing provider.
+3. Reviewer independence: every authoring origin maps to its actual
+   authoring provider in `scripts/ci/review_independence.py` (for example,
+   `codex` maps to `codex`). Self-review is prevented by `reviewers()`
+   excluding the author from the order, never by falsifying an origin
+   mapping. An unmapped origin resolves to `unknown`, which the advisory
+   lane holds only when `REVIEW_PROVIDER_FAILOVER_ENABLED=true`; that gate
+   defaults to `false`, so an unknown origin does not hold by default.
 4. Billing is a closed allowlist (`config/autonomy-billing-policy.yaml`).
    Each new meter shape needs a billing route, a budget line and spawn cap
    (`config/autonomy-executor-policy.yaml`), and cost alarms before it
