@@ -10,6 +10,10 @@ on:
       config_path:
         type: string
         default: config/integration-admission.json
+      component_map_path:
+        type: string
+        default: config/component-map.json
+        description: Optional project-owned component map. When present, validate it and reject a stale generated admission config.
       base_sha:
         type: string
         required: true
@@ -71,7 +75,9 @@ jobs:
           repository: Manolii-org/ai-starter-pack
           ref: ${{ inputs.pack_ref }}
           path: .integration-admission-pack
-          sparse-checkout: scripts/ci/integration_admission.py
+          sparse-checkout: |
+            scripts/ci/integration_admission.py
+            scripts/ci/component_map.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -115,6 +121,64 @@ jobs:
           git diff --name-only -z "$BASE_SHA" "${HEAD_SHA}" |
             python3 -c 'import json,sys,pathlib; pathlib.Path(".integration-admission/changed.json").write_text(json.dumps([p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]))'
 
+      - name: Validate candidate component map and generated config
+        id: component-map
+        env:
+          COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          SHADOW: ${{ inputs.shadow }}
+        shell: bash -euo pipefail {0}
+        run: |
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          echo "valid=false" >> "$GITHUB_OUTPUT"
+          if [ ! -f "$COMPONENT_MAP_PATH" ]; then
+            echo "No component map at ${COMPONENT_MAP_PATH}; hand-written admission config remains supported."
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          set +e
+          python3 .integration-admission-pack/scripts/ci/component_map.py validate \
+            --root . --map "$COMPONENT_MAP_PATH" --generated "$CONFIG_PATH" --check-generated \
+            > .integration-admission/component-map-validation.json
+          status=$?
+          set -e
+          cat .integration-admission/component-map-validation.json
+          if [ "$status" -ne 0 ]; then
+            if [ "$SHADOW" = "true" ]; then
+              echo "::warning::Component map validation failed in shadow mode (status ${status})."
+              exit 0
+            fi
+            echo "::error::Component map validation failed or generated admission config is stale."
+            exit "$status"
+          fi
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+
+      - name: Emit report-only component impact evidence
+        if: ${{ steps.component-map.outputs.valid == 'true' }}
+        env:
+          COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+        shell: bash -euo pipefail {0}
+        run: |
+          set +e
+          python3 .integration-admission-pack/scripts/ci/component_map.py impact \
+            --root . --map "$COMPONENT_MAP_PATH" \
+            --changed-files-json .integration-admission/changed.json \
+            --generated-path "$CONFIG_PATH" \
+            --output .integration-admission/component-impact.json \
+            --summary .integration-admission/component-impact.md
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+            echo "::error::Component impact report generation failed (status ${status})."
+            exit "$status"
+          fi
+          echo "### Component impact" >> "$GITHUB_STEP_SUMMARY"
+          echo '<details><summary>Report-only dependency impact</summary>' >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import os; s=open(".integration-admission/component-impact.md", encoding="utf-8").read(); truncated=len(s)>65536; h=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); h.write(s[:65536]); h.write("\n\n_Truncated; see the workflow artifact for the complete report._\n" if truncated else ""); h.close()'
+          echo '</details>' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Plan admission
         id: plan
         env:
@@ -146,6 +210,17 @@ jobs:
         with:
           name: integration-admission-plan-${{ inputs.head_sha }}
           path: .integration-admission/plan.json
+          retention-days: 7
+
+      - name: Upload component impact evidence
+        if: ${{ steps.component-map.outputs.valid == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: component-impact-${{ inputs.head_sha }}
+          path: |
+            .integration-admission/component-impact.json
+            .integration-admission/component-impact.md
+            .integration-admission/component-map-validation.json
           retention-days: 7
 
   execute:

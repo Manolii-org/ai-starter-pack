@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "organisation": "example-org",
+  "repository": "example/application",
+  "components": {
+    "app": {
+      "application": "application",
+      "type": "application",
+      "owner": "application-team",
+      "source": {
+        "repository": "example/application",
+        "path": "."
+      },
+      "paths": [
+        "src/**"
+      ],
+      "inputs": [
+        "pyproject.toml"
+      ],
+      "checks": [
+        "python3 -m pytest"
+      ],
+      "depends_on": [],
+      "invalidates": [],
+      "exports_contracts": [],
+      "consumes_contracts": [],
+      "aliases": [],
+      "lifecycle": "active",
+      "lane": "python",
+      "working_directory": ".",
+      "evidence_policy": {
+        "reuse": "provenance_bound",
+        "stale_after_days": 7,
+        "required": [
+          "unit-tests"
+        ]
+      },
+      "deployment_targets": [
+        {
+          "target": "staging",
+          "environment": "staging",
+          "kind": "service",
+          "verification": [
+            "smoke"
+          ],
+          "required_evidence": [
+            "deploy-receipt",
+            "smoke-pass"
+          ],
+          "recovery_reference": "docs/recovery.md"
+        }
+      ],
+      "recovery_reference": "docs/recovery.md"
+    }
+  }
+}

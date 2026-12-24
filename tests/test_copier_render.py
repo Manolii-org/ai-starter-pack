@@ -4,6 +4,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -434,6 +435,12 @@ def test_release_capability_distribution_boundary(default_render, branded_render
         "scripts/ci/agent_ci_contracts.py",
         "scripts/ci/agent_ci_state.py",
         "docs/coordinated-releases.md",
+        "docs/contracts/component-map.md",
+        "docs/contracts/integration-admission.md",
+        "config/component-map.example.json",
+        "schemas/component-map.v1.schema.json",
+        "scripts/ci/component_map.py",
+        "scripts/ci/integration_admission.py",
         "schemas/release-manifest.v1.schema.json",
         "schemas/release-manifest.v2.schema.json",
         "schemas/release-source-policy.v1.schema.json",
@@ -534,6 +541,51 @@ else:
         )
         assert portable.returncode == 0, portable.stdout + portable.stderr
         assert "Ran 1 test" in portable.stderr, "the positive consumer smoke must execute"
+
+
+def test_component_map_rendered_install_upgrade_repeat_and_downgrade(default_render, tmp_path):
+    """Exercise the shipped project-map lifecycle through the rendered consumer runtime."""
+    script = default_render / "scripts/ci/component_map.py"
+    assert script.exists()
+    fixtures = ROOT / "scripts/tests/fixtures/component-map"
+    for name in ("simple-app", "workspace", "api-worker", "mobile-client", "validation-only"):
+        project = tmp_path / name
+        shutil.copytree(fixtures / name, project)
+        config = project / "config"
+        config.mkdir()
+        map_path = config / "component-map.json"
+        generated_path = config / "integration-admission.json"
+        original_map = (project / "component-map.json").read_bytes()
+        map_path.write_bytes(original_map)
+
+        def run(*args):
+            subprocess.run(
+                [sys.executable, str(script), *map(str, args)],
+                cwd=project, capture_output=True, text=True, timeout=30, check=True,
+            )
+
+        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        run("validate", "--root", project, "--map", map_path,
+            "--generated", generated_path, "--check-generated")
+        original_generated = generated_path.read_bytes()
+
+        upgraded = json.loads(map_path.read_text())
+        component = upgraded["components"][sorted(upgraded["components"])[0]]
+        component.setdefault("inputs", []).append("uv.lock")
+        map_path.write_text(json.dumps(upgraded, indent=2, sort_keys=True) + "\n")
+        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        run("validate", "--root", project, "--map", map_path,
+            "--generated", generated_path, "--check-generated")
+        upgraded_generated = generated_path.read_bytes()
+        assert upgraded_generated != original_generated
+        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        assert generated_path.read_bytes() == upgraded_generated
+
+        map_path.write_bytes(original_map)
+        run("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        run("validate", "--root", project, "--map", map_path,
+            "--generated", generated_path, "--check-generated")
+        assert generated_path.read_bytes() == original_generated
 
 
 def test_security_audit_tests_run_in_rendered_consumers(default_render, branded_render):

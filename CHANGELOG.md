@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the portable project component-map contract: a versioned owner/dependency/contract/lifecycle/evidence/recovery declaration, stdlib-only validation and deterministic compile into the existing integration-admission v1 config, plus offline impact/explain/replay reports and a single-component starter. Adoption is opt-in, hand-written admission configs remain valid, and validation grants no release or execution authority.
+
 - Amp is now a supported coding-platform provider and native-guidance surface: `agent-check.py --provider amp`, the finalise gate accepts `--hook amp` (Claude-shaped payloads, deny exits 2), schema enums (`ai-manifest`, `registry-scope`) gain `amp`, and native guidance delivers operational skills to `.agents/skills` for Amp consumers. `pr_ownership_sweep.py` default prefixes gain `amp/`. Additive; no existing surface changes. The Amp project plugin itself is generated in the master repo by `scripts/generate-amp-plugin.py` (see `docs/amp-parity.md` there); it is not part of this pack.
 
 - Muse reuses a published comparison across a forward base push when the head and merge base are unchanged. The base-bound merge reader accepts the same GitHub proof with repository read access and requires an exact tip otherwise. Ambiguous comparison markers cannot establish coverage. Failed cleanup of older vetoes warns without discarding current coverage. A failed Muse install, key lookup or provider call now reports `reviewed=false` without failing the advisory caller. The review step runs only after a successful pinned install.

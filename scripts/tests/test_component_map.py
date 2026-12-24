@@ -1,0 +1,403 @@
+import copy
+import hashlib
+import importlib.util
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft202012Validator
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "scripts/tests/fixtures/component-map"
+SPEC = importlib.util.spec_from_file_location("component_map", ROOT / "scripts/ci/component_map.py")
+component_map = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(component_map)
+
+
+def copy_fixture(tmp_path, name):
+    destination = tmp_path / name
+    shutil.copytree(FIXTURES / name, destination)
+    return destination
+
+
+def load_fixture(root):
+    return component_map.load_component_map(root / "component-map.json", root=root)
+
+
+def test_shipped_schema_is_valid_and_accepts_synthetic_project_shapes():
+    schema = json.loads((ROOT / "schemas/component-map.v1.schema.json").read_text())
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    for fixture in sorted(FIXTURES.glob("*/component-map.json")):
+        assert list(validator.iter_errors(json.loads(fixture.read_text()))) == []
+    example = json.loads((ROOT / "config/component-map.example.json").read_text())
+    assert list(validator.iter_errors(example)) == []
+    assert component_map.validate_component_map(example, verify_pins=False)["components"]["app"]
+
+
+@pytest.mark.parametrize("name", ["simple-app", "workspace", "api-worker", "mobile-client", "validation-only"])
+def test_fixture_shapes_validate_and_compile(tmp_path, name):
+    root = copy_fixture(tmp_path, name)
+    value = load_fixture(root)
+    compiled = component_map.compile_integration_config(value)
+    assert compiled["schema_version"] == 1
+    assert compiled["surfaces"]
+    assert "config/component-map.json" in compiled["global_invalidators"]
+    assert "config/integration-admission.json" in compiled["global_invalidators"]
+
+
+@pytest.mark.parametrize("name", ["simple-app", "workspace", "api-worker", "mobile-client", "validation-only"])
+def test_project_shape_install_upgrade_repeat_and_downgrade(tmp_path, name):
+    root = copy_fixture(tmp_path, name)
+    config = root / "config"
+    config.mkdir()
+    map_path = config / "component-map.json"
+    generated_path = config / "integration-admission.json"
+    original_map = (root / "component-map.json").read_bytes()
+    map_path.write_bytes(original_map)
+
+    def compile_map():
+        assert component_map.main([
+            "compile", "--root", str(root), "--map", str(map_path),
+            "--output", str(generated_path)
+        ]) == 0
+
+    def validate_map():
+        assert component_map.main([
+            "validate", "--root", str(root), "--map", str(map_path),
+            "--generated", str(generated_path), "--check-generated"
+        ]) == 0
+
+    compile_map()
+    validate_map()
+    original_generated = generated_path.read_bytes()
+
+    upgraded = json.loads(map_path.read_text())
+    component = upgraded["components"][sorted(upgraded["components"])[0]]
+    component.setdefault("inputs", []).append("uv.lock")
+    map_path.write_text(json.dumps(upgraded, indent=2, sort_keys=True) + "\n")
+    compile_map()
+    validate_map()
+    upgraded_generated = generated_path.read_bytes()
+    assert upgraded_generated != original_generated
+
+    compile_map()
+    assert generated_path.read_bytes() == upgraded_generated
+
+    map_path.write_bytes(original_map)
+    compile_map()
+    validate_map()
+    assert generated_path.read_bytes() == original_generated
+
+
+def test_simple_app_default_shape_impact_and_release_evidence(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    report = component_map.build_impact(value, ["src/app.py"])
+    assert report["blocked"] is False
+    assert report["affected_components"] == ["app"]
+    assert report["components"]["app"]["reasons"] == ["direct_path_match"]
+    assert report["release_candidates"][0]["selection"] == "initial"
+    assert report["release_candidates"][0]["deployment_targets"][0]["required_evidence"] == [
+        "deploy-receipt", "smoke-pass"
+    ]
+    assert "Release evidence required for: app" in report["agent_context"]
+
+
+def test_workspace_schema_change_expands_reverse_consumers_and_contracts(tmp_path):
+    root = copy_fixture(tmp_path, "workspace")
+    value = load_fixture(root)
+    report = component_map.build_impact(value, ["packages/schema/index.ts"])
+    assert report["affected_components"] == ["schema", "jobs", "web"]
+    assert "contract:workspace-schema" in report["components"]["web"]["reasons"]
+    assert "contract:workspace-schema" in report["components"]["jobs"]["reasons"]
+    assert [item["component"] for item in report["release_candidates"]] == ["web"]
+    assert report["release_candidates"][0]["selection"] == "dependent_evidence"
+    compiled = component_map.compile_integration_config(value)
+    assert compiled["surfaces"]["schema"]["invalidates"] == ["jobs", "web"]
+    assert compiled["surfaces"]["web"]["depends_on"] == ["schema"]
+
+
+def test_impact_closure_matches_existing_integration_admission_engine(tmp_path):
+    root = copy_fixture(tmp_path, "workspace")
+    value = load_fixture(root)
+    compiled = component_map.compile_integration_config(value)
+    integration = component_map._integration_module()
+    for changed in (
+        ["packages/schema/index.ts"],
+        ["apps/web/src/page.tsx"],
+        ["pnpm-lock.yaml"],
+        ["apps/jobs/worker.ts", "unowned/file.txt"],
+    ):
+        expected, _ = integration.affected_surfaces(compiled, changed)
+        report = component_map.build_impact(value, changed)
+        assert set(report["affected_components"]) == expected
+
+
+def test_reusable_workflow_validates_map_without_changing_handwritten_adoption():
+    workflow = (ROOT / ".github/workflows/integration-admission-reusable.yml").read_text()
+    assert "component_map_path:" in workflow
+    assert "scripts/ci/integration_admission.py" in workflow
+    assert "scripts/ci/component_map.py" in workflow
+    assert "--check-generated" in workflow
+    assert "Emit report-only component impact evidence" in workflow
+    assert "component-impact.json" in workflow
+    assert "component-impact.md" in workflow
+    assert "GITHUB_STEP_SUMMARY" in workflow
+    assert "hand-written admission config remains supported" in workflow
+    assert "SHADOW" in workflow
+
+
+def test_api_worker_explicit_invalidation_and_pinned_external_contract(tmp_path):
+    root = copy_fixture(tmp_path, "api-worker")
+    value = load_fixture(root)
+    compiled = component_map.compile_integration_config(value)
+    assert compiled["surfaces"]["api"]["inputs"] == [
+        "contracts/upstream-api.json", "services/api/pyproject.toml"
+    ]
+    assert compiled["surfaces"]["api"]["invalidates"] == ["worker"]
+    report = component_map.build_impact(value, ["services/api/routes.py"])
+    assert report["affected_components"] == ["api", "worker"]
+    contract_report = component_map.build_impact(value, ["contracts/upstream-api.json"])
+    assert contract_report["unknown_files"] == []
+    assert contract_report["affected_components"] == ["api", "worker"]
+    assert contract_report["components"]["api"]["reasons"] == ["direct_path_match"]
+    assert "invalidated_by:api" in report["components"]["worker"]["reasons"]
+    explanation = component_map.explain_report(report)
+    assert "contract-test, smoke" in explanation
+    assert "`api`" in explanation
+
+
+def test_pinned_external_contract_digest_is_verified(tmp_path):
+    root = copy_fixture(tmp_path, "api-worker")
+    snapshot = root / "contracts/upstream-api.json"
+    snapshot.write_text('{"changed":true}\n')
+    with pytest.raises(component_map.ComponentMapError, match="digest mismatch"):
+        load_fixture(root)
+    snapshot.unlink()
+    with pytest.raises(component_map.ComponentMapError, match="unreadable"):
+        load_fixture(root)
+
+
+def test_pinned_external_contract_rejects_symlink_indirection(tmp_path):
+    root = copy_fixture(tmp_path, "api-worker")
+    snapshot = root / "contracts/upstream-api.json"
+    target = root / "contracts/real-upstream-api.json"
+    target.write_bytes(snapshot.read_bytes())
+    snapshot.unlink()
+    snapshot.symlink_to("real-upstream-api.json")
+    with pytest.raises(component_map.ComponentMapError, match="regular in-repository file"):
+        load_fixture(root)
+
+
+def test_validation_bounds_untrusted_declaration_size(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    value["external_contracts"] = {
+        f"contract-{index}": {"producer": "example/producer", "snapshot": "contract.json", "sha256": "0" * 64}
+        for index in range(component_map.MAX_EXTERNAL_CONTRACTS + 1)
+    }
+    with pytest.raises(component_map.ComponentMapError, match="external_contracts exceeds"):
+        component_map.validate_component_map(value, root=root, verify_pins=False)
+
+
+def test_unknown_paths_block_or_select_all_by_owner_policy(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    report = component_map.build_impact(value, ["notes/readme.md"])
+    assert report["blocked"] is True
+    assert report["unknown_files"] == ["notes/readme.md"]
+
+    validation_root = copy_fixture(tmp_path, "validation-only")
+    validation_value = load_fixture(validation_root)
+    validation_report = component_map.build_impact(validation_value, ["notes/readme.md"])
+    assert validation_report["blocked"] is False
+    assert validation_report["unknown_files"] == []
+    assert validation_report["components"]["mobile"]["reasons"] == ["unknown_path_selects_all"]
+
+
+def test_alias_resolution_and_duplicate_active_alias_rejection(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    report = component_map.build_impact(value, [], ["simpleweb"])
+    assert report["affected_components"] == ["app"]
+    assert report["components"]["app"]["reasons"] == ["explicit_selection"]
+
+    rename_and_delete = component_map.build_impact(value, ["src/old-name.py", "src/new-name.py", "src/deleted.py"])
+    assert rename_and_delete["blocked"] is False
+    assert rename_and_delete["components"]["app"]["matched_files"] == [
+        "src/deleted.py", "src/new-name.py", "src/old-name.py"
+    ]
+
+    changed = copy.deepcopy(value)
+    changed["components"]["other"] = copy.deepcopy(changed["components"]["app"])
+    changed["components"]["other"]["aliases"] = ["simpleweb"]
+    with pytest.raises(component_map.ComponentMapError, match="duplicated"):
+        component_map.validate_component_map(changed, root=root)
+
+
+def test_dependency_cycle_unknown_reference_and_retired_contract_fail_closed(tmp_path):
+    root = copy_fixture(tmp_path, "workspace")
+    value = load_fixture(root)
+
+    cyclic = copy.deepcopy(value)
+    cyclic["components"]["schema"]["depends_on"] = ["web"]
+    with pytest.raises(component_map.ComponentMapError, match="cycle"):
+        component_map.validate_component_map(cyclic, root=root)
+
+    missing = copy.deepcopy(value)
+    missing["components"]["web"]["depends_on"] = ["missing"]
+    with pytest.raises(component_map.ComponentMapError, match="unknown or retired"):
+        component_map.validate_component_map(missing, root=root)
+
+    retired = copy.deepcopy(value)
+    retired["components"]["schema"]["lifecycle"] = "retired"
+    retired["components"]["schema"]["deployment_targets"] = []
+    with pytest.raises(component_map.ComponentMapError, match="unknown or retired|unknown contracts"):
+        component_map.validate_component_map(retired, root=root)
+
+
+def test_compile_is_byte_deterministic_across_worktrees(tmp_path):
+    first = copy_fixture(tmp_path / "one", "api-worker")
+    second = copy_fixture(tmp_path / "two", "api-worker")
+    first_value = load_fixture(first)
+    second_value = load_fixture(second)
+    assert component_map.formatted(component_map.compile_integration_config(first_value)) == component_map.formatted(
+        component_map.compile_integration_config(second_value)
+    )
+    first_report = component_map.build_impact(first_value, ["services/api/routes.py"])
+    second_report = component_map.build_impact(second_value, ["services/api/routes.py"])
+    assert component_map.formatted(first_report) == component_map.formatted(second_report)
+
+
+def test_cli_compile_derives_generated_identity_from_output(tmp_path, monkeypatch):
+    root = copy_fixture(tmp_path, "simple-app")
+    monkeypatch.chdir(tmp_path)
+    assert component_map.main([
+        "compile", "--root", str(root), "--map", "component-map.json",
+        "--output", "custom/generated.json"
+    ]) == 0
+    compiled = json.loads((root / "custom/generated.json").read_text())
+    assert "custom/generated.json" in compiled["global_invalidators"]
+    assert "config/integration-admission.json" not in compiled["global_invalidators"]
+
+
+def test_stale_generated_copy_is_rejected(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    generated = root / "integration-admission.json"
+    assert component_map.main([
+        "compile", "--root", str(root), "--map", str(root / "component-map.json"),
+        "--output", str(generated)
+    ]) == 0
+    assert json.loads(generated.read_text()) == component_map.compile_integration_config(
+        value, map_path="component-map.json", generated_path="integration-admission.json"
+    )
+    assert component_map.main([
+        "validate", "--root", str(root), "--map", str(root / "component-map.json"),
+        "--generated", str(generated), "--check-generated"
+    ]) == 0
+    generated.write_text(generated.read_text().replace('"python3 -m pytest"', '"python3 -m pytest -q"'))
+    assert component_map.main([
+        "validate", "--root", str(root), "--map", str(root / "component-map.json"),
+        "--generated", str(generated), "--check-generated"
+    ]) == 2
+
+
+def test_replay_matches_and_detects_stale_report(tmp_path, capsys):
+    root = copy_fixture(tmp_path, "api-worker")
+    value = load_fixture(root)
+    report = component_map.build_impact(
+        value, ["services/api/routes.py"], map_path="component-map.json"
+    )
+    report_path = root / "impact.json"
+    report_path.write_text(component_map.formatted(report))
+    assert component_map.main([
+        "replay", "--root", str(root), "--map", str(root / "component-map.json"),
+        "--report", str(report_path)
+    ]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["replay"] == "matched"
+
+    stale = copy.deepcopy(report)
+    stale["validation_plan"][0]["commands"] = ["python3 -m pytest services/api -q"]
+    report_path.write_text(component_map.formatted(stale))
+    assert component_map.main([
+        "replay", "--root", str(root), "--map", str(root / "component-map.json"),
+        "--report", str(report_path)
+    ]) == 2
+    output = json.loads(capsys.readouterr().out)
+    assert output["replay"] == "mismatch"
+    assert "validation_plan" in output["differing_keys"]
+
+    malformed = copy.deepcopy(report)
+    malformed["input"]["selected_components"] = [1]
+    report_path.write_text(component_map.formatted(malformed))
+    assert component_map.main([
+        "replay", "--root", str(root), "--map", str(root / "component-map.json"),
+        "--report", str(report_path)
+    ]) == 2
+    assert "selected components" in capsys.readouterr().err
+
+
+def test_cli_impact_writes_machine_report_and_explanation(tmp_path, monkeypatch):
+    root = copy_fixture(tmp_path, "workspace")
+    report_path = root / "impact.json"
+    summary_path = root / "impact.md"
+    monkeypatch.chdir(tmp_path)
+    assert component_map.main([
+        "impact", "--root", str(root), "--map", "component-map.json",
+        "--changed-file", "packages/schema/index.ts", "--output", "impact.json",
+        "--summary", "impact.md"
+    ]) == 0
+    report = json.loads(report_path.read_text())
+    assert report["affected_components"] == ["schema", "jobs", "web"]
+    assert "## Release candidates and evidence" in summary_path.read_text()
+    rendered = component_map.main(["explain", "--report", str(report_path), "--output", str(root / "rendered.md")])
+    assert rendered == 0
+    assert (root / "rendered.md").read_text() == component_map.explain_report(report)
+
+
+def test_init_writes_valid_single_component_map_and_refuses_overwrite(tmp_path):
+    output = tmp_path / "config/component-map.json"
+    args = [
+        "init", "--output", str(output), "--organisation", "example-org",
+        "--repository", "example/new-app", "--owner", "platform-team",
+        "--path", "src/**", "--check", "python3 -m pytest"
+    ]
+    assert component_map.main(args) == 0
+    value = json.loads(output.read_text())
+    assert value["components"]["app"]["source"]["path"] == "."
+    assert component_map.main(args) == 2
+
+
+def test_source_repository_alias_collisions_and_external_shadowing_fail_closed(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+
+    bad_source = copy.deepcopy(value)
+    bad_source["components"]["app"]["source"]["repository"] = "example/other"
+    with pytest.raises(component_map.ComponentMapError, match="external contract"):
+        component_map.validate_component_map(bad_source, root=root)
+
+    collision = copy.deepcopy(value)
+    collision["components"]["app"]["aliases"] = ["app"]
+    with pytest.raises(component_map.ComponentMapError, match="collides"):
+        component_map.validate_component_map(collision, root=root)
+
+    null_policy = copy.deepcopy(value)
+    null_policy["components"]["app"]["evidence_policy"] = None
+    with pytest.raises(component_map.ComponentMapError, match="must not be null"):
+        component_map.validate_component_map(null_policy, root=root)
+
+    shadowed = copy.deepcopy(value)
+    shadowed["external_contracts"] = {"upstream": {
+        "producer": "example/upstream", "snapshot": "contracts/upstream.json",
+        "sha256": hashlib.sha256(b"x").hexdigest(),
+    }}
+    shadowed["components"]["app"]["exports_contracts"] = ["upstream"]
+    (root / "contracts").mkdir()
+    (root / "contracts/upstream.json").write_text("x")
+    with pytest.raises(component_map.ComponentMapError, match="both internal and external"):
+        component_map.validate_component_map(shadowed, root=root)

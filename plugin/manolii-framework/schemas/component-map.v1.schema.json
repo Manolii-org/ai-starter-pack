@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-starter-pack:component-map:v1",
+  "title": "Project component map v1",
+  "description": "Project-owned component, dependency, contract, validation and recovery declaration consumed by the portable component-map compiler. Validation is metadata-only and grants no release or deployment authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "organisation", "repository", "components"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "organisation": {"type": "string", "minLength": 1},
+    "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+    "required_context": {"type": "string", "minLength": 1, "default": "Integration Admission"},
+    "unknown_paths": {"enum": ["block", "all"], "default": "block"},
+    "global_invalidators": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true,
+      "default": []
+    },
+    "external_contracts": {
+      "type": "object",
+      "maxProperties": 256,
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]{0,63}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["producer", "snapshot", "sha256"],
+          "properties": {
+            "producer": {"type": "string", "minLength": 1},
+            "snapshot": {"$ref": "#/$defs/relativeFile"},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        }
+      },
+      "default": {}
+    },
+    "components": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 512,
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]{0,63}$": {"$ref": "#/$defs/component"}
+      }
+    }
+  },
+  "$defs": {
+    "relativeFile": {
+      "type": "string",
+      "minLength": 1,
+      "not": {"pattern": "(^|/)(\\.|\\.\\.)(/|$)|^/|/$|\\\\|//"}
+    },
+    "relativePath": {
+      "anyOf": [{"const": "."}, {"$ref": "#/$defs/relativeFile"}]
+    },
+    "stringList": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true,
+      "default": []
+    },
+    "identifierList": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+      "uniqueItems": true,
+      "default": []
+    },
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "owner", "source", "paths", "checks", "lifecycle"],
+      "properties": {
+        "application": {"type": "string", "minLength": 1},
+        "type": {"type": "string", "minLength": 1},
+        "owner": {"type": "string", "minLength": 1},
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "path"],
+          "properties": {
+            "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+            "path": {"$ref": "#/$defs/relativePath"}
+          }
+        },
+        "paths": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "inputs": {"$ref": "#/$defs/stringList"},
+        "checks": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "depends_on": {"$ref": "#/$defs/identifierList"},
+        "invalidates": {"$ref": "#/$defs/identifierList"},
+        "exports_contracts": {"$ref": "#/$defs/identifierList"},
+        "consumes_contracts": {"$ref": "#/$defs/identifierList"},
+        "aliases": {"$ref": "#/$defs/identifierList"},
+        "lifecycle": {"enum": ["active", "deprecated", "retired"]},
+        "lane": {"type": "string", "minLength": 1, "default": "default"},
+        "working_directory": {"$ref": "#/$defs/relativePath", "default": "."},
+        "evidence_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reuse": {"enum": ["provenance_bound", "exact_only", "never"]},
+            "stale_after_days": {"type": "integer", "minimum": 1, "maximum": 3650},
+            "required": {"$ref": "#/$defs/stringList"}
+          },
+          "default": {"reuse": "provenance_bound", "stale_after_days": 7, "required": []}
+        },
+        "deployment_targets": {
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["target"],
+            "properties": {
+              "target": {"type": "string", "minLength": 1},
+              "environment": {"type": "string", "minLength": 1},
+              "kind": {"type": "string", "minLength": 1},
+              "verification": {"$ref": "#/$defs/stringList"},
+              "required_evidence": {"$ref": "#/$defs/stringList"},
+              "recovery_reference": {"$ref": "#/$defs/relativeFile"}
+            }
+          },
+          "default": []
+        },
+        "recovery_reference": {"$ref": "#/$defs/relativeFile"}
+      }
+    }
+  }
+}

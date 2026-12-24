@@ -94,6 +94,16 @@ def test_plugin_judge_copy_is_in_sync() -> None:
     )
 
 
+def test_component_map_distribution_has_no_drift() -> None:
+    for prefix in ("plugin/manolii-framework", "registry/platform/framework"):
+        assert (ROOT / prefix / "scripts/ci/component_map.py").read_bytes() == (
+            ROOT / "scripts/ci/component_map.py"
+        ).read_bytes()
+        assert (ROOT / prefix / "schemas/component-map.v1.schema.json").read_bytes() == (
+            ROOT / "schemas/component-map.v1.schema.json"
+        ).read_bytes()
+
+
 def test_review_evidence_and_companion_ship_without_drift():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]

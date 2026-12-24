@@ -310,12 +310,31 @@
         "tests/test_renovate_config.py",
         "config/workflow-outcomes.json",
         ".github/workflows/integration-admission-reusable.yml",
-        "scripts/tests/test_lint_workflow_outcomes.py"
+        "scripts/tests/test_lint_workflow_outcomes.py",
+        "scripts/ci/component_map.py",
+        "scripts/ci/integration_admission.py",
+        "schemas/component-map.v1.schema.json",
+        "config/component-map.example.json",
+        "docs/contracts/component-map.md",
+        "scripts/tests/test_component_map.py",
+        "scripts/tests/fixtures/component-map/**",
+        "plugin/manolii-framework/scripts/ci/component_map.py",
+        "plugin/manolii-framework/schemas/component-map.v1.schema.json",
+        "registry/platform/framework/scripts/ci/component_map.py",
+        "registry/platform/framework/schemas/component-map.v1.schema.json"
       ],
       "tools": [
         "uv"
       ],
       "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "scripts/tests/test_component_map.py"
+        ],
         [
           ".ai/agent-checks/release-venv/bin/python",
           "-m",
@@ -334,7 +353,7 @@
         [
           ".ai/agent-checks/release-venv/bin/python",
           "-c",
-          "from pathlib import Path; import sys; names=['release-adoption.v1.schema.json','release-manifest.v1.schema.json','release-manifest.v2.schema.json','release-source-policy.v1.schema.json']; targets=['plugin/manolii-framework/schemas','registry/platform/framework/schemas']; ok=all((Path('schemas')/n).read_bytes()==(Path(t)/n).read_bytes() for t in targets for n in names); sys.exit(0 if ok else 'generated release schemas differ; run owning plugin and registry builders')"
+          "from pathlib import Path; import sys; names=['release-adoption.v1.schema.json','release-manifest.v1.schema.json','release-manifest.v2.schema.json','release-source-policy.v1.schema.json','component-map.v1.schema.json']; targets=['plugin/manolii-framework/schemas','registry/platform/framework/schemas']; ok=all((Path('schemas')/n).read_bytes()==(Path(t)/n).read_bytes() for t in targets for n in names); sys.exit(0 if ok else 'generated release schemas differ; run owning plugin and registry builders')"
         ],
         [
           ".ai/agent-checks/release-venv/bin/python",

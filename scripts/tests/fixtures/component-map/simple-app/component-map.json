@@ -1,0 +1,58 @@
+{
+  "components": {
+    "app": {
+      "aliases": [
+        "simpleweb"
+      ],
+      "application": "simple-app",
+      "checks": [
+        "python3 -m pytest"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "service",
+          "recovery_reference": "docs/recovery.md",
+          "required_evidence": [
+            "deploy-receipt",
+            "smoke-pass"
+          ],
+          "target": "staging",
+          "verification": [
+            "smoke"
+          ]
+        }
+      ],
+      "evidence_policy": {
+        "required": [
+          "unit-tests"
+        ],
+        "reuse": "provenance_bound",
+        "stale_after_days": 7
+      },
+      "exports_contracts": [],
+      "inputs": [
+        "pyproject.toml"
+      ],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "platform-team",
+      "paths": [
+        "src/**"
+      ],
+      "recovery_reference": "docs/recovery.md",
+      "source": {
+        "path": ".",
+        "repository": "example/simple-app"
+      },
+      "type": "application",
+      "working_directory": "."
+    }
+  },
+  "organisation": "example-org",
+  "repository": "example/simple-app",
+  "schema_version": 1
+}

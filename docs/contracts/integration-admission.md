@@ -18,7 +18,8 @@ Call `.github/workflows/integration-admission-reusable.yml` from an unfiltered
 `pull_request`/`merge_group` caller **only when the consumer has opted in**.
 Wave H (2026-09-14) does **not** turn this planner on for every PR. Pass trusted
 event-derived base/head SHAs. Supply a repository-local
-`config/integration-admission.json` derived from the schema and example.
+`config/integration-admission.json` derived from the schema and example, or generate it from
+an owned [`component-map`](component-map.md). Hand-written configs remain supported.
 Pin the reusable and `pack_ref` to the same full release commit SHA. Do not bump
 consumer pins solely to pick up this document.
 
@@ -50,13 +51,19 @@ jobs:
 The reusable reads command authority from `base_sha`, not from candidate-edited config. It
 runs no deployment, staging, browser, LLM, or production checks. Its lane runner receives no
 secrets. A consumer may select an isolated self-hosted product-compute runner only when its
-fork/trust and cleanup controls are appropriate for candidate code.
+fork/trust and cleanup controls are appropriate for candidate code. When the optional
+`component_map_path` exists in the candidate, the planner statically validates that map,
+rejects a stale generated config, and emits a report-only machine/Markdown impact artifact
+before planning; absent maps leave hand-written admission configs fully supported. Shadow mode
+reports that validation failure as a warning rather than a merge gate.
 
 ## Adoption order
 
 1. Establish hosted and self-hosted compute baselines.
 2. Add the caller in `shadow: true` without changing required checks.
-3. Map every product path, dependency edge, generated contract, and global invalidator.
+3. Map every product path, dependency edge, generated contract, and global invalidator;
+   use `config/component-map.json` when the repository wants owned dependency, alias,
+   evidence and recovery metadata with deterministic local replay.
 4. Compare assurance and minutes with existing validation.
 5. Make `Integration Admission` required while legacy contexts remain required.
 6. Verify a controlled PR and phase-appropriate publisher integration ID.
