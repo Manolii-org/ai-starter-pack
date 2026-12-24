@@ -561,6 +561,80 @@ def test_agent_bots_reach_the_action_only_on_workflow_run(name: str, event: str,
     assert out.read_text() == "allowed_bots=github-actions\n"
 
 
+def test_workflow_run_admission_accepts_pull_request_target_without_pull_requests_hint() -> None:
+    """pull_request_target workflow_run metadata has an empty pull_requests array;
+    admission must depend on the resolver's repository/head validation, not that hint."""
+    standalone = yaml.safe_load(WORKFLOWS["standalone"].read_text(encoding="utf-8"))
+    reusable = yaml.safe_load(WORKFLOWS["reusable"].read_text(encoding="utf-8"))
+    execution = yaml.safe_load((ROOT / ".github/workflows/pr-autofix-execution-reusable.yml").read_text(encoding="utf-8"))
+    conditions = [
+        standalone["jobs"]["preflight"]["if"],
+        reusable["jobs"]["autofix"]["if"],
+        execution["jobs"]["reusable_editor"]["if"],
+    ]
+    for condition in conditions:
+        assert "github.event.workflow_run.event == 'pull_request_target'" in condition
+        assert "github.event.workflow_run.pull_requests[0] != null" not in condition
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+def test_empty_workflow_run_pull_requests_falls_back_to_same_repo_branch_lookup(name: str) -> None:
+    run = _step(name, title="Resolve PR number and head ref")["run"]
+    fallback = run.index('if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]')
+    empty = run.index('if [[ -z "$PR_NUM" ]]; then')
+    assert fallback < empty
+    assert 'WR_OWNER="${REPOSITORY%%/*}"' in run
+    assert '--method GET' in run
+    assert '--raw-field state=open' in run
+    assert '--raw-field "head=${WR_OWNER}:${WR_HEAD_BRANCH}"' in run
+    assert "--jq 'if length == 1 then .[0].number else empty end'" in run
+    assert 'timeout -k 5 30 gh api' in run
+
+
+def test_reusable_publisher_uses_the_same_target_branch_fallback() -> None:
+    execution = yaml.safe_load((ROOT / ".github/workflows/pr-autofix-execution-reusable.yml").read_text(encoding="utf-8"))
+    step = next(step for step in execution["jobs"]["reusable_publisher"]["steps"]
+                if step.get("name") == "Resolve PR number and head ref")
+    run = step["run"]
+    assert 'if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]' in run
+    assert '--raw-field "head=${WR_OWNER}:${WR_HEAD_BRANCH}"' in run
+
+
+@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+@pytest.mark.parametrize(("count", "expected"), [(0, "<>"), (1, "<123>"), (2, "<>")])
+def test_target_branch_fallback_is_query_encoded_numeric_and_unambiguous(name: str, count: int,
+                                                                        expected: str, tmp_path) -> None:
+    """The fallback must admit exactly one matching same-owner open PR only."""
+    run = _step(name, title="Resolve PR number and head ref")["run"]
+    start = run.index('if [[ -z "$PR_NUM" && -n "$WR_HEAD_BRANCH" ]]')
+    end = run.index('\n  fi', start) + len('\n  fi')
+    fragment = run[start:end]
+    gh = tmp_path / "gh"
+    log = tmp_path / "gh-args"
+    gh.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, subprocess, sys\n'
+        'open(os.environ["GH_ARGS_LOG"], "w", encoding="utf-8").write("\\n".join(sys.argv[1:]))\n'
+        'count = int(os.environ["GH_STUB_COUNT"])\n'
+        'items = [{"number": 123 + index} for index in range(count)]\n'
+        'expr = sys.argv[sys.argv.index("--jq") + 1]\n'
+        'result = subprocess.run(["jq", "-r", expr], input=json.dumps(items), text=True, capture_output=True)\n'
+        'sys.stdout.write(result.stdout)\n'
+        'raise SystemExit(result.returncode)\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    script = (
+        'set -euo pipefail\nPR_NUM=""\nWR_HEAD_BRANCH="feature/target-branch"\n'
+        'REPOSITORY="owner/repo"\n' + fragment + '\nprintf \'<%s>\\n\' "$PR_NUM"\n'
+    )
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GH_ARGS_LOG": str(log),
+           "GH_STUB_COUNT": str(count)}
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == expected
+    assert '--raw-field\nhead=owner:feature/target-branch' in log.read_text(encoding="utf-8")
+
+
 def test_reusable_checks_head_repo_identity_on_every_trigger() -> None:
     """The reusable compared repo IDs only on review/comment triggers and relied
     on workflow_run.head_repository.fork for CI failures. A caller that is itself
@@ -574,11 +648,16 @@ def test_reusable_checks_head_repo_identity_on_every_trigger() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(WORKFLOWS))
-@pytest.mark.parametrize(("head_id", "skipped"), [("42", False), ("7", True), ("", True)])
-def test_workflow_run_head_repository_must_be_this_repository(name: str, head_id: str, skipped: bool,
-                                                              tmp_path) -> None:
-    """The triggering run is bound to this repository by ID before any trusted-bot
-    gate; .fork alone misses a PR from the upstream of a forked deployment."""
+@pytest.mark.parametrize(("fork", "head_id", "skipped"), [
+    ("false", "42", False),
+    ("false", "7", True),
+    ("false", "", True),
+    ("true", "42", True),
+])
+def test_workflow_run_head_repository_must_be_this_repository(name: str, fork: str, head_id: str,
+                                                              skipped: bool, tmp_path) -> None:
+    """The triggering run is bound to this repository before any trusted-bot gate;
+    both explicit forks and same-network cross-repo heads fail closed."""
     step = _step(name, title="Resolve PR number and head ref")
     assert step["env"]["WR_HEAD_REPO_ID"] == "${{ github.event.workflow_run.head_repository.id || '' }}"
     assert step["env"]["REPO_ID"] == "${{ github.event.repository.id }}"
@@ -586,7 +665,7 @@ def test_workflow_run_head_repository_must_be_this_repository(name: str, head_id
     cut = run.rindex("\n", 0, run.index('PR_NUM="${WR_PR_NUM}"')) + 1
     script = run[:cut] + "  echo reached\nfi\n"
     out = tmp_path / "out"
-    env = {**os.environ, "EVENT_NAME": "workflow_run", "WR_FORK": "false", "WR_HEAD_REPO_ID": head_id,
+    env = {**os.environ, "EVENT_NAME": "workflow_run", "WR_FORK": fork, "WR_HEAD_REPO_ID": head_id,
            "REPO_ID": "42", "GITHUB_OUTPUT": str(out)}
     result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
     assert ("reached" not in result.stdout) is skipped

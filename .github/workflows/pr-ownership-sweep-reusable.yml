@@ -14,7 +14,7 @@ on:
         description: Full release commit SHA matching the uses pin.
       branch_prefixes:
         type: string
-        default: 'claude/,codex/,cursor/,devin/,managed/,muse/'
+        default: 'claude/,codex/,cursor/,devin/,managed/,muse/,amp/'
         description: Comma-separated agent branch prefixes in scope.
       owner_hours:
         type: number

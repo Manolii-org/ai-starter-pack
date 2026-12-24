@@ -202,7 +202,7 @@ table.
 | **pr-assessment-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `pack_ref=v1`, `trusted_sync_author_id=215220684: number`, `jev_judge_shadow=off`, `jev_entity=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `JEV_TYPESAFE_API_KEY` | none |
 | **pr-autofix-execution-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''`, `variant` (req), `skip=''`, `pr_number=''`, `head_ref=''`, `head_sha=''`, `trigger_workflow=''`, `trigger_run_url=''`, `allowed_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_AUTOMATION_APP_PRIVATE_KEY`, `GH_PAT`, `MN_GH_AUTOMATION_TOKEN`, `LLM_API_KEY`, `CODEX_SUBSCRIPTION_AUTH_JSON`, `MUSE_CODE_SUBSCRIPTION_KEY`, `OPENROUTER_API_KEY` | `activation`, `publication`, `published_sha` |
 | **pr-autofix-loop-reusable** | `provider_mode=proxy`, `litellm_proxy_url=''`, `model=''`, `runs_on=ubuntu-latest`, `max_successful_fixes=1`, `trusted_agent_bots=''` | `ANTHROPIC_API_KEY`, `LITELLM_MASTER_KEY`, `GH_AUTOMATION_APP_PRIVATE_KEY`, `GH_PAT`, `CODEX_SUBSCRIPTION_AUTH_JSON`, `MUSE_CODE_SUBSCRIPTION_KEY`, `OPENROUTER_API_KEY` | `published_sha`, `publication`, `activation` |
-| **pr-ownership-sweep-reusable** | `pack_ref` (req), `branch_prefixes=claude/,codex/,cursor/,devin/,managed/,muse/`, `owner_hours=4: number`, `park_days=7: number`, `close_days=30: number`, `apply=false: boolean`, `runs_on=ubuntu-latest` | none | none |
+| **pr-ownership-sweep-reusable** | `pack_ref` (req), `branch_prefixes=claude/,codex/,cursor/,devin/,managed/,muse/,amp/`, `owner_hours=4: number`, `park_days=7: number`, `close_days=30: number`, `apply=false: boolean`, `runs_on=ubuntu-latest` | none | none |
 | **pre-production-tier-reusable** | `gates` (req), `budget_minutes=45: number`, `job_timeout_minutes=60: number`, `runs_on=ubuntu-latest`, `max_parallel=4: number`, `environment=''`, `checkout_fetch_depth=0: number`, `open_issue_on_failure=false: boolean` | `GATE_SECRETS` | `verdict`, `breakdown` |
 | **production-approval-watch-reusable** | `pack_ref` (req), `workflows` (req), `environment=''`, `approvers=''`, `notify_after_minutes=30: number`, `sweep_superseded=false: boolean`, `apply=false: boolean`, `runs_on=ubuntu-latest` | none | none |
 | **restore-drill-reusable** | `resource_group` (req), `sql_server` (req), `source_database` (req), `sanity_queries=SELECT COUNT(*) AS table_count FROM INFORMATION_SCHEMA.TABLES`, `db_auth=sql-auth`, `sqlcmd_version=1.9.0`, `sqlcmd_sha256=b896bac71cf6ad8feca125bb42be61999116d8566a078ed475893372ccf8c0f2`, `timeout_minutes=45: number`, `runs_on=ubuntu-latest` | `DRILL_SQL_USER`, `DRILL_SQL_PASSWORD`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | none |
@@ -693,8 +693,13 @@ requests only Contents write permission. A mint failure holds publication
 and keeps the candidate with its owner. An App-only caller can omit `GH_PAT`.
 
 **Optional `workflow_run`:** The reusable supports `workflow_run` triggers to retry
-failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail).
-Autofix will only run on Pull Requests, not scheduled runs or other workflow_run events.
+failed CI (e.g., when Static Review, PR Assessment, or Secret Scan workflows fail)
+for both `pull_request` and `pull_request_target` source runs. Autofix will only
+run on Pull Requests, not scheduled runs or other workflow_run events. A
+`pull_request_target` run can have an empty `pull_requests` array even for a
+same-repo PR; the resolver then uses the run's same-repository `head_branch` /
+`head_sha` metadata, requires exactly one matching open same-owner PR, and
+revalidates the live PR head before execution.
 
 **Native review routing:** Approved native Codex/CodeRabbit bot events are admitted
 directly using immutable IDs; optional `AUTOFIX_TRUSTED_REVIEWER_IDS` replaces the
@@ -727,13 +732,15 @@ on:
     types: [completed]
 
 # workflow_run payloads carry no pull_request/issue context — fall through to
-# the completed run's PR number, else its run id, so completions for different
-# PRs do not share a group. Never cancel in progress: every PR comment
+# the completed run's PR number or head branch, else its run id, so completions
+# for different PRs do not share a group. pull_request_target metadata often
+# leaves pull_requests empty while still carrying the PR head_branch. Never
+# cancel in progress: every PR comment
 # (review bots, deploy bots, the relay) starts this workflow, and with
 # cancel-in-progress a comment the reusable then skips would cancel an agent
 # mid-fix. Queued runs re-check the loop-break and budget gates when they start.
 concurrency:
-  group: pr-autofix-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || format('run-{0}', github.event.workflow_run.id) || github.run_id }}
+  group: pr-autofix-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch || format('run-{0}', github.event.workflow_run.id) || github.run_id }}
   cancel-in-progress: false
 
 permissions:

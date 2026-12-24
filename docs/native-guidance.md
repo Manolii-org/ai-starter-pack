@@ -23,6 +23,7 @@ Official documentation checked 17 October 2026 (Australia/Sydney):
 | Codex Web | Discovered root AGENTS; a present root override receives the same managed policy because it replaces root AGENTS for Codex. Audit nested overrides/fallbacks and configured chain limit (default 32 KiB). Claude imports are not a Codex loader. | [AGENTS discovery](https://learn.chatgpt.com/docs/agent-configuration/agents-md) |
 | Cursor Web / Cloud | Supported root/nested AGENTS discovery; `.cursor/rules/adaptable-development.mdc` has `alwaysApply: true` and only selects procedures. Read referenced files explicitly. | [Rules](https://cursor.com/docs/rules) |
 | Devin | Essential policy prepended to AGENTS within its first 16,384 bytes; procedures remain repository-visible. Knowledge/personal memory and plugin declarations are not shared installation evidence. | [AGENTS](https://docs.devin.ai/onboard-devin/agents-md) |
+| Amp | Discovered root AGENTS.md (parents always, subtree files on read); operational skills deliver to `.agents/skills`, which Amp loads before `.claude/skills`. No compaction or InstructionsLoaded plugin events exist, and server-side or remote-MCP tools cannot be hook-blocked; the generated project plugin covers executor tools only. | [Customize](https://ampcode.com/docs/customize), [Plugin API](https://ampcode.com/docs/plugin-api) |
 
 The policy skill import avoids loading a curated AGENTS catalogue into Claude
 when it already has separate operating instructions. Managed legacy AGENTS imports

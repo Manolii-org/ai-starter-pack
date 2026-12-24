@@ -18,12 +18,12 @@ from time import monotonic
 NAMES = ("adaptable-development", "design-feature-adoption", "compatibility-improvement")
 CONTINUATION = "autonomy-follow-through"
 RELEASE_VERIFICATION = "release-verification"
-OPERATIONAL_SURFACE_ROOTS = {"codex": ".agents/skills", "cursor": ".cursor/skills"}
+OPERATIONAL_SURFACE_ROOTS = {"codex": ".agents/skills", "cursor": ".cursor/skills", "amp": ".agents/skills"}
 LOCK = ".ai/native-guidance-lock.json"
 BEGIN = b"<!-- ai-starter-pack:development-policy:begin -->"
 END = b"<!-- ai-starter-pack:development-policy:end -->"
 SCHEMA = "native-guidance/v1"
-SURFACES = {"claude-code", "codex", "cursor", "devin"}
+SURFACES = {"claude-code", "codex", "cursor", "devin", "amp"}
 
 
 def digest(data: bytes) -> str:
@@ -267,7 +267,7 @@ def _resolve(args, root, resolver, manifest, registry, index):
         if surface not in SURFACES:
             print(f"  note    surface '{surface}' is advisory-only for native guidance")
     if not surfaces:
-        raise ValueError("native policy supports claude-code, codex, cursor and devin only")
+        raise ValueError("native policy supports claude-code, codex, cursor, devin and amp only")
     plan = resolver.Plan()
     for req in manifest["requires"]:
         resolver.plan_requirement(req["plugin"], req["ref"], str(manifest["universe"]),
@@ -281,6 +281,11 @@ def _resolve(args, root, resolver, manifest, registry, index):
     plugin = registry.parent / entry["source"]
     plugin_relative = plugin.relative_to(registry).as_posix()
     pinned_commit = plan.pins.get("platform/framework")
+    # Range refs (e.g. ^2.1) resolve no pin, so the lock previously recorded
+    # only the resolved version — no exact commit the bytes came from. In a
+    # registry git checkout, verify the policy blobs against HEAD and record
+    # that commit; a non-git registry keeps the legacy no-commit lock.
+    resolved_commit = pinned_commit or resolver.git_rev(registry, "HEAD")
     flags = manifest.get("feature_flags", {})
     if not isinstance(flags, dict):
         raise ValueError("feature_flags must be a mapping")
@@ -315,11 +320,12 @@ def _resolve(args, root, resolver, manifest, registry, index):
             if snapshot is None:
                 raise ValueError(f"missing or unsafe policy source: {rel}; use a pack revision containing this policy")
             data = snapshot[0]
-            if pinned_commit:
-                blob = subprocess.run(["git", "-C", str(registry), "show", f"{pinned_commit}:./{registry_rel}"],
+            if resolved_commit:
+                blob = subprocess.run(["git", "-C", str(registry), "show", f"{resolved_commit}:./{registry_rel}"],
                                       capture_output=True, timeout=10)
                 if blob.returncode or blob.stdout != data:
-                    raise ValueError(f"{rel} differs from the pinned object")
+                    origin = "pinned object" if pinned_commit else "resolved commit object"
+                    raise ValueError(f"{rel} differs from the {origin}")
             destination[name if destination is not companions else f"{name}/{leaf}"] = data
     metadata = resolver._frontmatter(sources[NAMES[0]])
     version = metadata.get("version")
@@ -398,8 +404,8 @@ def _resolve(args, root, resolver, manifest, registry, index):
                 "source_sha256": digest(sources[NAMES[0]]), "surfaces": surfaces,
                 "files": {rel: {"kind": kinds[rel], "sha256": digest(block(data) if kinds[rel] == "block" else data)}
                           for rel, data in sorted(outputs.items())}}
-    if pinned_commit:
-        new_lock["resolved_commit"] = pinned_commit
+    if resolved_commit:
+        new_lock["resolved_commit"] = resolved_commit
     snapshots[LOCK] = old_lock
     outputs[LOCK] = (json.dumps(new_lock, indent=2, sort_keys=True) + "\n").encode()
     changes = [rel for rel, data in outputs.items() if snapshots[rel] is None or snapshots[rel][0] != data]
