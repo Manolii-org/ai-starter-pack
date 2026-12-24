@@ -35,6 +35,7 @@ _EXPLICIT = re.compile(r"^X-Authoring-Provider:[ \t]*([A-Za-z0-9_-]{1,32})[ \t]*
 _ORIGIN = re.compile(r"^X-Originating-Agent:[ \t]*([A-Za-z0-9_.-]{1,40})[ \t]*$", re.MULTILINE)
 HUMAN_ORIGINS = frozenset({"human", "renovate", "dependabot"})
 ORIGIN_PROVIDER = {
+    "amp": "amp",
     "codex": "codex",
     "claude-cli": "claude",
     "claude-web": "claude",

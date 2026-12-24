@@ -170,7 +170,8 @@ Use a reviewed pack revision containing the policy; older pins fail explicitly.
 The renderer owns marked blocks in root `AGENTS.md` (and a present root
 `AGENTS.override.md`), a real relative import in `CLAUDE.md`, a small valid
 always-applied Cursor rule and three repository-visible skills with eval fixtures. It records
-block/file digests and policy version in `.ai/native-guidance-lock.json`, separate
+block/file digests, policy version and the resolved registry commit (when the
+registry is a git checkout) in `.ai/native-guidance-lock.json`, separate
 from full component ownership. Local text outside the blocks survives updates.
 Local edits inside owned blocks/files, malformed markers, unsafe paths and
 oversized discovered Codex chains fail before file writes. Failed writes roll
