@@ -930,7 +930,13 @@ def _api_instructions(instructions: str) -> str:
         raise ValueError("invalid API instruction boundaries")
     before, body = instructions.split(start)
     interactive, after = body.split(end)
-    return before + "API execution: no tools or file writes are available.\n" + after
+    return before + (
+        "API execution: no tools or file writes are available. "
+        "The supplied diff is the complete evidence available to this pass. "
+        "Instructions to read files or run tools apply only when those tools are supplied; "
+        "they are not prerequisites for this no-tool pass. Do not claim inspection beyond "
+        "the supplied evidence.\n"
+    ) + after
 
 
 def invoke_agent(
