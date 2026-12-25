@@ -36,6 +36,7 @@ runs:
           echo "::error::Pinned component-map runtime is unavailable at ${COMPONENT_MAP_SCRIPT}."
           exit 1
         fi
+        rm -f -- "$OUTPUT_JSON" "$OUTPUT_MARKDOWN"
         set +e
         python3 "$COMPONENT_MAP_SCRIPT" impact \
           --root . --map "$COMPONENT_MAP_PATH" \
@@ -48,6 +49,10 @@ runs:
         if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
           echo "::error::Component impact report generation failed (status ${status})."
           exit "$status"
+        fi
+        if [ ! -s "$OUTPUT_JSON" ] || [ ! -s "$OUTPUT_MARKDOWN" ]; then
+          echo "::error::Component impact report generation did not produce fresh report outputs."
+          exit 1
         fi
         echo "### Component impact" >> "$GITHUB_STEP_SUMMARY"
         echo '<details><summary>Report-only dependency impact</summary>' >> "$GITHUB_STEP_SUMMARY"

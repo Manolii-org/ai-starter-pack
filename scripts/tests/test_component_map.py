@@ -111,6 +111,19 @@ def test_simple_app_default_shape_impact_and_release_evidence(tmp_path):
     assert "Release evidence required for: app" in report["agent_context"]
 
 
+def test_declared_input_selects_owning_simple_app(tmp_path):
+    root = copy_fixture(tmp_path, "simple-app")
+    value = load_fixture(root)
+    compiled = component_map.compile_integration_config(value)
+    assert "pyproject.toml" in compiled["surfaces"]["app"]["paths"]
+
+    report = component_map.build_impact(value, ["pyproject.toml"])
+    assert report["unknown_files"] == []
+    assert report["affected_components"] == ["app"]
+    assert report["components"]["app"]["matched_files"] == ["pyproject.toml"]
+    assert report["components"]["app"]["reasons"] == ["direct_path_match"]
+
+
 def test_workspace_schema_change_expands_reverse_consumers_and_contracts(tmp_path):
     root = copy_fixture(tmp_path, "workspace")
     value = load_fixture(root)
@@ -245,6 +258,40 @@ def test_component_impact_action_script_executes_against_pinned_runtime(tmp_path
     rendered = summary.read_text()
     assert "### Component impact" in rendered
     assert markdown in rendered
+
+
+def test_component_impact_action_rejects_input_error_instead_of_stale_outputs(tmp_path):
+    project = copy_fixture(tmp_path, "simple-app")
+    config = project / "config"
+    config.mkdir()
+    shutil.move(str(project / "component-map.json"), config / "component-map.json")
+    scratch = project / ".integration-admission"
+    scratch.mkdir()
+    (scratch / "changed.json").write_text(json.dumps([f"changed/{index}.py" for index in range(4097)]))
+    (scratch / "component-impact.json").write_text('{"stale":true}\n')
+    (scratch / "component-impact.md").write_text("stale\n")
+    summary = project / "step-summary.md"
+    summary.touch()
+    metadata = yaml.safe_load((ROOT / ".github/actions/component-impact/action.yml").read_text())
+    action_script = metadata["runs"]["steps"][0]["run"]
+    env = {
+        **os.environ,
+        "COMPONENT_MAP_SCRIPT": str(ROOT / ".github/actions/component-impact/../../../scripts/ci/component_map.py"),
+        "COMPONENT_MAP_PATH": "config/component-map.json",
+        "CONFIG_PATH": "config/integration-admission.json",
+        "CHANGED_FILES_JSON": ".integration-admission/changed.json",
+        "OUTPUT_JSON": ".integration-admission/component-impact.json",
+        "OUTPUT_MARKDOWN": ".integration-admission/component-impact.md",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", action_script],
+        cwd=project, env=env, capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert result.returncode != 0
+    assert "did not produce fresh report outputs" in result.stdout + result.stderr
+    assert not (scratch / "component-impact.json").exists()
+    assert not (scratch / "component-impact.md").exists()
 
 
 def test_api_worker_explicit_invalidation_and_pinned_external_contract(tmp_path):

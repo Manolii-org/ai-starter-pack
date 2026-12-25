@@ -498,16 +498,29 @@ def invalidation_reasons(component_map: dict[str, Any]) -> dict[str, dict[str, s
     return edges
 
 
-def owned_paths(component_map: dict[str, Any], component: dict[str, Any]) -> set[str]:
-    """Owned direct-impact paths, including pinned external contract snapshots."""
+def external_contract_snapshots(
+    component_map: dict[str, Any], component: dict[str, Any], owners: dict[str, str] | None = None
+) -> set[str]:
+    """Pinned external contract snapshots consumed by a component."""
     external = component_map["external_contracts"]
-    owners = internal_contract_owners(component_map)
-    snapshots = {
+    if owners is None:
+        owners = internal_contract_owners(component_map)
+    return {
         external[contract]["snapshot"]
         for contract in component["consumes_contracts"]
         if contract not in owners and contract in external
     }
-    return set(component["paths"]) | snapshots
+
+
+def owned_paths(
+    component_map: dict[str, Any], component: dict[str, Any], owners: dict[str, str] | None = None
+) -> set[str]:
+    """Owned direct-impact paths, declared inputs and pinned external contract snapshots."""
+    return (
+        set(component["paths"])
+        | set(component["inputs"])
+        | external_contract_snapshots(component_map, component, owners)
+    )
 
 
 def compile_integration_config(
@@ -521,15 +534,16 @@ def compile_integration_config(
     collections are sets semantically and are sorted for byte-stable output.
     """
     edges = invalidation_reasons(component_map)
+    owners = internal_contract_owners(component_map)
     surfaces: dict[str, Any] = {}
     for name, component in sorted(component_map["components"].items()):
         if component["lifecycle"] == "retired":
             continue
-        snapshots = sorted(owned_paths(component_map, component) - set(component["paths"]))
+        snapshots = sorted(external_contract_snapshots(component_map, component, owners))
         surfaces[name] = {
-            # A pinned consumed contract snapshot is owned impact input, not an
-            # unmapped path: changing it directly selects every consuming component.
-            "paths": sorted(owned_paths(component_map, component)),
+            # Declared inputs and pinned consumed contract snapshots are owned impact
+            # input, not unmapped paths: changing them directly selects the consumer.
+            "paths": sorted(owned_paths(component_map, component, owners)),
             "inputs": sorted(set(component["inputs"]) | set(snapshots)),
             "commands": list(component["checks"]),
             "depends_on": sorted(set(component["depends_on"])),
@@ -589,12 +603,16 @@ def _direct_matches(
     component_map: dict[str, Any], executable: set[str], changed: list[str]
 ) -> dict[str, list[str]]:
     integration = _integration_module()
+    owners = internal_contract_owners(component_map)
+    owned = {
+        name: owned_paths(component_map, component_map["components"][name], owners)
+        for name in executable
+    }
     result: dict[str, list[str]] = {}
     for name in sorted(executable):
-        component = component_map["components"][name]
         matches = sorted({
             path for path in changed
-            if any(integration.matches(path, pattern) for pattern in owned_paths(component_map, component))
+            if any(integration.matches(path, pattern) for pattern in owned[name])
         })
         if matches:
             result[name] = matches
@@ -605,11 +623,12 @@ def _unknown_files(
     component_map: dict[str, Any], executable: set[str], changed: list[str]
 ) -> list[str]:
     integration = _integration_module()
-    patterns = [
-        pattern
+    owners = internal_contract_owners(component_map)
+    owned = {
+        name: owned_paths(component_map, component_map["components"][name], owners)
         for name in executable
-        for pattern in owned_paths(component_map, component_map["components"][name])
-    ]
+    }
+    patterns = [pattern for name in executable for pattern in owned[name]]
     return sorted(
         path for path in changed
         if not any(integration.matches(path, pattern) for pattern in patterns)
