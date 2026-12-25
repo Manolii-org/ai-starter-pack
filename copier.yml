@@ -53,7 +53,14 @@ code_owner:
   help: Optional GitHub reviewer owner for CODEOWNERS, as @user or @org/team; empty means no reviewer assignment is invented
   default: ""
   validator: >-
-    {% if code_owner and (not code_owner.startswith('@') or code_owner.split() != [code_owner]) %}
+    {% if code_owner and (
+      not code_owner.startswith('@')
+      or code_owner.split() != [code_owner]
+      or not code_owner[1:]
+      or code_owner[1:].startswith('/')
+      or code_owner[1:].endswith('/')
+      or code_owner[1:].count('/') > 1
+    ) %}
     code_owner must be empty or one GitHub owner in @user or @org/team form
     {% endif %}
 

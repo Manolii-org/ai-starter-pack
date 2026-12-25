@@ -1161,13 +1161,14 @@ def test_blank_code_owner_does_not_invent_review_assignment(tmp_path):
     assert "No default reviewer is invented" in codeowners
 
 
-def test_code_owner_rejects_embedded_whitespace(tmp_path):
+@pytest.mark.parametrize("owner", ["@valid\n*", "@", "@org/", "@/team", "@org/team/extra"])
+def test_code_owner_rejects_malformed_owner_shapes(tmp_path, owner):
     dst = tmp_path / "bad-owner"
     dst.mkdir()
     cmd = [
         sys.executable, "-m", "copier", "copy", "--defaults", "--quiet",
         "--vcs-ref=HEAD", "--data=org_name=Manolii-org",
-        "--data=code_owner=@valid\n*", str(ROOT), str(dst),
+        f"--data=code_owner={owner}", str(ROOT), str(dst),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
     assert result.returncode != 0
