@@ -509,7 +509,7 @@ def test_owning_release_check_selects_publication_inputs_without_preparation(tmp
     spec.loader.exec_module(core)
     config = json.loads((ROOT / "config/agent-checks.json").read_text())
     recipe = next(c for c in config["checks"] if c["id"] == "release-manifest-contract")
-    assert recipe["timeout_seconds"] == 300
+    assert recipe["timeout_seconds"] == 180
     assert recipe["environment"] == "release-contract-python"
     assert any("test_release_*.py" in command for command in recipe["commands"])
     assert any("tests/test_release_tag_namespaces.py" in command for command in recipe["commands"])

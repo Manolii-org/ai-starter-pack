@@ -128,12 +128,13 @@ poller.
 The 2026-11-12 E3 policy migration sets the existing
 `assessment-sast-failure-contract` in `config/agent-checks.json` to **180 seconds
 per command**, replacing its 120-second limit. This applies only to the Pack's
-maintainer contract: the same 22 pytest modules and the existing pinned-reference
-check. Its check identity, selectors, complete test scope and provider remain
-unchanged. The check newly declares the `release-contract-python` environment,
-which the base recipe did not declare. The contract uses the already provisioned
-`release-contract-python` interpreter; its Jinja2 prerequisite must not depend on
-ambient Python packages.
+maintainer contract: the pytest modules enumerated in
+`config/agent-checks.json` and the existing pinned-reference check. Its check
+identity, selectors, complete test scope and provider remain unchanged. The
+check newly declares the `release-contract-python` environment, which the base
+recipe did not declare. The contract uses the already provisioned
+`release-contract-python` interpreter; its Jinja2 prerequisite must not depend
+on ambient Python packages.
 
 The old limit had little execution margin. Local source-head observations were:
 
@@ -147,10 +148,23 @@ The diagnostic used a fresh normal declared release environment and verified
 actionlint 1.7.12. Its 180-second diagnostic cap was not a passing receipt under
 the old policy. No individual test exceeded 0.95 seconds; the budget accounts for
 the cumulative deterministic contract workload and execution variation. Relative
-to that observation, 180 seconds leaves 65.622 seconds (about 36%) of headroom.
+to that historical 1,435-case observation, 180 seconds left 65.622 seconds
+(about 36%) of headroom.
 Source heads and execution conditions differ across these observations; they
 are not matched billing samples or native enforcement proof. Invoice savings
 remain unmeasured and are not claimed.
+
+2026-12-25 scaling correction: the automatic budget remains **180 seconds per
+command**. The complete assessment lane had grown to 1,528 pytest cases. Serial
+local validation measured 168.04 seconds once and repeatedly reached the 180
+second deadline under uncached multi-lane validation load. Extending the
+automatic budget would have hidden the validation scalability defect rather
+than repairing it, so the declared release environment now installs pinned
+`pytest-xdist==3.8.0` and the same complete 23-module pytest command runs
+with `-n 4`. A pre-validation measurement completed all 1,528 cases, zero
+skips, in 63.76 seconds. No module, assertion, selector, provider or
+pinned-reference check was removed. Parallel distribution is an execution
+mechanism only; the unchanged 180-second ceiling remains the hang/cost control.
 
 Nonzero exits, missing prerequisites and deadline expiration still fail the
 contract. The native missing-Jinja2 collection error is a separate prerequisite

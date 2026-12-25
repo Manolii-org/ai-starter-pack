@@ -75,6 +75,7 @@
           "jsonschema==4.25.1",
           "pyyaml==6.0.3",
           "pytest==9.2.0",
+          "pytest-xdist==3.8.0",
           "copier==9.19.1",
           "lizard==1.26.1",
           "pip==26.2.1"
@@ -341,6 +342,8 @@
           "-m",
           "pytest",
           "-q",
+          "-n",
+          "4",
           "tests/test_copier_render.py",
           "-k",
           "test_rendered_readme_counts_match_rendered_tree or test_release_capability_distribution_boundary or test_agent_validation_base_uses_owner_ref or test_executor_public_linux_setup_consumes_metadata_and_fails_closed or test_watch_continuity_maintainer_fixture_never_ships or test_subscription_guest_distribution_boundary"
@@ -368,7 +371,7 @@
           "scripts/tests/test_lint_workflow_outcomes.py"
         ]
       ],
-      "timeout_seconds": 300,
+      "timeout_seconds": 180,
       "environment": "release-contract-python",
       "ci_sources": [
         {
@@ -473,6 +476,7 @@
         "tests/test_assessment_sast_failure.py",
         "tests/test_pr_assessment_draft_skip.py",
         "config/agent-checks.json",
+        "docs/ci-cost-conventions.md",
         "tests/test_broad_agents_complete_input.py",
         "tests/test_security_deep_dive_adapter.py",
         "scripts/run-broad-agents.py",
@@ -533,6 +537,8 @@
           "-m",
           "pytest",
           "-q",
+          "-n",
+          "4",
           "tests/test_assessment_sast_failure.py",
           "tests/test_pr_assessment_draft_skip.py",
           "tests/test_pr_assessment_runner_policy.py",
@@ -568,7 +574,7 @@
           "contains": "python3 -m pytest tests/ -q"
         }
       ],
-      "timeout_seconds": 300
+      "timeout_seconds": 180
     },
     {
       "id": "subscription-automation-text-contract",
@@ -805,15 +811,17 @@
         "uv"
       ],
       "environment": "release-contract-python",
-      "timeout_seconds": 600,
+      "timeout_seconds": 360,
       "commands": [
         [
           ".ai/agent-checks/release-venv/bin/python",
           "-B",
           "-m",
           "pytest",
-          "scripts/tests/test_agent_validation_layout.py",
-          "-q"
+          "-q",
+          "-n",
+          "4",
+          "scripts/tests/test_agent_validation_layout.py"
         ]
       ],
       "ci_sources": [
