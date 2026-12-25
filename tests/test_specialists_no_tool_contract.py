@@ -29,6 +29,7 @@ def test_api_system_prompt_states_no_tool_boundary():
     assert "Do not claim inspection beyond the supplied evidence" in rendered
     assert '"findings": []' in rendered
     assert '"skipped": "missing_context"' in rendered
+    assert '"source" set to the calling skill name' in rendered
     assert rendered.endswith("# Skill body\nUse Read and Bash.")
 
 
@@ -66,3 +67,39 @@ def test_invoke_skill_uses_no_tool_prompt_for_api_call(monkeypatch, tmp_path):
     assert system_prompt.startswith(MODULE.NO_TOOL_API_PREAMBLE)
     assert "# Skill body\nUse Read and Bash." in system_prompt
     assert (tmp_path / "scope-adherence.json").exists()
+
+
+def test_missing_context_response_is_preserved_not_demoted_to_api_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        MODULE,
+        "_load_skill",
+        lambda name: ({"model": "haiku", "max_tokens": 800}, "# Skill body\nUse Read and Bash."),
+    )
+    monkeypatch.setattr(MODULE, "_review_mode", lambda: "direct")
+    monkeypatch.setattr(MODULE, "_subscription_required", lambda: False)
+    monkeypatch.setattr(
+        MODULE,
+        "_endpoint",
+        lambda direct=False, role=None: ("proxy-key", "https://proxy.example/v1/messages", False),
+    )
+    monkeypatch.setattr(MODULE, "require_direct_llm_admission", lambda *args, **kwargs: None)
+    monkeypatch.delenv("CLIENT_AI_POLICY", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    def fake_call_api(system_prompt, user_message, model, max_tokens, **kwargs):
+        return json.dumps(
+            {"source": "scope-adherence", "findings": [], "skipped": "missing_context"}
+        )
+
+    monkeypatch.setattr(MODULE, "_call_api", fake_call_api)
+
+    skill, error = MODULE._invoke_skill("scope-adherence", "diff --git a/x b/x\n", tmp_path)
+
+    assert error is None
+    assert skill == "scope-adherence"
+    artifact = json.loads((tmp_path / "scope-adherence.json").read_text())
+    assert artifact["source"] == "scope-adherence"
+    assert artifact["findings"] == []
+    assert artifact.get("skipped") == "missing_context"
+    # Ensure validation did not kick the response out as api_error.
+    assert artifact.get("skipped") != "api_error"

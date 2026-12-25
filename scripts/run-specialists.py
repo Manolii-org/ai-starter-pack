@@ -192,8 +192,8 @@ NO_TOOL_API_PREAMBLE = (
     "are supplied; they are not prerequisites for this no-tool pass. Do not "
     "claim inspection beyond the supplied evidence. If required verification "
     "cannot be completed from the supplied evidence, return a JSON object with "
-    "\"findings\": [] and \"skipped\": \"missing_context\" rather than a clean review. Return only "
-    "the findings JSON object.\n\n"
+    "\"source\" set to the calling skill name, \"findings\": [], and \"skipped\": \"missing_context\" "
+    "rather than a clean review. Return only the findings JSON object.\n\n"
 )
 
 
