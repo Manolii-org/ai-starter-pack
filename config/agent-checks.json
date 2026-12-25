@@ -668,6 +668,9 @@
         "scripts/bootstrap-mirror.py",
         "scripts/build-plugin.py",
         "scripts/lib/delivery_component.py",
+        "scripts/lib/protected_review.py",
+        "plugin/manolii-framework/scripts/lib/protected_review.py",
+        "registry/platform/framework/scripts/lib/protected_review.py",
         "tests/test_protected_review.py",
         ".github/workflows/registry-lint.yml"
       ],
