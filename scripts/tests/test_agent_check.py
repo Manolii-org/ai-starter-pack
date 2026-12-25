@@ -984,7 +984,7 @@ class AgentCheckTests(unittest.TestCase):
         selected = plan["checks"][0]
         self.assertEqual({command[0] for command in selected["commands"]},
                          {".ai/agent-checks/release-venv/bin/python"})
-        self.assertEqual(selected["timeout_seconds"], 180)
+        self.assertEqual(selected["timeout_seconds"], 300)
         # An ambient interpreter cannot satisfy an unprovisioned declared env.
         blocked = self.run_check(expected=1)
         self.assertNotIn("AGENT-CHECK assessment-sast-failure-contract:", blocked.stdout)
@@ -1023,7 +1023,7 @@ class AgentCheckTests(unittest.TestCase):
         self.assertEqual((result["status"], result["reason"]), ("failed", "exit=7"))
         self.assertEqual(commands, [control["commands"][0]])
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["timeout"], 180)
+        self.assertEqual(calls[0]["timeout"], 300)
         self.assertEqual(calls[0]["cwd"], self.root / "src")
 
     def test_later_setup_cannot_remove_an_earlier_readiness_postcondition(self):
