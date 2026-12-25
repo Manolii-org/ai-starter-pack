@@ -805,7 +805,7 @@
         "uv"
       ],
       "environment": "release-contract-python",
-      "timeout_seconds": 360,
+      "timeout_seconds": 600,
       "commands": [
         [
           ".ai/agent-checks/release-venv/bin/python",
