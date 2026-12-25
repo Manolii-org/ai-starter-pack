@@ -341,9 +341,13 @@ def test_immutable_release_uploads_both_assets_before_publication(tmp_path):
 def test_publish_builds_release_metadata_from_exact_source():
     publish = WORKFLOW["jobs"]["publish"]
     checkout = publish["steps"][0]
+    tooling = next(s for s in publish["steps"] if s.get("name") == "Resolve trusted release tooling")
     metadata = next(s for s in publish["steps"] if s.get("name") == "Build release metadata")
     assert checkout["with"]["ref"] == "${{ needs.tag.outputs.tagged_sha }}"
     assert checkout["with"]["fetch-depth"] == 0
+    assert tooling["env"] == {"WORKFLOW_SHA": "${{ github.workflow_sha }}"}
+    assert 'git fetch --quiet origin "$WORKFLOW_SHA"' in tooling["run"]
+    assert 'git show "$WORKFLOW_SHA:.github/scripts/build-pack-release-metadata.py"' in tooling["run"]
     assert metadata["env"] == {
         "TAG": "${{ inputs.tag }}",
         "SHA": "${{ needs.tag.outputs.tagged_sha }}",
@@ -352,9 +356,11 @@ def test_publish_builds_release_metadata_from_exact_source():
         "CONTENT_SHA256": "${{ needs.prepare.outputs.archive_sha256 }}",
     }
     run = metadata["run"]
-    assert ".github/scripts/build-pack-release-metadata.py" in run
+    assert "python3 .release-tooling/build-pack-release-metadata.py" in run
+    assert "python3 .github/scripts/build-pack-release-metadata.py" not in run
     assert '--source-sha "$SHA"' in run
     assert '--archive-contents-sha256 "$CONTENT_SHA256"' in run
+    assert '--repo-checkout "$PWD"' in run
     assert "release-metadata.json" in run and "release-notes.md" in run
 
 
@@ -537,7 +543,10 @@ def test_owning_release_check_selects_publication_inputs_without_preparation(tmp
     assert recipe["environment"] == "release-contract-python"
     assert any("test_release_*.py" in command for command in recipe["commands"])
     assert any("tests/test_release_tag_namespaces.py" in command for command in recipe["commands"])
+    assert any("tests/test_pack_release_metadata.py" in command for command in recipe["commands"])
     paths = [".github/workflows/release-tag.yml", ".github/scripts/plan-pack-release.py",
+             ".github/scripts/build-pack-release-metadata.py", "schemas/pack-release-metadata.v1.schema.json",
+             "tests/test_pack_release_metadata.py",
              "config/workflow-owner-approvals.json", "tests/test_release_tag_namespaces.py",
              "tests/test_hydrate_assessment.py", "tests/test_workflow_security.py",
              "tests/test_renovate_config.py", "README.md", "default.json",

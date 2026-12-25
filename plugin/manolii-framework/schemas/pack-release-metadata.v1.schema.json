@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Manolii-org/ai-starter-pack/main/schemas/pack-release-metadata.v1.schema.json",
+  "$id": "urn:ai-starter-pack:pack-release-metadata:v1",
   "title": "AI Starter Pack release metadata",
   "type": "object",
   "additionalProperties": false,
@@ -92,11 +92,12 @@
     "changes": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["summary", "commit_count_reported", "truncated"],
+      "required": ["summary", "commit_count_reported", "truncated", "comparison_basis"],
       "properties": {
         "summary": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
         "commit_count_reported": {"type": "integer", "minimum": 0, "maximum": 100},
-        "truncated": {"type": "boolean"}
+        "truncated": {"type": "boolean"},
+        "comparison_basis": {"type": "string", "minLength": 1}
       }
     }
   }

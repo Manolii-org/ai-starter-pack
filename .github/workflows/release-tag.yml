@@ -213,6 +213,15 @@ jobs:
           ref: ${{ needs.tag.outputs.tagged_sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve trusted release tooling
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .release-tooling
+          git fetch --quiet origin "$WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:.github/scripts/build-pack-release-metadata.py" \
+            > .release-tooling/build-pack-release-metadata.py
       - name: Build source archive
         id: archive
         env:
@@ -244,10 +253,10 @@ jobs:
           set -euo pipefail
           METADATA="ai-starter-pack-${TAG}-release-metadata.json"
           NOTES="ai-starter-pack-${TAG}-release-notes.md"
-          python3 .github/scripts/build-pack-release-metadata.py \
+          python3 .release-tooling/build-pack-release-metadata.py \
             --tag "$TAG" --source-sha "$SHA" --repository "$REPO" \
             --archive "$NAME" --archive-contents-sha256 "$CONTENT_SHA256" \
-            --metadata-output "$METADATA" --notes-output "$NOTES"
+            --metadata-output "$METADATA" --notes-output "$NOTES" --repo-checkout "$PWD"
           echo "metadata=$METADATA" >> "$GITHUB_OUTPUT"
           echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
       - name: Attest build provenance

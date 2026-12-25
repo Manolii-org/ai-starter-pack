@@ -205,6 +205,7 @@ def build(args: argparse.Namespace) -> tuple[dict, str]:
             "summary": subjects,
             "commit_count_reported": len(subjects),
             "truncated": truncated,
+            "comparison_basis": "tag-to-tag ancestor comparison; previous_pin is not evidence that the prior tag was published as a GitHub Release",
         },
     }
     notes = render_notes(metadata)
@@ -226,6 +227,7 @@ def render_notes(metadata: dict) -> str:
         f"- Package: `{package['archive_name']}`",
         f"- Package SHA256: `{package['archive_sha256']}`",
         f"- Previous pin: `{previous['tag']}` at `{previous['immutable_source_revision']}`" if previous else "- Previous pin: none",
+        "- Comparison basis: tag-to-tag ancestor comparison; the previous pin is not evidence that the prior tag was published as a GitHub Release.",
         "",
         "## Compatibility",
         "",

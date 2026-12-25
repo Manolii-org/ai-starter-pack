@@ -35,9 +35,11 @@ Every reviewed pack release also publishes `ai-starter-pack-vX.Y.Z-release-metad
 and `ai-starter-pack-vX.Y.Z-release-notes.md` assets with the source archive. The
 metadata records the supported reader range, immutable source revision, package
 digest, minimum compatible consumer, upgrade command, change summary and previous
-pin. Read it before upgrading; if the current pin is outside the supported reader
-range or below the minimum compatible consumer, treat the move as a migration
-rather than a routine update.
+pin. The previous pin is the prior lower stable tag that is an ancestor of the
+release source; it is a tag-to-tag comparison baseline, not evidence that the
+prior tag was published as a GitHub Release. Read the metadata before upgrading;
+if the current pin is outside the supported reader range or below the minimum
+compatible consumer, treat the move as a migration rather than a routine update.
 
 ## New app: one command
 

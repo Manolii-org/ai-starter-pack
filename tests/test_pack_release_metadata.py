@@ -11,7 +11,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github/scripts/build-pack-release-metadata.py"
 SCHEMA = json.loads((ROOT / "schemas/pack-release-metadata.v1.schema.json").read_text())
 spec = importlib.util.spec_from_file_location("pack_release_metadata", SCRIPT)
@@ -82,6 +82,7 @@ def test_release_metadata_contains_distribution_contract(released_repo, tmp_path
     assert metadata["compatibility"]["minimum_compatible_consumer"]["pack_release"] == "v2.0.0"
     assert metadata["upgrade"]["command"] == f'copier update --vcs-ref="{head}" --defaults'
     assert metadata["changes"]["summary"] == ["fix release metadata"]
+    assert metadata["changes"]["comparison_basis"].startswith("tag-to-tag ancestor comparison")
     notes = notes_path.read_text()
     for text in ("Supported reader range", "Minimum compatible consumer", "Previous pin", "fix release metadata"):
         assert text in notes
@@ -97,6 +98,33 @@ def test_previous_pin_never_selects_a_newer_tag(released_repo, tmp_path):
     assert metadata["release"]["previous_pin"] == {
         "tag": "v2.1.0", "immutable_source_revision": previous,
     }
+
+
+def test_previous_pin_skips_a_lower_tag_that_is_not_a_source_ancestor(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    subprocess.run(["git", "-C", str(repo), "tag", "-d", "v2.1.0"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "switch", "-qc", "diverged", "v2.0.0"], check=True)
+    diverged = commit(repo, "diverged.txt", "diverged\n", "diverged release line")
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.1.0", diverged], check=True)
+    subprocess.run(["git", "-C", str(repo), "switch", "-q", "main"], check=True)
+    result, metadata_path, _notes, _archive = run_builder(repo, head, tmp_path)
+    assert result.returncode == 0, result.stderr
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["release"]["previous_pin"]["tag"] == "v2.0.0"
+
+
+def test_empty_change_range_is_not_reported_as_a_missing_previous_pin(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    subprocess.run(["git", "-C", str(repo), "tag", "-d", "v2.1.0"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.1.0", head], check=True)
+    result, metadata_path, notes_path, _archive = run_builder(repo, head, tmp_path)
+    assert result.returncode == 0, result.stderr
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["release"]["previous_pin"]["immutable_source_revision"] == head
+    assert metadata["changes"]["summary"] == []
+    notes = notes_path.read_text()
+    assert "No new commits since the previous pin `v2.1.0`" in notes
+    assert "no previous stable pin" not in notes
 
 
 def test_builder_rejects_archive_contents_digest_mismatch(released_repo, tmp_path):
