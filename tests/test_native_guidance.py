@@ -560,6 +560,37 @@ def test_pin_cannot_hide_modified_policy(consumer):
     assert files(root) == before
 
 
+def _commit_source(source):
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(source), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "-qm", "Fixture"], check=True)
+    return subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+
+
+def test_range_ref_records_resolved_head_commit(consumer):
+    root, source = consumer
+    sha = _commit_source(source)
+    result = run(consumer, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    lock = json.loads((root / native.LOCK).read_text())
+    assert lock["ref"] == "^1.14"
+    assert lock["resolved_commit"] == sha
+    assert run(consumer, "--check").returncode == 0
+
+
+def test_range_ref_dirty_registry_policy_fails_closed(consumer):
+    root, source = consumer
+    _commit_source(source)
+    rel = "registry/platform/framework/skills/design-feature-adoption/SKILL.md"
+    (source / rel).write_text((source / rel).read_text() + "\nDirty edit\n")
+    before = files(root)
+    result = run(consumer, "--apply")
+    assert result.returncode == 1
+    assert "resolved commit object" in result.stdout
+    assert files(root) == before
+
+
 def test_io_failure_rolls_back_local_files(consumer, monkeypatch):
     root, source = consumer
     local = b"# Existing product rules\n"
