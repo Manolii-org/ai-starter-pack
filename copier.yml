@@ -36,8 +36,8 @@ org_name:
 
 # ── Repository identity ─────────────────────────────────────────────────────
 # Universe ids are the public capability-manifest scopes, not credentials. A
-# project outside those universes gets no repo-context manifest because the
-# governing schema only admits registered ecosystem universes.
+# project outside those universes is explicitly `unregistered`: it still owns
+# its repository identity and IP owner, but no registered universe scope.
 universe:
   type: str
   when: false
@@ -468,9 +468,6 @@ _exclude:
   - docs/pipeline-integrity.md
   - deploy/litellm-proxy/advisor-capacity-ops.yaml
   - config/feature-train-policy.yaml
-  # Registered ecosystem universes receive a governed leaf context manifest.
-  # Unregistered projects do not: the governing schema has no unregistered enum.
-  - "{% if universe == 'unregistered' %}.ai/repo-context.yaml{% endif %}"
   # Feature-dependent files. Empty rendered entries are ignored by Copier;
   # each exclusion is active only while its corresponding flag is disabled.
   - "{% if not oss_routing %}docs/us-oss-eligibility-matrix.md{% endif %}"

@@ -1112,12 +1112,20 @@ def strict_render(tmp_path_factory):
     return dst
 
 
-def test_pack_context_manifest_never_ships_for_unregistered_projects(default_render, strict_render):
+def test_unregistered_projects_get_explicit_consumer_context_identity(default_render, strict_render):
     """The pack's .ai/repo-context.yaml names Manolii-org/ai-starter-pack; an
-    unregistered instance must neither inherit it nor emit invalid universe data."""
+    unregistered instance must neither inherit it nor omit its own owner."""
     assert (ROOT / ".ai/repo-context.yaml").is_file()
     for rendered in (default_render, strict_render):
-        assert not (rendered / ".ai/repo-context.yaml").exists()
+        context = yaml.safe_load((rendered / ".ai/repo-context.yaml").read_text())
+        assert context["schema_version"] == 1
+        assert context["repo"] == f"your-org/{rendered.name}"
+        assert context["universe"] == "unregistered"
+        assert context["ip_owner"] == "your-org"
+        assert context["front_door"] == "README-STARTER-PACK.md"
+        assert context["commands"]
+        assert context["authority"]
+        assert context["boundaries"]
         manifest = yaml.safe_load((rendered / "ai-manifest.yaml").read_text())
         assert manifest["universe"] == "unregistered"
 
