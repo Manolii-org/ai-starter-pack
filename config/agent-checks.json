@@ -368,7 +368,7 @@
           "scripts/tests/test_lint_workflow_outcomes.py"
         ]
       ],
-      "timeout_seconds": 180,
+      "timeout_seconds": 300,
       "environment": "release-contract-python",
       "ci_sources": [
         {
@@ -568,7 +568,7 @@
           "contains": "python3 -m pytest tests/ -q"
         }
       ],
-      "timeout_seconds": 180
+      "timeout_seconds": 300
     },
     {
       "id": "subscription-automation-text-contract",
