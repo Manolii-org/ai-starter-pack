@@ -733,9 +733,17 @@ def git(root: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def execution_environment(item: dict, inherited: dict | None = None) -> dict:
+def execution_environment(item: dict, inherited: dict | None = None, *, extra_env: dict | None = None) -> dict:
     """Use the same effective environment for execution, probes and identity."""
-    return {**git_environment(inherited), "CI": "true", "PYTHONDONTWRITEBYTECODE": "1", **item.get("env", {})}
+    item_env = {**item.get("env", {}), **(extra_env or {})}
+    return {**git_environment(inherited), "CI": "true", "PYTHONDONTWRITEBYTECODE": "1", **item_env}
+
+
+def check_base_environment(plan: dict, explicit_base: str | None, inherited: dict) -> dict | None:
+    """Expose the owning integration base to checks without affecting setup."""
+    if explicit_base or not inherited.get("AGENT_CHECK_BASE"):
+        return {"AGENT_CHECK_BASE": plan["base_revision"]}
+    return None
 
 
 def private_cache_key(root: Path) -> bytes:
@@ -1116,6 +1124,7 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
     lf_checkout = not global_conversion and (eol == b"lf" or (eol == b"native" and os.name != "nt"))
     conversion_paths = require_unfiltered_tracked_inputs(root, text_checkout_lf=lf_checkout)
     ref = base or config["base"]
+    base_revision = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
     base_sha = git(root, "merge-base", ref, "HEAD").decode().strip()
     changed: set[str] = set()
     for command in (("diff", "--no-renames", "--name-only", "-z", base_sha),
@@ -1179,7 +1188,7 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
             check["commands"] = [cmd + selected for cmd in check["commands"]]
         checks.append(check)
     needed = {c.get("environment") for c in checks}
-    return {"base": base_sha, "paths": paths, "checks": checks,
+    return {"base": base_sha, "base_revision": base_revision, "paths": paths, "checks": checks,
             "staged_worktree_mismatches": mismatches,
             "environments": [e for e in config.get("environments", []) if e["id"] in needed],
             "review_paths": [p for p in paths if matches([p], config.get("review_paths", []))],
@@ -1240,18 +1249,18 @@ def versions(root: Path, plan: dict, inherited: dict | None = None) -> dict:
     return result
 
 
-def execute(root: Path, item: dict, inherited: dict | None = None) -> dict:
+def execute(root: Path, item: dict, inherited: dict | None = None, *, extra_env: dict | None = None) -> dict:
     require_source_scope(root)
     try:
-        return _execute(root, item, inherited)
+        return _execute(root, item, inherited, extra_env=extra_env)
     finally:
         _SOURCE_SCOPE_UNDECLARED_WORKTREES.clear()
 
 
-def _execute(root: Path, item: dict, inherited: dict | None) -> dict:
+def _execute(root: Path, item: dict, inherited: dict | None, *, extra_env: dict | None = None) -> dict:
     start = time.monotonic()
     status, reason = "passed", "completed"
-    env = execution_environment(item, inherited)
+    env = execution_environment(item, inherited, extra_env=extra_env)
     for command in item["commands"]:
         # Commands may create nested owners (dependency installs): observe the
         # working tree afresh and hold before launching the next command.
@@ -1372,13 +1381,70 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
     leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     root_fd = -1
     output_fd = -1
-    frames: list[dict[str, int | list[str] | None]] = []
+    frames: list[dict[str, object]] = []
 
-    def close_frame(frame: dict[str, int | list[str] | None]) -> None:
+    class UnsafeOutputScan(ValueError):
+        pass
+
+    def close_frame(frame: dict[str, object]) -> None:
         descriptor = frame["fd"]
         if isinstance(descriptor, int) and descriptor != -1:
             os.close(descriptor)
             frame["fd"] = -1
+
+    def directory_state(details: os.stat_result) -> tuple[int, ...]:
+        return (details.st_dev, details.st_ino, details.st_mode, details.st_size,
+                details.st_mtime_ns, details.st_ctime_ns)
+
+    def directory_membership(descriptor: int) -> list[str]:
+        entries: list[str] = []
+        with os.scandir(descriptor) as stream:
+            for entry in stream:
+                if len(entries) >= READY_IDENTITY_MAX_ENTRIES:
+                    raise ValueError("generated output exceeds bounded dependency scan")
+                entries.append(entry.name)
+        return sorted(entries)
+
+    def scan_entry_is_directory(entry: os.DirEntry) -> bool:
+        try:
+            details = entry.stat(follow_symlinks=False)
+        except OSError:
+            raise UnsafeOutputScan() from None
+        if stat.S_ISLNK(details.st_mode):
+            raise UnsafeOutputScan()
+        if stat.S_ISDIR(details.st_mode):
+            return True
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+            raise UnsafeOutputScan()
+        return False
+
+    def scan_frame(frame: dict[str, object], visited: set[tuple[int, int]]) -> bool:
+        descriptor = frame["fd"]
+        assert isinstance(descriptor, int)
+        target = os.fstat(descriptor)
+        identity = (target.st_dev, target.st_ino)
+        if identity in visited:
+            close_frame(frame)
+            return False
+        visited.add(identity)
+        children = []
+        membership = []
+        with os.scandir(descriptor) as stream:
+            for entry in stream:
+                entries_budget[0] -= 1
+                membership.append(entry.name)
+                if entries_budget[0] < 0 or entry.name == "node_modules":
+                    raise UnsafeOutputScan()
+                if scan_entry_is_directory(entry):
+                    children.append(entry.name)
+        frame["children"] = children
+        frame["membership"] = sorted(membership)
+        frame["state"] = directory_state(target)
+        return True
+
+    def frame_is_stable(frame: dict[str, object], descriptor: int) -> bool:
+        return (directory_state(os.fstat(descriptor)) == frame["state"]
+                and directory_membership(descriptor) == frame["membership"])
 
     try:
         root_fd = os.open(root, directory_flags)
@@ -1412,35 +1478,16 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
             descriptor = frame["fd"]
             assert isinstance(descriptor, int)
             if frame["children"] is None:
-                target = os.fstat(descriptor)
-                identity = (target.st_dev, target.st_ino)
-                if identity in visited:
-                    close_frame(frame)
+                if not scan_frame(frame, visited):
                     frames.pop()
                     continue
-                visited.add(identity)
-                children = []
-                with os.scandir(descriptor) as stream:
-                    for entry in stream:
-                        entries_budget[0] -= 1
-                        if entries_budget[0] < 0 or entry.name == "node_modules":
-                            return True
-                        try:
-                            entry_details = entry.stat(follow_symlinks=False)
-                            if stat.S_ISLNK(entry_details.st_mode):
-                                return True
-                            if stat.S_ISDIR(entry_details.st_mode):
-                                children.append(entry.name)
-                            elif not stat.S_ISREG(entry_details.st_mode) or entry_details.st_nlink != 1:
-                                return True
-                        except OSError:
-                            return True
-                frame["children"] = children
             frame_children = frame["children"]
             assert isinstance(frame_children, list)
             index = frame["index"]
             assert isinstance(index, int)
             if index >= len(frame_children):
+                if not frame_is_stable(frame, descriptor):
+                    return True
                 close_frame(frame)
                 frames.pop()
                 continue
@@ -2156,6 +2203,7 @@ def main(argv=None) -> int:
             return 0
         assert receipt_path is not None
         assert checkout is not None
+        check_base_extra = check_base_environment(plan, args.base, inherited)
         require_lock_owner = checkout.require_owner
         # Receipts must be ignored even before first use; never commit local
         # evidence or accidentally add it to its own cache fingerprint.
@@ -2303,7 +2351,7 @@ def main(argv=None) -> int:
                     "ready": ready_identities,
                     "execution_environment": environment_fingerprint(key, {
                         "default": execution_environment({}, inherited),
-                        "checks": {item["id"]: execution_environment(item, inherited) for item in plan["checks"]},
+                        "checks": {item["id"]: execution_environment(item, inherited, extra_env=check_base_extra) for item in plan["checks"]},
                         "environments": {item["id"]: execution_environment(item, inherited) for item in plan["environments"]}})}
         cache_reusable = (cache_reusable and len(ready_identities) == len(plan["environments"])
                           and all(value is not None for value in ready_identities.values())
@@ -2409,7 +2457,7 @@ def main(argv=None) -> int:
                         print(f"AGENT-CHECK-CACHED {candidate_digest[:12]}")
                         return 0
         if all(r["status"] == "passed" for r in results):
-            results.extend(execute(root, check, inherited) for check in plan["checks"])
+            results.extend(execute(root, check, inherited, extra_env=check_base_extra) for check in plan["checks"])
         require_stable_inputs()
         receipt = {"schema": SCHEMA, "digest": candidate_digest, "provider": args.provider, "cached": False,
                    "cache_reusable": cache_reusable,
