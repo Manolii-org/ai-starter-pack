@@ -256,6 +256,7 @@ def test_rendered_release_workflow_ships_helper_without_pack_roster(default_rend
     for mode, rendered in (("default", default_render), ("branded", branded_render)):
         planner = rendered / ".github/scripts/plan-pack-release.py"
         assert planner.is_file()
+        assert (rendered / ".github/scripts/build-pack-release-metadata.py").is_file()
         assert not (rendered / "config/workflow-owner-approvals.json").exists()
         assert (rendered / "scripts/lib/release_subject.py").is_file()
         output = tmp_path / mode
