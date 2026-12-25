@@ -1368,6 +1368,12 @@ READY_IDENTITY_MAX_BYTES = 2_000_000_000
 READY_IDENTITY_CONTRACT = "agent-ready-content/v3"
 
 
+def scan_entries_budget(entries_budget: list[int] | None) -> list[int]:
+    if entries_budget is not None:
+        return entries_budget
+    return [READY_IDENTITY_MAX_ENTRIES]
+
+
 def output_contains_dependency_root(root: Path, output: Path, *, entries_budget: list[int] | None = None) -> bool:
     """Fail closed when generated output cannot be scanned inside the owner root."""
     if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
@@ -1382,6 +1388,7 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
     root_fd = -1
     output_fd = -1
     frames: list[dict[str, object]] = []
+    budget = scan_entries_budget(entries_budget)
 
     class UnsafeOutputScan(ValueError):
         pass
@@ -1431,9 +1438,9 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
         membership = []
         with os.scandir(descriptor) as stream:
             for entry in stream:
-                entries_budget[0] -= 1
+                budget[0] -= 1
                 membership.append(entry.name)
-                if entries_budget[0] < 0 or entry.name == "node_modules":
+                if budget[0] < 0 or entry.name == "node_modules":
                     raise UnsafeOutputScan()
                 if scan_entry_is_directory(entry):
                     children.append(entry.name)
@@ -1470,8 +1477,6 @@ def output_contains_dependency_root(root: Path, output: Path, *, entries_budget:
             return True
         frames.append({"fd": output_fd, "children": None, "index": 0})
         output_fd = -1
-        if entries_budget is None:
-            entries_budget = [READY_IDENTITY_MAX_ENTRIES]
         visited: set[tuple[int, int]] = set()
         while frames:
             frame = frames[-1]
