@@ -2057,7 +2057,7 @@ def test_installer_layout_suite_has_automatic_full_owner_recipe_and_native_cover
     assert check["commands"] == [[".ai/agent-checks/release-venv/bin/python", "-B", "-m", "pytest",
                                   "scripts/tests/test_agent_validation_layout.py", "-q"]]
     assert check["environment"] == "release-contract-python" and check["tools"] == ["uv"]
-    assert check["timeout_seconds"] == 360
+    assert check["timeout_seconds"] == 600
     assert {"scripts/install-agent-validation.py", "scripts/tests/test_agent_validation_layout.py",
             "docs/agent-validation-layout.md", "config/agent-checks.json"} <= set(check["paths"])
     workflow = yaml.safe_load((ROOT / ".github/workflows/plugin-eval-gate.yml").read_text())
