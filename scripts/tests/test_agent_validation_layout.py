@@ -2054,8 +2054,8 @@ def test_installer_layout_suite_has_automatic_full_owner_recipe_and_native_cover
     checks = [value for value in config["checks"] if value["id"] == "installer-layout-contract"]
     assert len(checks) == 1, "the complete installer layout suite needs an automatic owner check"
     check = checks[0]
-    assert check["commands"] == [[".ai/agent-checks/release-venv/bin/python", "-B", "-m", "pytest",
-                                  "scripts/tests/test_agent_validation_layout.py", "-q"]]
+    assert check["commands"] == [[".ai/agent-checks/release-venv/bin/python", "-B", "-m", "pytest", "-q", "-n", "4",
+                                  "scripts/tests/test_agent_validation_layout.py"]]
     assert check["environment"] == "release-contract-python" and check["tools"] == ["uv"]
     assert check["timeout_seconds"] == 360
     assert {"scripts/install-agent-validation.py", "scripts/tests/test_agent_validation_layout.py",
