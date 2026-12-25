@@ -953,6 +953,41 @@ class AgentCheckTests(unittest.TestCase):
         self.run_check("--provision", env=env)
         self.assertEqual((self.root / "node_modules/setting").read_text(), "second")
 
+    def test_explicit_base_reaches_checks_without_reaching_provisioning(self):
+        self.config["environments"] = [{"id": "dependencies", "ready_paths": ["node_modules/setup-base"],
+            "commands": [[sys.executable, "-c", "import os; from pathlib import Path; "
+                          "p=Path('node_modules'); p.mkdir(exist_ok=True); "
+                          "(p/'setup-base').write_text(os.environ.get('AGENT_CHECK_BASE', 'missing'))"]]}]
+        self.config["checks"][0].update(environment="dependencies", commands=[[sys.executable, "-c",
+            "import os; from pathlib import Path; "
+            "Path('.ai/agent-checks/check-base').write_text(os.environ.get('AGENT_CHECK_BASE', 'missing'))"]])
+        self.save_config()
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        alternate = self.git("commit-tree", tree, "-p", head, "-m", "alternate base").decode().strip()
+        self.git("update-ref", "refs/remotes/origin/staging", alternate)
+        env = ascii_environment()
+        env.pop("AGENT_CHECK_BASE", None)
+        self.run_check("--provision", "--base", "origin/staging", env=env)
+        self.assertEqual((self.root / ".ai/agent-checks/check-base").read_text(), alternate)
+        self.assertEqual((self.root / "node_modules/setup-base").read_text(), "missing")
+
+    def test_explicit_base_overrides_inherited_check_base_only_for_checks(self):
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c",
+            "import os; from pathlib import Path; "
+            "Path('.ai/agent-checks/check-base').write_text(os.environ.get('AGENT_CHECK_BASE', 'missing'))"]]
+        self.save_config()
+        env = ascii_environment()
+        env["AGENT_CHECK_BASE"] = "external-event-base"
+        self.run_check(env=env)
+        self.assertEqual((self.root / ".ai/agent-checks/check-base").read_text(), "external-event-base")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        alternate = self.git("commit-tree", tree, "-p", head, "-m", "alternate base").decode().strip()
+        self.git("update-ref", "refs/remotes/origin/staging", alternate)
+        self.run_check("--base", "origin/staging", env=env)
+        self.assertEqual((self.root / ".ai/agent-checks/check-base").read_text(), alternate)
+
     def test_pack_sast_only_change_requires_its_declared_release_python(self):
         installed = SCRIPTS.parent
         if not (installed / "scripts/build-plugin.py").is_file():
@@ -2304,9 +2339,9 @@ class AgentCheckTests(unittest.TestCase):
             with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 0) if lost else nullcontext():
                 return real_ready(*pos, **kwargs)
 
-        def execute(root, item, inherited):
+        def execute(root, item, inherited, **kwargs):
             nonlocal lost, checked
-            value = real_execute(root, item, inherited)
+            value = real_execute(root, item, inherited, **kwargs)
             if item["id"] == "test":
                 checked = lost = True
             return value
@@ -2422,9 +2457,9 @@ class AgentCheckTests(unittest.TestCase):
             with mock.patch.object(runner, "READY_IDENTITY_MAX_BYTES", 0) if checked and item["id"] == "b" else nullcontext():
                 return real_ready(root, item, **kwargs)
 
-        def execute(root, item, inherited):
+        def execute(root, item, inherited, **kwargs):
             nonlocal checked
-            result = real_execute(root, item, inherited)
+            result = real_execute(root, item, inherited, **kwargs)
             if item["id"] == "b-test":
                 (self.root / "node_modules/a/value").write_text("ko")
                 checked = True
@@ -3544,6 +3579,27 @@ class AgentCheckTests(unittest.TestCase):
         ):
             self.assertFalse(runner.output_contains_dependency_root(self.root, output))
         self.assertLess(maximum, 30)
+
+    def test_generated_output_scan_rechecks_membership_before_closing_directories(self):
+        output = self.root / "packages/shared/dist"
+        (output / "child").mkdir(parents=True)
+        runner = load("agent-check")
+        real_scandir = os.scandir
+        calls = 0
+
+        def scan_then_create(descriptor):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                (output / "node_modules").mkdir()
+            return real_scandir(descriptor)
+
+        scandir_mock = mock.Mock(side_effect=scan_then_create)
+        with (
+            mock.patch.object(runner.os, "scandir", scandir_mock),
+            mock.patch.object(runner.os, "supports_fd", runner.os.supports_fd | {scandir_mock}),
+        ):
+            self.assertTrue(runner.output_contains_dependency_root(self.root, output))
 
     def test_generated_output_nested_symlink_fails_closed(self):
         output = self.root / "packages/shared/dist"
