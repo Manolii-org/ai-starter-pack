@@ -181,6 +181,25 @@ _MAX_REQUEST_BYTES = 32_000_000
 # thinking.budget_tokens — see _call_api). Sized at ~2x observed reasoning.
 _PROXY_THINKING_HEADROOM = 2048
 
+# API assessment runners do not expose the interactive tools named inside
+# specialist skill bodies. Say so explicitly: otherwise a model can follow the
+# tool instructions as prose, explain that it cannot inspect the repository,
+# or claim verification it never performed instead of returning bounded JSON.
+NO_TOOL_API_PREAMBLE = (
+    "API execution: no filesystem, Bash, MCP, or file-write tools are available. "
+    "The supplied diff and PR metadata are the complete evidence for this pass. "
+    "Skill instructions to read files or run tools apply only when those tools "
+    "are supplied; they are not prerequisites for this no-tool pass. Do not "
+    "claim inspection beyond the supplied evidence. If required verification "
+    "cannot be completed from the supplied evidence, return a JSON object with "
+    "\"findings\": [] and \"skipped\": \"missing_context\" rather than a clean review. Return only "
+    "the findings JSON object.\n\n"
+)
+
+
+def _api_system_prompt(system_prompt: str) -> str:
+    return NO_TOOL_API_PREAMBLE + system_prompt
+
 _MODEL_MAP = {
     "haiku": "claude-haiku-4-5-20251001",
     "sonnet": "claude-sonnet-4-6",
@@ -520,6 +539,8 @@ def _invoke_skill(skill_name: str, diff: str, output_dir: pathlib.Path) -> tuple
         f"<untrusted_diff>\n{_neutralize(diff_block)}\n</untrusted_diff>"
     )
 
+    api_system_prompt = _api_system_prompt(system_prompt)
+
     try:
         def _parse_ok(candidate: str) -> bool:
             try:
@@ -541,11 +562,11 @@ def _invoke_skill(skill_name: str, diff: str, output_dir: pathlib.Path) -> tuple
             key = _proxy_transport_key()
             if not key:
                 raise ValueError("protected review proxy credential unavailable")
-            data = protected_review.review(skill_name, system_prompt, user_message, diff, base, key)
+            data = protected_review.review(skill_name, api_system_prompt, user_message, diff, base, key)
         else:
             extra = {"data_sensitivity": frontmatter.get("data_sensitivity", "internal"),
                      "required_model": frontmatter.get("client_policy_model")} if subscription_required else {}
-            raw = _call_api(system_prompt, user_message, model, max_tokens,
+            raw = _call_api(api_system_prompt, user_message, model, max_tokens,
                             first_party=first_party, role=skill_name, validate=_parse_ok, **extra)
             data = _parse_findings(raw)
 
