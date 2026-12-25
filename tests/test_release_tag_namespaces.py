@@ -73,6 +73,13 @@ def git(*argv, data=None):
     return subprocess.run(['git', *argv], cwd=os.environ['FIXTURE_REPO'],
                           input=data, text=True, capture_output=True, check=True).stdout.strip()
 try:
+    if method == 'GET' and '/contents/.github/scripts/build-pack-release-metadata.py' in url:
+        raw = os.environ.get('FIXTURE_RAW_TOOLING', '')
+        if '-o' in args:
+            Path(args[args.index('-o') + 1]).write_text(raw)
+        else:
+            sys.stdout.write(raw)
+        raise SystemExit(0)
     if method == 'GET' and url.endswith('/commits/main'):
         if config.get('fail') == 'resolve':
             raise SystemExit(22)
@@ -345,9 +352,17 @@ def test_publish_builds_release_metadata_from_exact_source():
     metadata = next(s for s in publish["steps"] if s.get("name") == "Build release metadata")
     assert checkout["with"]["ref"] == "${{ needs.tag.outputs.tagged_sha }}"
     assert checkout["with"]["fetch-depth"] == 0
-    assert tooling["env"] == {"WORKFLOW_SHA": "${{ github.workflow_sha }}"}
-    assert 'git fetch --quiet origin "$WORKFLOW_SHA"' in tooling["run"]
+    assert tooling["env"] == {
+        "WORKFLOW_SHA": "${{ github.workflow_sha }}",
+        "GH_TOKEN": "${{ github.token }}",
+        "REPO": "${{ github.repository }}",
+    }
+    assert 'git fetch --quiet origin "$WORKFLOW_SHA"' not in tooling["run"]
     assert 'git show "$WORKFLOW_SHA:.github/scripts/build-pack-release-metadata.py"' in tooling["run"]
+    assert "application/vnd.github.raw+json" in tooling["run"]
+    assert "printf 'Authorization: Bearer %s\\n' \"$GH_TOKEN\" | curl" in tooling["run"]
+    assert "persist-credentials" not in tooling["run"]
+    assert "python3 -m py_compile .release-tooling/build-pack-release-metadata.py" in tooling["run"]
     assert metadata["env"] == {
         "TAG": "${{ inputs.tag }}",
         "SHA": "${{ needs.tag.outputs.tagged_sha }}",
@@ -362,6 +377,41 @@ def test_publish_builds_release_metadata_from_exact_source():
     assert '--archive-contents-sha256 "$CONTENT_SHA256"' in run
     assert '--repo-checkout "$PWD"' in run
     assert "release-metadata.json" in run and "release-notes.md" in run
+
+
+def test_trusted_release_tooling_fallback_uses_authenticated_raw_api(tmp_path):
+    repo, _retained, _selected = _repository(tmp_path)
+    publish = WORKFLOW["jobs"]["publish"]
+    tooling = next(s for s in publish["steps"] if s.get("name") == "Resolve trusted release tooling")
+    calls = tmp_path / "tooling-calls.jsonl"
+    stub = tmp_path / "curl"
+    stub.write_text("#!" + sys.executable + "\n" + _CURL_STUB)
+    stub.chmod(0o700)
+    token = "gh" + "s_" + "q" * 36
+    trusted = (ROOT / ".github/scripts/build-pack-release-metadata.py").read_text()
+    env = {
+        "PATH": str(tmp_path) + os.pathsep + os.defpath,
+        "WORKFLOW_SHA": "f" * 40,
+        "GH_TOKEN": token,
+        "REPO": "fixture/release",
+        "FIXTURE_REPO": str(repo),
+        "FIXTURE_CALLS": str(calls),
+        "FIXTURE_RESPONSES": "{}",
+        "FIXTURE_RAW_TOOLING": trusted,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    result = subprocess.run(
+        ["bash", "-c", tooling["run"]], cwd=repo, env=env,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (repo / ".release-tooling/build-pack-release-metadata.py").read_text() == trusted
+    records = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["header_valid"] is True
+    assert token not in result.stdout + result.stderr + json.dumps(records)
 
 
 @pytest.mark.parametrize("standing", [False, True])

@@ -38,8 +38,19 @@ def released_repo(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "-C", str(repo), "init", "-qb", "main"], check=True)
+    (repo / "scripts").mkdir()
+    (repo / "schemas").mkdir()
+    resolver = repo / "scripts/ai-resolve.py"
+    resolver.write_text("# fixture resolver before schema minors\n")
+    (repo / "schemas/ai-manifest.schema.json").write_text('{"type":"object","properties":{}}\n')
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/ai-resolve.py", "schemas/ai-manifest.schema.json"],
+        check=True,
+    )
     first = commit(repo, "README.md", "one\n", "initial release")
     subprocess.run(["git", "-C", str(repo), "tag", "v2.0.0", first], check=True)
+    resolver.write_text('MANIFEST_SCHEMA_MINORS = ("1.0", "1.1")\n')
+    subprocess.run(["git", "-C", str(repo), "add", "scripts/ai-resolve.py"], check=True)
     second = commit(repo, "feature.txt", "feature\n", "add feature")
     subprocess.run(["git", "-C", str(repo), "tag", "v2.1.0", second], check=True)
     head = commit(repo, "fix.txt", "fix\n", "fix release metadata")
@@ -88,6 +99,30 @@ def test_release_metadata_contains_distribution_contract(released_repo, tmp_path
         assert text in notes
 
 
+def test_compatibility_is_derived_from_the_archived_source(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    first = git(repo, "rev-parse", "v2.0.0^{commit}")
+
+    current_result, current_metadata_path, _notes, _archive = run_builder(repo, head, tmp_path)
+    assert current_result.returncode == 0, current_result.stderr
+    current = json.loads(current_metadata_path.read_text())
+    assert current["compatibility"]["manifest_schema"]["supported_minors"] == ["1.0", "1.1"]
+    assert current["compatibility"]["minimum_compatible_consumer"]["manifest_reader"] == (
+        "ai-manifest major 1; schema 1.0 through 1.1"
+    )
+
+    old_tmp = tmp_path / "old-source"
+    old_tmp.mkdir()
+    old_result, old_metadata_path, old_notes_path, _archive = run_builder(repo, first, old_tmp)
+    assert old_result.returncode == 0, old_result.stderr
+    old = json.loads(old_metadata_path.read_text())
+    assert old["compatibility"]["manifest_schema"]["supported_minors"] == ["1.0"]
+    assert old["compatibility"]["minimum_compatible_consumer"]["manifest_reader"] == (
+        "ai-manifest major 1; schema 1.0"
+    )
+    assert "schema 1.0 through 1.1" not in old_notes_path.read_text()
+
+
 def test_previous_pin_never_selects_a_newer_tag(released_repo, tmp_path):
     repo, previous, head = released_repo
     newer = commit(repo, "newer.txt", "newer\n", "future patch")
@@ -111,6 +146,39 @@ def test_previous_pin_skips_a_lower_tag_that_is_not_a_source_ancestor(released_r
     assert result.returncode == 0, result.stderr
     metadata = json.loads(metadata_path.read_text())
     assert metadata["release"]["previous_pin"]["tag"] == "v2.0.0"
+
+
+def test_explicit_lower_ancestor_previous_tag_is_accepted(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    first = git(repo, "rev-parse", "v2.0.0^{commit}")
+    result, metadata_path, _notes, _archive = run_builder(repo, head, tmp_path, "--previous-tag", "v2.0.0")
+    assert result.returncode == 0, result.stderr
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["release"]["previous_pin"] == {
+        "tag": "v2.0.0", "immutable_source_revision": first,
+    }
+
+
+def test_explicit_previous_tag_rejects_newer_or_equal_versions(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    newer = commit(repo, "newer.txt", "newer\n", "future patch")
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.3.0", newer], check=True)
+    for override in ("v2.2.0", "v2.3.0"):
+        result, _metadata, _notes, _archive = run_builder(repo, head, tmp_path, "--previous-tag", override)
+        assert result.returncode != 0
+        assert "lower stable Pack release" in result.stderr
+
+
+def test_explicit_previous_tag_rejects_a_lower_nonancestor(released_repo, tmp_path):
+    repo, _previous, head = released_repo
+    subprocess.run(["git", "-C", str(repo), "tag", "-d", "v2.1.0"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "switch", "-qc", "diverged", "v2.0.0"], check=True)
+    diverged = commit(repo, "diverged.txt", "diverged\n", "diverged release line")
+    subprocess.run(["git", "-C", str(repo), "tag", "v2.1.0", diverged], check=True)
+    subprocess.run(["git", "-C", str(repo), "switch", "-q", "main"], check=True)
+    result, _metadata, _notes, _archive = run_builder(repo, head, tmp_path, "--previous-tag", "v2.1.0")
+    assert result.returncode != 0
+    assert "not an ancestor" in result.stderr
 
 
 def test_empty_change_range_is_not_reported_as_a_missing_previous_pin(released_repo, tmp_path):
@@ -163,6 +231,14 @@ def test_first_release_has_no_previous_pin(tmp_path):
     repo = tmp_path / "first"
     repo.mkdir()
     subprocess.run(["git", "-C", str(repo), "init", "-qb", "main"], check=True)
+    (repo / "scripts").mkdir()
+    (repo / "schemas").mkdir()
+    (repo / "scripts/ai-resolve.py").write_text('MANIFEST_SCHEMA_MINORS = ("1.0",)\n')
+    (repo / "schemas/ai-manifest.schema.json").write_text('{"type":"object","properties":{}}\n')
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "scripts/ai-resolve.py", "schemas/ai-manifest.schema.json"],
+        check=True,
+    )
     head = commit(repo, "README.md", "one\n", "initial release")
     result, metadata_path, notes_path, _archive = run_builder(repo, head, tmp_path)
     assert result.returncode == 0, result.stderr

@@ -110,17 +110,67 @@ def sha256_gzip_contents(path: Path) -> str:
     return digest.hexdigest()
 
 
-def compatibility_for(tag: str) -> dict:
+def resolver_schema_minors(resolver: str) -> list[str]:
+    match = re.search(r"^MANIFEST_SCHEMA_MINORS\s*=\s*\(([^)]*)\)", resolver, re.MULTILINE)
+    if not match:
+        return []
+    return re.findall(r"['\"](1\.(?:0|[1-9][0-9]*))['\"]", match.group(1))
+
+
+def schema_file_minors(schema: dict) -> list[str]:
+    versioned = schema.get("properties", {}).get("schema_version")
+    if versioned is None:
+        return ["1.0"]
+    if not isinstance(versioned.get("enum"), list):
+        return []
+    return [value for value in versioned["enum"] if isinstance(value, str)]
+
+
+def validate_schema_minors(minors: list[str]) -> list[str]:
+    if not minors or len(set(minors)) != len(minors):
+        raise ValueError("source manifest schema support cannot be established")
+    if any(not re.fullmatch(r"1\.(?:0|[1-9][0-9]*)", value) for value in minors):
+        raise ValueError("source manifest schema support is outside major version 1")
+    return sorted(minors, key=lambda value: int(value.split(".", 1)[1]))
+
+
+def manifest_schema_minors(repo: Path, source_sha: str) -> list[str]:
+    """Read the source's static manifest-reader support without executing it."""
+    try:
+        resolver = git(repo, "show", f"{source_sha}:scripts/ai-resolve.py")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("source does not contain scripts/ai-resolve.py") from exc
+    minors = resolver_schema_minors(resolver)
+    if not minors:
+        try:
+            schema = json.loads(git(repo, "show", f"{source_sha}:schemas/ai-manifest.schema.json"))
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            raise ValueError("source manifest schema support cannot be established") from exc
+        minors = schema_file_minors(schema)
+    return validate_schema_minors(minors)
+
+
+def manifest_minor_text(minors: list[str]) -> str:
+    numbers = [int(value.split(".", 1)[1]) for value in minors]
+    contiguous = numbers == list(range(numbers[0], numbers[-1] + 1))
+    if len(minors) == 1:
+        return minors[0]
+    if contiguous:
+        return f"{minors[0]} through {minors[-1]}"
+    return ", ".join(minors)
+
+
+def compatibility_for(tag: str, minors: list[str]) -> dict:
     major, _, _ = parse_tag(tag)
     return {
         "supported_reader_range": f">={major}.0.0 <{major + 1}.0.0",
         "minimum_compatible_consumer": {
             "pack_release": f"v{major}.0.0",
-            "manifest_reader": "ai-manifest major 1; schema 1.0 through 1.1",
+            "manifest_reader": f"ai-manifest major 1; schema {manifest_minor_text(minors)}",
         },
         "manifest_schema": {
             "major": 1,
-            "supported_minors": ["1.0", "1.1"],
+            "supported_minors": minors,
             "unknown_minor": "fail_closed",
         },
     }
@@ -141,6 +191,18 @@ def generated_timestamp(value: str | None) -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def select_previous_pin(repo: Path, tag: str, source: str, override: str | None) -> tuple[str | None, str | None]:
+    if override:
+        if parse_tag(override) >= parse_tag(tag):
+            raise ValueError("explicit previous tag must be a lower stable Pack release")
+        commit = commit_for_tag(repo, override)
+        if not is_ancestor(repo, commit, source):
+            raise ValueError("explicit previous tag is not an ancestor of the release source")
+        return override, commit
+    previous_tag = previous_stable_tag(repo, tag, source)
+    return previous_tag, commit_for_tag(repo, previous_tag) if previous_tag else None
+
+
 def resolve_inputs(args: argparse.Namespace) -> dict:
     repo = args.repo_checkout.resolve()
     parse_tag(args.tag)
@@ -155,14 +217,15 @@ def resolve_inputs(args: argparse.Namespace) -> dict:
     archive_contents_sha256 = optional_hex_digest(args.archive_contents_sha256, "archive contents SHA256")
     if archive_contents_sha256 and sha256_gzip_contents(archive) != archive_contents_sha256:
         raise ValueError("archive contents do not match the qualified source digest")
-    previous_tag = args.previous_tag or previous_stable_tag(repo, args.tag, source)
+    previous_tag, previous_commit = select_previous_pin(repo, args.tag, source, args.previous_tag)
     return {
         "repo": repo,
         "archive": archive,
         "source": source,
         "archive_contents_sha256": archive_contents_sha256,
         "previous_tag": previous_tag,
-        "previous_commit": commit_for_tag(repo, previous_tag) if previous_tag else None,
+        "previous_commit": previous_commit,
+        "manifest_schema_minors": manifest_schema_minors(repo, source),
         "generated_at": generated_timestamp(args.generated_at),
     }
 
@@ -186,7 +249,7 @@ def build(args: argparse.Namespace) -> tuple[dict, str]:
                 if previous_tag and previous_commit else None
             ),
         },
-        "compatibility": compatibility_for(args.tag),
+        "compatibility": compatibility_for(args.tag, resolved["manifest_schema_minors"]),
         "source": {
             "immutable_revision": resolved["source"],
             "verification": "the workflow archive is built from this exact commit; its uncompressed digest is compared when qualified-release evidence is available",

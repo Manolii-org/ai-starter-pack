@@ -216,12 +216,28 @@ jobs:
       - name: Resolve trusted release tooling
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Workflow commit identity is not one full lowercase commit SHA."
+            exit 1
+          fi
           mkdir -p .release-tooling
-          git fetch --quiet origin "$WORKFLOW_SHA"
-          git show "$WORKFLOW_SHA:.github/scripts/build-pack-release-metadata.py" \
-            > .release-tooling/build-pack-release-metadata.py
+          if git cat-file -e "${WORKFLOW_SHA}^{commit}" 2>/dev/null; then
+            git show "$WORKFLOW_SHA:.github/scripts/build-pack-release-metadata.py" \
+              > .release-tooling/build-pack-release-metadata.py
+          else
+            # The tagged source can be older than the workflow commit. The fallback
+            # authenticates through the workflow token without persisting git credentials.
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -fsS --max-time 30 -H @- \
+              -H "Accept: application/vnd.github.raw+json" \
+              -o .release-tooling/build-pack-release-metadata.py \
+              "https://api.github.com/repos/${REPO}/contents/.github/scripts/build-pack-release-metadata.py?ref=${WORKFLOW_SHA}"
+          fi
+          test -s .release-tooling/build-pack-release-metadata.py
+          python3 -m py_compile .release-tooling/build-pack-release-metadata.py
       - name: Build source archive
         id: archive
         env:
