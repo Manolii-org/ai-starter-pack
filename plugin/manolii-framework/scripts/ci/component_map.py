@@ -10,11 +10,13 @@ same JSON inputs and contains no timestamps, hostnames, absolute paths or creden
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -35,6 +37,7 @@ MAX_PATH_CHARS = 1024
 _IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
 
 
 class ComponentMapError(ValueError):
@@ -79,10 +82,14 @@ def _strings(value: Any, where: str, *, nonempty: bool = False) -> list[str]:
     return list(value)
 
 
+def _has_nonportable_prefix(value: str) -> bool:
+    return "\\" in value or value.startswith("/") or _DRIVE_PREFIX.match(value) is not None
+
+
 def _safe_relative(value: Any, where: str, *, allow_dot: bool = False) -> str:
     if not isinstance(value, str) or not value or value != value.strip() or len(value) > MAX_PATH_CHARS:
         raise ComponentMapError(f"{where} must be a non-empty portable relative path within {MAX_PATH_CHARS} characters")
-    if "\\" in value or value.startswith("/"):
+    if _has_nonportable_prefix(value):
         raise ComponentMapError(f"{where} must use portable forward-slash relative paths")
     parts = value.split("/")
     if any(part in {"", ".."} for part in parts):
@@ -98,7 +105,7 @@ def _safe_pattern(value: Any, where: str) -> str:
     """Validate a portable repository-relative glob without accessing the filesystem."""
     if not isinstance(value, str) or not value or value != value.strip() or len(value) > MAX_PATH_CHARS:
         raise ComponentMapError(f"{where} entries must be non-empty portable path patterns within {MAX_PATH_CHARS} characters")
-    if "\\" in value or value.startswith("/"):
+    if _has_nonportable_prefix(value):
         raise ComponentMapError(f"{where} entries must use portable forward-slash relative paths")
     parts = value.split("/")
     if any(part in {"", ".", ".."} for part in parts):
@@ -133,12 +140,41 @@ def _check_json_depth(value: Any) -> None:
             stack.extend((child, depth + 1) for child in item)
 
 
-def _read_json(path: Path) -> Any:
+def _read_bounded_regular_file(path: Path) -> bytes:
+    """Read a regular JSON input file without trusting its reported size or following links."""
     try:
-        if path.stat().st_size > MAX_JSON_INPUT_BYTES:
-            raise ComponentMapError(f"JSON input exceeds {MAX_JSON_INPUT_BYTES} bytes: {path}")
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ComponentMapError(f"JSON input must be a regular file: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ComponentMapError(f"cannot load JSON {path}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ComponentMapError(f"JSON input must be a regular file: {path}")
+        chunks: list[bytes] = []
+        size = 0
+        while size <= MAX_JSON_INPUT_BYTES:
+            chunk = os.read(fd, min(1024 * 1024, MAX_JSON_INPUT_BYTES + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as exc:
+        raise ComponentMapError(f"cannot load JSON {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    payload = b"".join(chunks)
+    if len(payload) > MAX_JSON_INPUT_BYTES:
+        raise ComponentMapError(f"JSON input exceeds {MAX_JSON_INPUT_BYTES} bytes: {path}")
+    return payload
+
+
+def _read_json(path: Path) -> Any:
+    payload = _read_bounded_regular_file(path)
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
         raise ComponentMapError(f"cannot load JSON {path}: {exc}") from exc
     _check_json_depth(value)
     return value
@@ -512,14 +548,24 @@ def external_contract_snapshots(
     }
 
 
+def external_contract_snapshot_patterns(
+    component_map: dict[str, Any], component: dict[str, Any], owners: dict[str, str] | None = None
+) -> set[str]:
+    """Literal pinned snapshots escaped for use as fnmatch patterns."""
+    return {
+        glob.escape(snapshot)
+        for snapshot in external_contract_snapshots(component_map, component, owners)
+    }
+
+
 def owned_paths(
     component_map: dict[str, Any], component: dict[str, Any], owners: dict[str, str] | None = None
 ) -> set[str]:
-    """Owned direct-impact paths, declared inputs and pinned external contract snapshots."""
+    """Owned direct-impact patterns, declared inputs and escaped pinned snapshots."""
     return (
         set(component["paths"])
         | set(component["inputs"])
-        | external_contract_snapshots(component_map, component, owners)
+        | external_contract_snapshot_patterns(component_map, component, owners)
     )
 
 
@@ -539,7 +585,7 @@ def compile_integration_config(
     for name, component in sorted(component_map["components"].items()):
         if component["lifecycle"] == "retired":
             continue
-        snapshots = sorted(external_contract_snapshots(component_map, component, owners))
+        snapshots = sorted(external_contract_snapshot_patterns(component_map, component, owners))
         surfaces[name] = {
             # Declared inputs and pinned consumed contract snapshots are owned impact
             # input, not unmapped paths: changing them directly selects the consumer.

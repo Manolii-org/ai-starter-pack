@@ -1,4 +1,5 @@
 import copy
+import glob
 import hashlib
 import importlib.util
 import json
@@ -334,6 +335,59 @@ def test_pinned_external_contract_rejects_symlink_indirection(tmp_path):
     snapshot.symlink_to("real-upstream-api.json")
     with pytest.raises(component_map.ComponentMapError, match="regular in-repository file"):
         load_fixture(root)
+
+
+def test_map_json_rejects_links_and_bounds_actual_read(tmp_path, monkeypatch):
+    root = copy_fixture(tmp_path, "simple-app")
+    map_path = root / "component-map.json"
+    target = root / "real-component-map.json"
+    target.write_bytes(map_path.read_bytes())
+    map_path.unlink()
+    map_path.symlink_to(target.name)
+    with pytest.raises(component_map.ComponentMapError, match="regular file"):
+        load_fixture(root)
+
+    map_path.unlink()
+    map_path.write_text("{}")
+    monkeypatch.setattr(component_map, "MAX_JSON_INPUT_BYTES", 1)
+    with pytest.raises(component_map.ComponentMapError, match="exceeds 1 bytes"):
+        load_fixture(root)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("working_directory", "C:/outside"),
+    ("inputs", ["C:/outside"]),
+])
+def test_drive_qualified_paths_are_rejected_by_schema_and_validator(tmp_path, field, value):
+    root = copy_fixture(tmp_path, "simple-app")
+    bad = copy.deepcopy(load_fixture(root))
+    bad["components"]["app"][field] = value
+    schema = json.loads((ROOT / "schemas/component-map.v1.schema.json").read_text())
+    assert list(Draft202012Validator(schema).iter_errors(bad))
+    with pytest.raises(component_map.ComponentMapError, match="portable forward-slash relative paths"):
+        component_map.validate_component_map(bad, root=root, verify_pins=False)
+
+
+def test_literal_external_snapshot_glob_metacharacters_still_select_consumer(tmp_path):
+    root = copy_fixture(tmp_path, "api-worker")
+    original = root / "contracts/upstream-api.json"
+    renamed = root / "contracts/upstream-api[v1].json"
+    renamed.write_bytes(original.read_bytes())
+    original.unlink()
+    map_path = root / "component-map.json"
+    declaration = json.loads(map_path.read_text())
+    declaration["external_contracts"]["upstream-api"]["snapshot"] = "contracts/upstream-api[v1].json"
+    map_path.write_text(json.dumps(declaration, indent=2, sort_keys=True) + "\n")
+
+    value = load_fixture(root)
+    compiled = component_map.compile_integration_config(value)
+    escaped = glob.escape("contracts/upstream-api[v1].json")
+    assert escaped in compiled["surfaces"]["api"]["inputs"]
+    assert "contracts/upstream-api[v1].json" not in compiled["surfaces"]["api"]["inputs"]
+
+    report = component_map.build_impact(value, ["contracts/upstream-api[v1].json"])
+    assert report["unknown_files"] == []
+    assert report["affected_components"] == ["api", "worker"]
 
 
 def test_validation_bounds_untrusted_declaration_size(tmp_path):
