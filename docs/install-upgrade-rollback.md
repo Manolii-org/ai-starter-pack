@@ -84,6 +84,22 @@ and extend the Renovate preset so pack bumps arrive as reviewed PRs:
 { "extends": ["github>Manolii-org/ai-starter-pack"] }
 ```
 
+Repositories opting into Integration Admission may generate its hand-off config from an
+owned component map. This is additive; existing hand-written admission configs remain valid:
+
+```bash
+python3 scripts/ci/component_map.py init \
+  --output config/component-map.json \
+  --organisation your-org --repository your-org/your-app \
+  --owner your-team --path 'src/**' --check 'python3 -m pytest'
+python3 scripts/ci/component_map.py compile --output config/integration-admission.json
+python3 scripts/ci/component_map.py validate --check-generated
+```
+
+Edit the generated starter map to match real owners, dependencies, contracts, checks,
+targets and recovery references before committing. See
+[contracts/component-map.md](contracts/component-map.md).
+
 ## Upgrade
 
 `copier update` needs a clean working tree with the previous render committed.

@@ -310,12 +310,34 @@
         "tests/test_renovate_config.py",
         "config/workflow-outcomes.json",
         ".github/workflows/integration-admission-reusable.yml",
-        "scripts/tests/test_lint_workflow_outcomes.py"
+        "scripts/tests/test_lint_workflow_outcomes.py",
+        "scripts/ci/component_map.py",
+        "scripts/ci/integration_admission.py",
+        "schemas/component-map.v1.schema.json",
+        "config/component-map.example.json",
+        "docs/contracts/component-map.md",
+        "scripts/tests/test_component_map.py",
+        "scripts/tests/fixtures/component-map/**",
+        ".github/actions/component-impact/action.yml",
+        "plugin/manolii-framework/.github/actions/component-impact/action.yml",
+        "registry/platform/framework/.github/actions/component-impact/action.yml",
+        "plugin/manolii-framework/scripts/ci/component_map.py",
+        "plugin/manolii-framework/schemas/component-map.v1.schema.json",
+        "registry/platform/framework/scripts/ci/component_map.py",
+        "registry/platform/framework/schemas/component-map.v1.schema.json"
       ],
       "tools": [
         "uv"
       ],
       "commands": [
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "scripts/tests/test_component_map.py"
+        ],
         [
           ".ai/agent-checks/release-venv/bin/python",
           "-m",
@@ -334,7 +356,7 @@
         [
           ".ai/agent-checks/release-venv/bin/python",
           "-c",
-          "from pathlib import Path; import sys; names=['release-adoption.v1.schema.json','release-manifest.v1.schema.json','release-manifest.v2.schema.json','release-source-policy.v1.schema.json']; targets=['plugin/manolii-framework/schemas','registry/platform/framework/schemas']; ok=all((Path('schemas')/n).read_bytes()==(Path(t)/n).read_bytes() for t in targets for n in names); sys.exit(0 if ok else 'generated release schemas differ; run owning plugin and registry builders')"
+          "from pathlib import Path; import sys; names=['release-adoption.v1.schema.json','release-manifest.v1.schema.json','release-manifest.v2.schema.json','release-source-policy.v1.schema.json','component-map.v1.schema.json']; targets=['plugin/manolii-framework/schemas','registry/platform/framework/schemas']; ok=all((Path('schemas')/n).read_bytes()==(Path(t)/n).read_bytes() for t in targets for n in names); sys.exit(0 if ok else 'generated release schemas differ; run owning plugin and registry builders')"
         ],
         [
           ".ai/agent-checks/release-venv/bin/python",
@@ -344,6 +366,13 @@
           "tests/test_copier_render.py",
           "-k",
           "test_rendered_readme_counts_match_rendered_tree or test_release_capability_distribution_boundary or test_agent_validation_base_uses_owner_ref or test_executor_public_linux_setup_consumes_metadata_and_fails_closed or test_watch_continuity_maintainer_fixture_never_ships or test_subscription_guest_distribution_boundary"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_copier_render.py::test_component_map_rendered_install_upgrade_repeat_and_downgrade"
         ],
         [
           ".ai/agent-checks/release-venv/bin/python",
@@ -536,26 +565,38 @@
           "tests/test_assessment_sast_failure.py",
           "tests/test_pr_assessment_draft_skip.py",
           "tests/test_pr_assessment_runner_policy.py",
-          "tests/test_broad_agents_complete_input.py",
-          "tests/test_security_deep_dive_adapter.py",
           "tests/test_hydrate_assessment.py",
           "tests/test_sast_evidence.py",
           "tests/test_safe_env.py",
+          "tests/test_integration_admission_workflow.py",
+          "tests/test_shared_gates_yaml.py"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_security_deep_dive_adapter.py",
           "tests/test_autofix_hardening.py",
           "tests/test_e2e_activation.py",
-          "tests/test_integration_admission_workflow.py",
-          "tests/test_shared_gates_yaml.py",
           "tests/test_tier_reusables.py",
           "tests/test_coverage_ratchet_activation.py",
           "tests/test_complexity_advisory.py",
           "tests/test_guard_check.py",
           "tests/test_litellm_product_asset.py",
-          "tests/test_autofix_custody.py",
           "tests/test_autofix_reusable_yaml.py",
           "tests/test_reusable_matrix.py",
           "tests/test_routine_ci_repair_policy.py",
           "tests/test_workflow_security.py",
           "tests/test_action_pins.py"
+        ],
+        [
+          ".ai/agent-checks/release-venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_broad_agents_complete_input.py",
+          "tests/test_autofix_custody.py"
         ],
         [
           ".ai/agent-checks/release-venv/bin/python",
@@ -675,6 +716,7 @@
       "commands": [
         [
           ".ai/agent-checks/release-venv/bin/python",
+          "-B",
           "-m",
           "pytest",
           "tests/test_protected_review.py",

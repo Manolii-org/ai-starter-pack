@@ -6,8 +6,8 @@ Keep a ``# vX.Y.Z`` trailer so Renovate can propose updates. A tag or branch
 can be moved by anyone with write access to the source repository, so a tag pin
 runs whatever that ref points at *today* — with the caller's secrets.
 
-Exempt: local references (``./...``). ``docker://`` images must pin an
-``@sha256:`` digest.
+Exempt: local references (``./...``) and bounded same-commit self-references
+(``$/...``). ``docker://`` images must pin an ``@sha256:`` digest.
 
 Usage:
     python3 scripts/check-pinned-uses.py                 # scan .github/ in cwd
@@ -27,6 +27,8 @@ from pathlib import Path
 import yaml
 
 SELF_WORKFLOW_RE = re.compile(r"\$/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml")
+SELF_PATH_SEGMENT = r"(?!\.{1,2}(?:/|$))[A-Za-z0-9_.-]+"
+SELF_REFERENCE_RE = re.compile(rf"\$/(?:{SELF_PATH_SEGMENT}/)*{SELF_PATH_SEGMENT}")
 SHA_REF_RE = re.compile(r"@[0-9a-f]{40}$")
 # Mapping keys whose values are data, not step/job definitions: a `uses` key
 # nested under these is an input value, never an action reference.
@@ -48,7 +50,7 @@ def default_targets(root: Path) -> list[Path]:
 
 def classify(ref: str, allow: list[re.Pattern[str]]) -> str | None:
     """Return a violation reason for ``ref``, or None when it is acceptable."""
-    if ref.startswith("./") or SELF_WORKFLOW_RE.fullmatch(ref) or "${{" in ref:
+    if ref.startswith("./") or SELF_REFERENCE_RE.fullmatch(ref) or "${{" in ref:
         return None
     if any(rx.fullmatch(ref) for rx in allow):
         return None
@@ -61,6 +63,22 @@ def classify(ref: str, allow: list[re.Pattern[str]]) -> str | None:
     return None
 
 
+def iter_uses_nodes(node: yaml.Node):
+    """Yield scalar nodes for actual `uses:` keys in the composed YAML tree."""
+    stack: list[tuple[yaml.Node, str | None]] = [(node, None)]
+    while stack:
+        cur, parent = stack.pop()
+        if isinstance(cur, yaml.MappingNode):
+            for key, value in cur.value:
+                name = key.value if isinstance(key, yaml.ScalarNode) else None
+                if name == "uses" and isinstance(value, yaml.ScalarNode):
+                    yield value
+                elif parent == "jobs" or name not in DATA_KEYS:
+                    stack.append((value, name))
+        elif isinstance(cur, yaml.SequenceNode):
+            stack.extend((item, parent) for item in cur.value)
+
+
 def iter_uses(node: yaml.Node):
     """Yield (line, ref) for every `uses:` key in the composed YAML tree.
 
@@ -71,22 +89,12 @@ def iter_uses(node: yaml.Node):
     Keys directly under `jobs:` are job IDs, not data keys, so a job named
     `env` or `with` is still checked.
     """
-    stack: list[tuple[yaml.Node, str | None]] = [(node, None)]
-    while stack:
-        cur, parent = stack.pop()
-        if isinstance(cur, yaml.MappingNode):
-            for key, value in cur.value:
-                name = key.value if isinstance(key, yaml.ScalarNode) else None
-                if name == "uses" and isinstance(value, yaml.ScalarNode):
-                    yield value.start_mark.line + 1, str(value.value).strip()
-                elif parent == "jobs" or name not in DATA_KEYS:
-                    stack.append((value, name))
-        elif isinstance(cur, yaml.SequenceNode):
-            stack.extend((item, parent) for item in cur.value)
+    for value in iter_uses_nodes(node):
+        yield value.start_mark.line + 1, str(value.value).strip()
 
 
 def local_action_files(path: Path, root: Path) -> list[Path]:
-    """Composite-action files referenced from ``path`` as `uses: ./dir`.
+    """Composite-action files referenced from ``path`` as `uses: ./dir` or `$/dir`.
 
     A local action can live anywhere in the repository (`./actions/build`),
     not only under `.github/actions`; follow each reference to its
@@ -100,9 +108,14 @@ def local_action_files(path: Path, root: Path) -> list[Path]:
     found = []
     for doc in docs:
         for _, ref in iter_uses(doc):
-            if not ref.startswith("./") or ref.endswith((".yml", ".yaml")):
-                continue  # remote ref, or a local reusable workflow (already scanned)
-            base = (root / ref).resolve()
+            if ref.endswith((".yml", ".yaml")):
+                continue  # local or self-repository reusable workflow (already scanned)
+            if ref.startswith("./"):
+                base = (root / ref).resolve()
+            elif SELF_REFERENCE_RE.fullmatch(ref):
+                base = (root / ref[2:]).resolve()
+            else:
+                continue  # remote ref
             for name in ("action.yml", "action.yaml"):
                 candidate = base / name
                 if candidate.is_file():
@@ -128,33 +141,25 @@ def scan_file(path: Path, allow: list[re.Pattern[str]]) -> list[tuple[int, str, 
 
 
 def actionlint_view(text: str) -> str:
-    """Validation-only support for GitHub's documented $/ workflow syntax.
+    """Validation-only support for GitHub's documented $/ syntax.
 
     actionlint 1.7.7 and latest 1.7.12 reject it. Change only the first byte of
-    actual job-level uses scalars to the documented equivalent ./ syntax in
-    stdin, retaining filenames, columns, duplicates, inputs and diagnostics.
-    No source file is rewritten and no scanner finding is ignored.
+    actual uses scalars to the documented equivalent ./ syntax in stdin,
+    retaining filenames, columns, duplicates, inputs and diagnostics. No source
+    file is rewritten and no scanner finding is ignored.
     """
     edits = set()
     for doc in yaml.compose_all(text):
-        if not isinstance(doc,yaml.MappingNode):
+        if doc is None:
             continue
-        for key,jobs in doc.value:
-            if key.value != 'jobs' or not isinstance(jobs,yaml.MappingNode):
-                continue
-            for _,job in jobs.value:
-                if not isinstance(job,yaml.MappingNode):
-                    continue
-                for field,value in job.value:
-                    if field.value != 'uses' or not isinstance(value,yaml.ScalarNode):
-                        continue
-                    if not SELF_WORKFLOW_RE.fullmatch(value.value.strip()):
-                        continue  # Invalid or other new syntax still fails actionlint.
-                    start,end = value.start_mark.index,value.end_mark.index
-                    offset = text.find('$/',start,end)
-                    if offset < 0:
-                        raise ValueError('encoded self-workflow reference is unsupported')
-                    edits.add(offset)
+        for value in iter_uses_nodes(doc):
+            if not SELF_REFERENCE_RE.fullmatch(value.value.strip()):
+                continue  # Invalid or other new syntax still fails actionlint.
+            start,end = value.start_mark.index,value.end_mark.index
+            offset = text.find('$/',start,end)
+            if offset < 0:
+                raise ValueError('encoded self-repository reference is unsupported')
+            edits.add(offset)
     for offset in sorted(edits,reverse=True):
         text = text[:offset]+'.'+text[offset+1:]
     return text

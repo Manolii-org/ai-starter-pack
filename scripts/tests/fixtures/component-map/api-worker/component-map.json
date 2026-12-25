@@ -1,0 +1,110 @@
+{
+  "components": {
+    "api": {
+      "aliases": [
+        "backend"
+      ],
+      "application": "service",
+      "checks": [
+        "python3 -m pytest services/api"
+      ],
+      "consumes_contracts": [
+        "upstream-api"
+      ],
+      "depends_on": [],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "service",
+          "recovery_reference": "docs/recovery/service.md",
+          "required_evidence": [
+            "deploy-receipt",
+            "contract-pass",
+            "smoke-pass"
+          ],
+          "target": "staging",
+          "verification": [
+            "contract-test",
+            "smoke"
+          ]
+        }
+      ],
+      "exports_contracts": [
+        "service-api"
+      ],
+      "inputs": [
+        "services/api/pyproject.toml"
+      ],
+      "invalidates": [
+        "worker"
+      ],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "service-team",
+      "paths": [
+        "services/api/**"
+      ],
+      "recovery_reference": "docs/recovery/service.md",
+      "source": {
+        "path": "services/api",
+        "repository": "example/api-worker"
+      },
+      "type": "service",
+      "working_directory": "."
+    },
+    "worker": {
+      "aliases": [],
+      "application": "service",
+      "checks": [
+        "python3 -m pytest services/worker"
+      ],
+      "consumes_contracts": [
+        "service-api"
+      ],
+      "depends_on": [
+        "api"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "worker",
+          "required_evidence": [
+            "deploy-receipt",
+            "drain-pass"
+          ],
+          "target": "staging-worker",
+          "verification": [
+            "drain-check"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [
+        "services/worker/pyproject.toml"
+      ],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "service-team",
+      "paths": [
+        "services/worker/**"
+      ],
+      "source": {
+        "path": "services/worker",
+        "repository": "example/api-worker"
+      },
+      "type": "worker",
+      "working_directory": "."
+    }
+  },
+  "external_contracts": {
+    "upstream-api": {
+      "producer": "example/upstream#api",
+      "sha256": "fbad2e42806b5422fe0dcb7b97b07f415f25b28f336664c98294e3ddac44e82d",
+      "snapshot": "contracts/upstream-api.json"
+    }
+  },
+  "organisation": "example-org",
+  "repository": "example/api-worker",
+  "schema_version": 1
+}

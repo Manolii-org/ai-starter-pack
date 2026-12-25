@@ -1,9 +1,11 @@
 """Test suite for Copier template rendering (copier.yml)."""
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -289,9 +291,9 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
         assert default_files - lean_files == lean_only
 
 
-@pytest.mark.parametrize(
-    ("flags", "expected"),
-    [
+def test_rendered_readme_counts_match_rendered_tree():
+    """Every advertised component count describes the selected render."""
+    cases = [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
               "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 49}),
         ({flag: "true" for flag in FEATURE_FLAGS},
@@ -309,31 +311,36 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
         ({"isolation_profile": "strict", "cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
               "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 49}),
-    ],
-)
-def test_rendered_readme_counts_match_rendered_tree(flags, expected):
-    """Every advertised component count describes the selected render."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        dst = Path(tmpdir) / "render"
-        dst.mkdir()
-        render(dst, **flags)
-        readme = (dst / "README-STARTER-PACK.md").read_text(encoding="utf-8")
-        locations = {
-            "Hooks": (".claude/hooks", "files"),
-            "Commands": (".claude/commands", "files"),
-            "Skills": (".claude/skills", "dirs"),
-            "Agents": (".claude/agents", "files"),
-            "Scripts": ("scripts", "files"),
-            "Husky": (".husky", "files"),
-            "CI": (".github/workflows", "files"),
-            "Docs": ("docs", "files"),
-        }
-        for label, count in expected.items():
-            directory, unit = locations[label]
-            entries = list((dst / directory).iterdir())
-            actual = sum(p.is_dir() if unit == "dirs" else p.is_file() for p in entries)
-            assert actual == count, f"test expectation drift for {label}"
-            assert re.search(rf"\*\*{label}\*\*.*\({actual} {unit}\)", readme)
+    ]
+
+    def check(case):
+        flags, expected = case
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dst = Path(tmpdir) / "render"
+            dst.mkdir()
+            render(dst, **flags)
+            readme = (dst / "README-STARTER-PACK.md").read_text(encoding="utf-8")
+            locations = {
+                "Hooks": (".claude/hooks", "files"),
+                "Commands": (".claude/commands", "files"),
+                "Skills": (".claude/skills", "dirs"),
+                "Agents": (".claude/agents", "files"),
+                "Scripts": ("scripts", "files"),
+                "Husky": (".husky", "files"),
+                "CI": (".github/workflows", "files"),
+                "Docs": ("docs", "files"),
+            }
+            for label, count in expected.items():
+                directory, unit = locations[label]
+                entries = list((dst / directory).iterdir())
+                actual = sum(p.is_dir() if unit == "dirs" else p.is_file() for p in entries)
+                assert actual == count, f"test expectation drift for {label}"
+                assert re.search(rf"\*\*{label}\*\*.*\({actual} {unit}\)", readme)
+
+    # The independent Copier renders dominate this lane; parallelism preserves
+    # the assertions while keeping each validation command inside its budget.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        list(pool.map(check, cases))
 
 
 def test_validation_layout_distribution_boundary(default_render, branded_render):
@@ -434,10 +441,17 @@ def test_release_capability_distribution_boundary(default_render, branded_render
         "scripts/ci/agent_ci_contracts.py",
         "scripts/ci/agent_ci_state.py",
         "docs/coordinated-releases.md",
+        "docs/contracts/component-map.md",
+        "docs/contracts/integration-admission.md",
+        "config/component-map.example.json",
+        "schemas/component-map.v1.schema.json",
+        "scripts/ci/component_map.py",
+        "scripts/ci/integration_admission.py",
         "schemas/release-manifest.v1.schema.json",
         "schemas/release-manifest.v2.schema.json",
         "schemas/release-source-policy.v1.schema.json",
         "schemas/release-adoption.v1.schema.json",
+        ".github/actions/component-impact/action.yml",
         ".github/actions/validate-release-manifest/action.yml",
         ".github/actions/validate-release-manifest/release_manifest.py",
         ".github/actions/validate-release-manifest/release_state.py",
@@ -534,6 +548,110 @@ else:
         )
         assert portable.returncode == 0, portable.stdout + portable.stderr
         assert "Ran 1 test" in portable.stderr, "the positive consumer smoke must execute"
+
+
+def test_component_map_rendered_install_upgrade_repeat_and_downgrade(tmp_path):
+    """Upgrade real rendered consumers, repeat without drift and revert to the prior pin."""
+    old_ref = "4b0295e4f85ab9b62f9b498f53394c04e1d77d3c"
+    fixture_old = "v99.0.0"
+    fixture_new = "v99.0.1"
+    fixtures = ROOT / "scripts/tests/fixtures/component-map"
+    shapes = ("simple-app", "workspace", "api-worker", "mobile-client", "validation-only")
+    template = tmp_path / "template"
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    def template_git(*args):
+        result = subprocess.run(["git", "-C", str(template), *args], env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, f"template git {args}: {result.stdout}{result.stderr}"
+        return result.stdout.strip()
+
+    clone = subprocess.run(
+        ["git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(template)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert clone.returncode == 0, clone.stdout + clone.stderr
+    template_git("tag", fixture_old, old_ref)
+    template_git("tag", fixture_new, "HEAD")
+
+    old_render = tmp_path / "old-render"
+    render_old = subprocess.run(
+        [sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", f"--vcs-ref={fixture_old}", str(template), str(old_render)],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert render_old.returncode == 0, render_old.stdout + render_old.stderr
+    assert not (old_render / "scripts/ci/component_map.py").exists()
+
+    def exercise(name):
+        project = tmp_path / f"consumer-{name}"
+        shutil.copytree(old_render, project)
+
+        def git(*args):
+            result = subprocess.run(["git", *args], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, f"{name} git {args}: {result.stdout}{result.stderr}"
+            return result.stdout.strip()
+
+        def copier(*args):
+            result = subprocess.run(
+                [sys.executable, "-m", "copier", *args],
+                cwd=project, env=env, capture_output=True, text=True, timeout=180,
+            )
+            assert result.returncode == 0, f"{name} copier {args}: {result.stdout}{result.stderr}"
+
+        def component_cli(*args):
+            result = subprocess.run(
+                [sys.executable, "scripts/ci/component_map.py", *map(str, args)],
+                cwd=project, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, f"{name} component map {args}: {result.stdout}{result.stderr}"
+
+        git("init", "-q", "-b", "main")
+        git("add", ".")
+        git("commit", "-qm", "old render")
+        old_answers = (project / ".copier-answers.yml").read_bytes()
+
+        copier("update", "--defaults", "--quiet", f"--vcs-ref={fixture_new}")
+        script = project / "scripts/ci/component_map.py"
+        assert script.exists()
+        git("add", ".")
+        git("commit", "-qm", "upgrade pack")
+        upgrade_commit = git("rev-parse", "HEAD")
+
+        fixture = fixtures / name
+        (project / "config").mkdir(exist_ok=True)
+        shutil.copy2(fixture / "component-map.json", project / "config/component-map.json")
+        if (fixture / "contracts").is_dir():
+            shutil.copytree(fixture / "contracts", project / "contracts", dirs_exist_ok=True)
+        map_path = project / "config/component-map.json"
+        generated_path = project / "config/integration-admission.json"
+        component_cli("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        component_cli("validate", "--root", project, "--map", map_path,
+                      "--generated", generated_path, "--check-generated")
+        git("add", ".")
+        git("commit", "-qm", "adopt component map")
+
+        copier("update", "--defaults", "--quiet", f"--vcs-ref={fixture_new}")
+        assert git("status", "--porcelain") == "", f"{name}: repeat upgrade produced a diff"
+
+        git("revert", "--no-edit", upgrade_commit)
+        assert not script.exists(), f"{name}: rollback retained the new runtime"
+        assert map_path.exists(), f"{name}: rollback discarded project-owned map state"
+        assert generated_path.exists(), f"{name}: rollback discarded project-owned generated evidence"
+        assert (project / ".copier-answers.yml").read_bytes() == old_answers
+        assert git("status", "--porcelain") == ""
+        return name
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(shapes)) as pool:
+        assert sorted(pool.map(exercise, shapes)) == sorted(shapes)
 
 
 def test_security_audit_tests_run_in_rendered_consumers(default_render, branded_render):
