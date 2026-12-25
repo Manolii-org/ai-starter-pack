@@ -37,8 +37,13 @@ tags are discovery labels, commits are what you run.
 copier copy --vcs-ref="$SHA" gh:Manolii-org/ai-starter-pack my-app
 ```
 
-Copier asks the template questions. Every platform-connected feature
-(`oss_routing`, `kl_integration`, `langfuse_telemetry`, `mesh_telemetry`)
+Copier asks the template questions. `org_name` derives the capability universe
+for registered ecosystem organisations; `ip_owner` records the owning entity in
+the generated repository context; `code_owner` is optional and empty means the
+render does not invent review ownership. The generated repository context and
+CODEOWNERS are first-render ownership surfaces: later template upgrades preserve
+local edits rather than overwriting project ownership. Every platform-connected
+feature (`oss_routing`, `kl_integration`, `langfuse_telemetry`, `mesh_telemetry`)
 defaults to off. Choose `isolation_profile=strict` for a repository that must
 never couple to maintainer-hosted services. The template defines no Copier
 tasks or migrations, so `--trust` is not needed; a release that adds them will
@@ -87,6 +92,18 @@ and extend the Renovate preset so pack bumps arrive as reviewed PRs:
 ## Upgrade
 
 `copier update` needs a clean working tree with the previous render committed.
+Preview it first in a disposable copy. The preview uses the committed project
+state, applies the target render only in that copy, and leaves the real working
+tree untouched:
+
+```bash
+python3 scripts/pack-upgrade-preview.py --target "<new release SHA>" --diff
+python3 scripts/pack-upgrade-preview.py --target "<new release SHA>" --check   # CI: exit 1 if the upgrade would change files
+```
+
+Review the reported files, including files preserved by the consumer-owned
+`ai-manifest.yaml` / `config/agent-checks.json` contract. Then apply the real
+upgrade deliberately:
 
 ```bash
 copier update --vcs-ref="<new release SHA>" --defaults

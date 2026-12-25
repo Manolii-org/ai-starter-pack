@@ -218,6 +218,10 @@ def test_email_capture_framework_renders(default_render):
     assert (default_render / "bin/email-capture").stat().st_mode & 0o111
 
 
+def test_upgrade_preview_command_ships(default_render):
+    assert (default_render / "scripts/pack-upgrade-preview.py").is_file()
+
+
 def test_feature_flags_gate_optional_surfaces(default_render):
     """Disabled flags omit optional files; enabling all flags restores them."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -293,22 +297,22 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
     ("flags", "expected"),
     [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 49}),
+              "Scripts": 74, "Husky": 3, "CI": 50, "Docs": 49}),
         ({flag: "true" for flag in FEATURE_FLAGS},
          {"Hooks": 5, "Commands": 54, "Skills": 50, "Agents": 28,
-              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 51}),
+              "Scripts": 74, "Husky": 3, "CI": 50, "Docs": 51}),
         ({"cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 49, "Docs": 49}),
+              "Scripts": 74, "Husky": 3, "CI": 49, "Docs": 49}),
         ({"codex_review": "false"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 42, "Docs": 49}),
+              "Scripts": 74, "Husky": 3, "CI": 42, "Docs": 49}),
         ({"isolation_profile": "strict"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 49}),
+              "Scripts": 71, "Husky": 3, "CI": 38, "Docs": 49}),
         ({"isolation_profile": "strict", "cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 49}),
+              "Scripts": 71, "Husky": 3, "CI": 38, "Docs": 49}),
     ],
 )
 def test_rendered_readme_counts_match_rendered_tree(flags, expected):
@@ -641,7 +645,7 @@ def test_skip_if_exists_contract(has_native_lock):
     copier_config = yaml.safe_load((ROOT / "copier.yml").read_text())
     skip_if_exists = set(copier_config.get("_skip_if_exists", []))
 
-    expected = {"CLAUDE.md", ".claude/model-routing.json", ".claude/mcp.json", ".claude/hooks/session-start.sh", "ai-manifest.yaml", "config/agent-checks.json", "scripts/ci/codex-review-worker.json", "scripts/ci/codex-automation-worker.json",
+    expected = {"CLAUDE.md", ".claude/model-routing.json", ".claude/mcp.json", ".claude/hooks/session-start.sh", ".ai/repo-context.yaml", ".github/CODEOWNERS", "ai-manifest.yaml", "config/agent-checks.json", "scripts/ci/codex-review-worker.json", "scripts/ci/codex-automation-worker.json",
                 # QA framework owner config + host hook files (docs/qa-framework.md)
                 "config/qa.json", ".cursor/hooks.json", ".codex/hooks.json",
                 ".githooks/pre-push"}
@@ -665,6 +669,8 @@ def test_skip_if_exists_contract(has_native_lock):
         recipes.write_text('{"owner": "local"}\n')
         manifest = dst / "ai-manifest.yaml"
         manifest.write_text('requires: [{plugin: platform/framework, ref: "1.14.0"}]\n')
+        codeowners = dst / ".github/CODEOWNERS"
+        codeowners.write_text("* @local/reviewers\n")
         native_lock = dst / ".ai/native-guidance-lock.json"
         if has_native_lock:
             native_lock.write_text('{"ref":"1.14.0","resolved_version":"1.14.0"}\n')
@@ -697,6 +703,7 @@ def test_skip_if_exists_contract(has_native_lock):
         assert session_hook.read_text() == "#!/bin/sh\necho LOCAL\n"
         assert recipes.read_text() == '{"owner": "local"}\n'
         assert manifest.read_text() == 'requires: [{plugin: platform/framework, ref: "1.14.0"}]\n'
+        assert codeowners.read_text() == "* @local/reviewers\n"
         if has_native_lock:
             assert native_lock.read_text() == '{"ref":"1.14.0","resolved_version":"1.14.0"}\n'
         else:
@@ -1105,12 +1112,80 @@ def strict_render(tmp_path_factory):
     return dst
 
 
-def test_pack_context_manifest_never_ships(default_render, strict_render):
-    """The pack's .ai/repo-context.yaml names Manolii-org/ai-starter-pack; a
-    rendered instance inheriting it would claim the template's identity."""
+def test_unregistered_projects_get_explicit_consumer_context_identity(default_render, strict_render):
+    """The pack's .ai/repo-context.yaml names Manolii-org/ai-starter-pack; an
+    unregistered instance must neither inherit it nor omit its own owner."""
     assert (ROOT / ".ai/repo-context.yaml").is_file()
     for rendered in (default_render, strict_render):
-        assert not (rendered / ".ai/repo-context.yaml").exists()
+        context = yaml.safe_load((rendered / ".ai/repo-context.yaml").read_text())
+        assert context["schema_version"] == 1
+        assert context["repo"] == f"your-org/{rendered.name}"
+        assert context["universe"] == "unregistered"
+        assert context["ip_owner"] == "your-org"
+        assert context["front_door"] == "README-STARTER-PACK.md"
+        assert context["commands"]
+        assert context["authority"]
+        assert context["boundaries"]
+        manifest = yaml.safe_load((rendered / "ai-manifest.yaml").read_text())
+        assert manifest["universe"] == "unregistered"
+
+
+def test_registered_render_generates_consumer_context_identity(tmp_path):
+    """A registered ecosystem project gets its own context, not the pack identity."""
+    dst = tmp_path / "registered"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org", code_owner="@example/maintainers")
+    context = yaml.safe_load((dst / ".ai/repo-context.yaml").read_text())
+    assert context["schema_version"] == 1
+    assert context["repo"] == f"Manolii-org/{dst.name}"
+    assert context["universe"] == "manolii"
+    assert context["ip_owner"] == "Manolii Pty Ltd"
+    assert context["front_door"] == "README-STARTER-PACK.md"
+    assert set(context) <= {
+        "schema_version", "repo", "universe", "ip_owner", "purpose", "front_door",
+        "capabilities", "commands", "authority", "boundaries",
+    }
+    manifest = yaml.safe_load((dst / "ai-manifest.yaml").read_text())
+    assert manifest["universe"] == "manolii"
+    codeowners = (dst / ".github/CODEOWNERS").read_text()
+    assert "* @example/maintainers" in codeowners
+    assert "@adrian-patty" not in codeowners
+
+
+def test_blank_code_owner_does_not_invent_review_assignment(tmp_path):
+    dst = tmp_path / "ownerless"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org")
+    codeowners = (dst / ".github/CODEOWNERS").read_text()
+    assert "* @" not in codeowners
+    assert "No default reviewer is invented" in codeowners
+
+
+@pytest.mark.parametrize("owner", ["@valid\n*", "@", "@org/", "@/team", "@org/team/extra"])
+def test_code_owner_rejects_malformed_owner_shapes(tmp_path, owner):
+    dst = tmp_path / "bad-owner"
+    dst.mkdir()
+    cmd = [
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org",
+        f"--data=code_owner={owner}", str(ROOT), str(dst),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "code_owner must be empty or one GitHub owner" in result.stderr + result.stdout
+
+
+def test_registered_context_is_consumer_owned_on_update(tmp_path):
+    dst = tmp_path / "registered-owned"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org")
+    context = dst / ".ai/repo-context.yaml"
+    context.write_text("schema_version: 1\nrepo: example/local-customisation\n")
+    subprocess.run([
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", "--overwrite",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org", str(ROOT), str(dst),
+    ], check=True)
+    assert context.read_text() == "schema_version: 1\nrepo: example/local-customisation\n"
 
 
 def test_telemetry_keys_follow_the_flag(default_render, tmp_path):

@@ -1,0 +1,21 @@
+schema_version: 1
+repo: {{ (org_name ~ '/' ~ _folder_name) | tojson }}
+universe: {{ universe | tojson }}
+ip_owner: {{ ip_owner | tojson }}
+purpose: {{ ('AI-assisted development repository for ' ~ org_name ~ '/' ~ _folder_name ~ ', rendered from the AI Starter Pack.') | tojson }}
+front_door: README-STARTER-PACK.md
+capabilities: [agent-validation, capability-resolution, protected-ci]
+commands:
+  validate:
+    - python3 scripts/agent-check.py --provision --provider <agent-provider>
+  resolve:
+    - python3 scripts/ai-resolve.py --registry <ai-starter-pack-checkout> --check
+authority:
+  - AGENTS.md
+  - CLAUDE.md
+  - ai-manifest.yaml
+  - config/agent-checks.json
+boundaries:
+  - This manifest identifies {{ (org_name ~ '/' ~ _folder_name) | tojson }}; do not copy another repository's context or universe identity.
+  - Optional platform, memory, telemetry, browser and model-routing integrations remain disabled unless explicitly enabled by this repository's answers and manifest.
+  - Never commit credentials or organisation-private operational details; secrets come from the owning environment at runtime.
