@@ -1161,6 +1161,19 @@ def test_blank_code_owner_does_not_invent_review_assignment(tmp_path):
     assert "No default reviewer is invented" in codeowners
 
 
+def test_code_owner_rejects_embedded_whitespace(tmp_path):
+    dst = tmp_path / "bad-owner"
+    dst.mkdir()
+    cmd = [
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org",
+        "--data=code_owner=@valid\n*", str(ROOT), str(dst),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "code_owner must be empty or one GitHub owner" in result.stderr + result.stdout
+
+
 def test_registered_context_is_consumer_owned_on_update(tmp_path):
     dst = tmp_path / "registered-owned"
     dst.mkdir()

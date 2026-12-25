@@ -92,15 +92,26 @@ def bounded_diff(destination, include_diff):
     return payload[:MAX_DIFF_BYTES].decode("utf-8", errors="replace"), truncated
 
 
+def mark_untracked_intent(destination):
+    proc = subprocess.run(
+        ["git", "-C", str(destination), "ls-files", "--others", "--exclude-standard", "-z"],
+        check=True, capture_output=True, timeout=30,
+    )
+    paths = [path for path in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if path]
+    for start in range(0, len(paths), 200):
+        run(["git", "-C", str(destination), "add", "--intent-to-add", "--", *paths[start:start + 200]])
+
+
 def preview(root, target, include_diff, timeout):
     with tempfile.TemporaryDirectory(prefix="pack-upgrade-preview-") as temporary:
-        replica = Path(temporary) / "project"
+        replica = Path(temporary) / root.name
         replica.mkdir()
         export_head(root, replica)
         result = copier_update(replica, target, timeout)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip().splitlines()
             raise ValueError("copier update preview failed" + (f": {detail[-1]}" if detail else ""))
+        mark_untracked_intent(replica)
         rows = numstat_rows(replica)
         diff, truncated = bounded_diff(replica, include_diff)
         return {

@@ -33,13 +33,16 @@ def make_template(tmp_path):
 
 def advance_template(template):
     (template / "file.txt.jinja").write_text("version two {{ name }}\n")
-    git(template, "add", "file.txt.jinja")
+    (template / "added.txt.jinja").write_text("added fixture\n")
+    (template / ".ai").mkdir()
+    (template / ".ai/repo-context.yaml.jinja").write_text("repo: demo/{{ _folder_name }}\n")
+    git(template, "add", "file.txt.jinja", "added.txt.jinja", ".ai/repo-context.yaml.jinja")
     commit(template, "v2")
     git(template, "tag", "v2.0.0")
 
 
 def adopt(template, tmp_path):
-    project = tmp_path / "project"
+    project = tmp_path / "consumer-repo"
     subprocess.run(
         ["copier", "copy", "--defaults", "--quiet", "--vcs-ref=v1.0.0", str(template), str(project)],
         check=True, capture_output=True, text=True,
@@ -71,8 +74,12 @@ def test_preview_reports_upgrade_without_mutating_project(tmp_path):
     assert "current_pin: v1.0.0" in first.stdout
     assert "changed: true" in first.stdout
     assert "file.txt" in first.stdout
+    assert "added.txt" in first.stdout
+    assert ".ai/repo-context.yaml" in first.stdout
     assert "-version one demo" in first.stdout
     assert "+version two demo" in first.stdout
+    assert "+added fixture" in first.stdout
+    assert "+repo: demo/consumer-repo" in first.stdout
     assert (project / "file.txt").read_text() == "version one demo\n"
     assert git(project, "status", "--porcelain") == before
 
