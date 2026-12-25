@@ -92,10 +92,17 @@ def test_release_metadata_contains_distribution_contract(released_repo, tmp_path
     assert metadata["compatibility"]["supported_reader_range"] == ">=2.0.0 <3.0.0"
     assert metadata["compatibility"]["minimum_compatible_consumer"]["pack_release"] == "v2.0.0"
     assert metadata["upgrade"]["command"] == f'copier update --vcs-ref="{head}" --defaults'
+    assert metadata["upgrade"]["resolver"] == (
+        "from the consumer repository, run `python3 scripts/ai-resolve.py "
+        f"--registry <pack-checkout> --check` with `<pack-checkout>` checked out at `{head}`"
+    )
     assert metadata["changes"]["summary"] == ["fix release metadata"]
     assert metadata["changes"]["comparison_basis"].startswith("tag-to-tag ancestor comparison")
     notes = notes_path.read_text()
-    for text in ("Supported reader range", "Minimum compatible consumer", "Previous pin", "fix release metadata"):
+    for text in (
+        "Supported reader range", "Minimum compatible consumer", "Previous pin",
+        "fix release metadata", "--registry <pack-checkout> --check",
+    ):
         assert text in notes
 
 

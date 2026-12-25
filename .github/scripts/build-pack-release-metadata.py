@@ -261,7 +261,10 @@ def build(args: argparse.Namespace) -> tuple[dict, str]:
         },
         "upgrade": {
             "command": f'copier update --vcs-ref="{resolved["source"]}" --defaults',
-            "resolver": "use a registry checkout at the same immutable source revision, then run ai-resolve --check",
+            "resolver": (
+                "from the consumer repository, run `python3 scripts/ai-resolve.py "
+                f"--registry <pack-checkout> --check` with `<pack-checkout>` checked out at `{resolved['source']}`"
+            ),
             "rollback": "git revert the upgrade commit, or restore the previous workflow caller SHA and version comment; do not use a Copier downgrade",
         },
         "changes": {
