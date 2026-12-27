@@ -1125,7 +1125,7 @@ def plan_for(root: Path, config: dict, base: str | None = None) -> dict:
     conversion_paths = require_unfiltered_tracked_inputs(root, text_checkout_lf=lf_checkout)
     ref = base or config["base"]
     base_revision = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
-    base_sha = git(root, "merge-base", ref, "HEAD").decode().strip()
+    base_sha = git(root, "merge-base", base_revision, "HEAD").decode().strip()
     changed: set[str] = set()
     for command in (("diff", "--no-renames", "--name-only", "-z", base_sha),
                     ("diff", "--cached", "--no-renames", "--name-only", "-z", base_sha),
