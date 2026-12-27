@@ -20,7 +20,10 @@ Always list `ready_for_review`, `converted_to_draft` and `edited` in
 `on.pull_request.types`. Ready events enable optional model review; converting
 to draft keeps source qualification automatic while disabling model jobs. Pair
 these events with workflow-level `concurrency` and `cancel-in-progress: true`
-so older assessment runs are superseded. Do **not** add `paths` /
+so older assessment runs are superseded. Give a description-only edit (no
+`changes.base` or `changes.title`) its own concurrency group and skip it on
+`classify`: review bots rewrite descriptions, and each rewrite would otherwise
+cancel and restart a running assessment. Do **not** add `paths` /
 `paths-ignore`: those filters also apply to `converted_to_draft` and can prevent
 the latest event from occupying the concurrency group. Put model draft guards
 on the **job** `if:` so no model runner starts. Reusable callers must require
