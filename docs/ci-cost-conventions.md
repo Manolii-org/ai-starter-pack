@@ -7,9 +7,11 @@ the product repo. Do not copy those into pack workflows.
 ## 1. Skip drafts on expensive PR automation
 
 `Classify PR` performs deterministic source classification on every
-`pull_request`, including drafts, without model or deployment credentials. It
-reads the trusted classifier's existing literal manifests without executing
-model code. Every observed nonempty diff, including unknown paths, selects the
+`pull_request` other than a description-only `edited` event, including
+drafts, without model or deployment credentials. Description-only `edited`
+events are skipped and isolated so review-bot rewrites do not cancel a
+running assessment. It reads the trusted classifier's existing literal
+manifests without executing model code. Every observed nonempty diff, including unknown paths, selects the
 existing full SAST scan; an empty diff does not. Optional `review-routing`,
 specialist, broad-agent and Judge jobs each require a non-draft PR. Provider
 validation and model credentials remain in those optional jobs. AI-review skip
