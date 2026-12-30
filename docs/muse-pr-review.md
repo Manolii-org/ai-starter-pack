@@ -215,17 +215,22 @@ reviews exactly the `base...head` comparison Codex admitted. A repository whose
 owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
 comparison and would see the paths kept out of model review.
 
-The automation hands off in one more case. With `review_independence: true`,
-Codex does not review a change that Codex wrote. That change goes to Muse only
-if the repository's `.github/codex-automation.json` lists Muse next:
+The automation hands off in one more case. When the calling job sets
+`review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`
+(or its rendered local `codex-automation-worker.yml`), Codex does not review a
+change that Codex wrote. That change goes to Muse only if the repository's
+`.github/codex-automation.json` lists Muse next:
 
 ```json
 "review_providers": ["codex", "muse_code"]
 ```
 
 The default order is `["codex"]`, so without this key the change is held until
-another reviewer looks at it. A change whose author cannot be named is always
-held, because Muse might have written it.
+another reviewer looks at it. A change whose author is an unrecognized origin
+(for example `X-Originating-Agent: managed-cli`) is always held, because the
+provider otherwise cannot be named and Muse might have written it. A change
+with no authoring or origin trailer at all is treated as human and is
+reviewed by Codex as before.
 
 ```yaml
   muse_fallback:
@@ -246,7 +251,13 @@ held, because Muse might have written it.
 
 The Muse job runs only when Codex was out of capacity or wrote the change, so a
 normal run costs no extra runner. The rendered local `codex-automation-worker.yml` carries the
-same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
+same job, opt-in with `MUSE_FALLBACK_ENABLED=true`. Note that the local worker
+does not currently pass `REVIEW_PROVIDER_FAILOVER_ENABLED` to its worker step,
+so the Codex-authored hand-off is not active there even when Muse is listed
+next; enabling the hand-off locally also requires wiring that environment
+variable into the job's `env:` (or the value comes from a repository variable
+of the same name). The hosted `codex-automation-worker-reusable.yml` already
+honours the input.
 
 ## Outputs, one run per head, and recovery
 
