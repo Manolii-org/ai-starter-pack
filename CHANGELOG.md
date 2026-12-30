@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `docs/feature-train.md` gains the staging-first rule for repositories with separate staging and production branches: the version bump and fixes land on staging before production, so releases need no copy-back PR. Guidance only; no workflow or pin changes.
+
 - PR Assessment no longer restarts when only a PR description changes. Review bots edit descriptions while an assessment runs, and each edit cancelled the running assessment and started another. New commits, title edits, base changes and ready or draft transitions still reassess.
 
 - **Muse Code fallback no longer counts an empty review as a pass.** A clean answer must describe the change and name every changed file with a note on what was checked (at least 40 files in a larger diff). Muse gets one retry inside the same time limit; after that nothing is posted, the older veto stays, and `reviewed` stays `false`. `muse_review_leg.py` also returns `none` for a clean review with no findings and a stub summary, whichever worker version published it. Blocking reviews are always published and always count. Consumers that pin the reusable workflow get the worker change when they move the pin.
