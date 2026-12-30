@@ -281,3 +281,20 @@ def test_required_independent_review_is_app_bound(classic, source, app, result, 
             {"id": 9, "name": name, "status": "completed", "conclusion": result, "app": {"id": app}})
     _, refusals, _ = am.evaluate(FakeGitHub(fixtures), "o/r", 7, HEAD, None, False)
     assert (not refusals) == passes
+
+
+@pytest.mark.parametrize("rule,classic,passes", [
+    (53, None, True), (53, -1, True), (None, 53, True), (-1, 53, True),
+    (53, 53, True), (53, 88, False), (None, -1, False), (53, 0, False),
+])
+def test_effective_review_source_across_protections(rule, classic, passes):
+    fixtures = routes(pr())
+    name = "Independent review"
+    fixtures["/repos/o/r/rules/branches/"][0]["parameters"]["required_status_checks"].append(
+        {"context": name, "integration_id": rule})
+    fixtures["/repos/o/r/branches/"] = {
+        "contexts": [name], "checks": [{"context": name, "app_id": classic}]}
+    fixtures[f"/repos/o/r/commits/{HEAD}/check-runs"]["check_runs"].append(
+        {"id": 9, "name": name, "status": "completed", "conclusion": "success", "app": {"id": 53}})
+    _, refusals, _ = am.evaluate(FakeGitHub(fixtures), "o/r", 7, HEAD, None, False)
+    assert (not refusals) == passes

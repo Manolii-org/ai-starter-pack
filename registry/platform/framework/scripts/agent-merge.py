@@ -178,6 +178,8 @@ def required_problems(required: set, runs: dict, statuses: dict) -> list[str]:
 
 def review_check_problems(sources: set, checks: list) -> list[str]:
     """A status, a different App or a skipped job cannot supply review."""
+    # An any-App rule adds no constraint to a simultaneous pinned requirement.
+    sources = sources - {None, -1}
     if len(sources) != 1 or any(type(i) is not int or i <= 0 for i in sources):
         return ["Independent review must be pinned to one GitHub App"]
     runs = [r for r in checks if r.get("name") == INDEPENDENT_REVIEW
