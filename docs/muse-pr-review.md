@@ -215,6 +215,18 @@ reviews exactly the `base...head` comparison Codex admitted. A repository whose
 owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
 comparison and would see the paths kept out of model review.
 
+The automation hands off in one more case. With `review_independence: true`,
+Codex does not review a change that Codex wrote. That change goes to Muse only
+if the repository's `.github/codex-automation.json` lists Muse next:
+
+```json
+"review_providers": ["codex", "muse_code"]
+```
+
+The default order is `["codex"]`, so without this key the change is held until
+another reviewer looks at it. A change whose author cannot be named is always
+held, because Muse might have written it.
+
 ```yaml
   muse_fallback:
     needs: automation   # the job that calls codex-automation-worker-reusable.yml
@@ -232,8 +244,8 @@ comparison and would see the paths kept out of model review.
       MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
 ```
 
-The Muse job runs only when Codex was out of capacity, so a normal run costs
-no extra runner. The rendered local `codex-automation-worker.yml` carries the
+The Muse job runs only when Codex was out of capacity or wrote the change, so a
+normal run costs no extra runner. The rendered local `codex-automation-worker.yml` carries the
 same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
 
 ## Outputs, one run per head, and recovery

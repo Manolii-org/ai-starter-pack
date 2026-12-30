@@ -4,7 +4,8 @@ A provider must never be the sole reviewer of a pull request it authored.
 This lane reviews with the Codex subscription, so a Codex-authored change is
 held with reason ``review_independence_wait`` and left to the independent
 legs (native review bots, CodeRabbit, a human). The hold is advisory: the
-lane never fails a check.
+lane never fails a check. When the owner's ``review_providers`` order names
+another provider, the hold carries the first one as ``next_provider``.
 
 Authorship comes from the pull request body and head commit message, both
 untrusted data used only for this decision:
@@ -94,6 +95,10 @@ def valid_order(order: object) -> bool:
 def hold(order, *texts: object) -> dict | None:
     """None when this lane may review; otherwise the held result to return."""
     author = authoring_provider(*texts)
-    if author is None or REVIEWER in reviewers(order, author):
+    others = reviewers(order, author)
+    if author is None or REVIEWER in others:
         return None
-    return {"state": "held", "reason": REASON, "authoring_provider": author}
+    held = {"state": "held", "reason": REASON, "authoring_provider": author}
+    if others:
+        held["next_provider"] = others[0]
+    return held

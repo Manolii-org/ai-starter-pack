@@ -882,6 +882,18 @@ def test_independence_holds_a_codex_authored_change_before_consent(harness, monk
     assert events == [] and rows == []
 
 
+def test_a_codex_authored_change_goes_to_muse_when_the_owner_lists_it(harness, monkeypatch):
+    run, events, _, _ = harness
+    monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
+    _commit_message(monkeypatch, "fix\n\nX-Originating-Agent: codex")
+    original = worker.independence_hold
+    monkeypatch.setattr(worker, "independence_hold", lambda g, t, c, m: original(
+        g, t, {**c, "review_providers": ["codex", "muse_code"]}, m))
+    result, rows = run(pr_meta={"title": "t", "body": "plain"})
+    assert result["state"] == "held" and events == [] and rows == []
+    assert worker.muse_handoff(TARGET, result)["muse_head_sha"] == TARGET["head_sha"]
+
+
 def test_independence_reviews_another_providers_change(harness, monkeypatch):
     run, events, _, _ = harness
     monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
@@ -1040,8 +1052,13 @@ def test_admitted_request_leaves_coverage_before_worker_installation(tmp_path, m
     ({"state": "failed", "reason": "subscription_quota_exhausted"}, False),
     ({"state": "held", "reason": "diff_too_large"}, False),
     ({"state": "completed", "reason": "adjudicated"}, False),
+    # Codex wrote the change: Muse stands in only when the owner lists it next.
+    ({"state": "held", "reason": "review_independence_wait", "next_provider": "muse_code"}, True),
+    ({"state": "held", "reason": "review_independence_wait", "next_provider": "claude"}, False),
+    ({"state": "held", "reason": "review_independence_wait"}, False),
+    ({"state": "held", "reason": "diff_too_large", "next_provider": "muse_code"}, False),
 ])
-def test_muse_handoff_only_when_the_subscription_is_low(result, handoff):
+def test_muse_handoff_only_when_muse_may_stand_in(result, handoff):
     outputs = worker.muse_handoff(TARGET, result)
     if handoff:
         assert outputs == {"muse_fallback": "true", "muse_pr_number": str(TARGET["pull_request"]),
@@ -1073,10 +1090,12 @@ def test_run_muse_handoff_reads_the_owner_scope(monkeypatch, policy, full):
     monkeypatch.setattr(worker, "policy", policy)
     low = {"state": "blocked_quota", "reason": "subscription_quota_exhausted"}
     assert bool(worker.run_muse_handoff(TARGET, low)) is full
+    own = {"state": "held", "reason": "review_independence_wait", "next_provider": "muse_code"}
+    assert bool(worker.run_muse_handoff(TARGET, own)) is full
 
 
-def test_run_muse_handoff_reads_no_policy_unless_quota_blocked(monkeypatch):
-    monkeypatch.setattr(worker, "policy", lambda: pytest.fail("policy read without a quota block"))
+def test_run_muse_handoff_reads_no_policy_unless_muse_may_stand_in(monkeypatch):
+    monkeypatch.setattr(worker, "policy", lambda: pytest.fail("policy read without a hand-off"))
     assert worker.run_muse_handoff(TARGET, {"state": "completed", "reason": "adjudicated"}) == {}
 
 

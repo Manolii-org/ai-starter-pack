@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The hosted Codex automation can hand a Codex-written change to Muse Code instead of only holding it. This needs `review_independence: true` and `"review_providers": ["codex", "muse_code"]` in `.github/codex-automation.json`. The default order is still Codex alone, so nothing changes without that key.
+
 - `docs/feature-train.md` gains the staging-first rule for repositories with separate staging and production branches: the version bump and fixes land on staging before production, so releases need no copy-back PR. Guidance only; no workflow or pin changes.
 
 - PR Assessment no longer restarts when only a PR description changes. Review bots edit descriptions while an assessment runs, and each edit cancelled the running assessment and started another. New commits, title edits, base changes and ready or draft transitions still reassess.

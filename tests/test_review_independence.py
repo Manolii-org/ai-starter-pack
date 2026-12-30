@@ -62,6 +62,15 @@ def test_hold_only_when_this_lane_would_review_its_own_change():
     assert ri.hold(["codex"], "X-Originating-Agent: managed-cli")["authoring_provider"] == ri.UNKNOWN
 
 
+def test_hold_names_the_next_provider_only_when_the_owner_listed_one():
+    both = ["codex", "muse_code"]
+    assert ri.hold(both, "X-Originating-Agent: codex")["next_provider"] == "muse_code"
+    assert "next_provider" not in ri.hold(["codex"], "X-Originating-Agent: codex")
+    # The author might be Muse, so no provider is known to be independent.
+    assert "next_provider" not in ri.hold(both, "X-Originating-Agent: managed-cli")
+    assert ri.hold(both, "X-Originating-Agent: muse") is None
+
+
 @pytest.mark.parametrize(("order", "ok"), [
     (["codex"], True), (["muse_code", "codex"], True),
     ([], False), (["codex", "codex"], False), (["Codex"], False), ("codex", False), ([1], False),
