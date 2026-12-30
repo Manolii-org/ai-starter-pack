@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Both Claude framework plugin names now advertise version 2.13.0. Updating
+  from the cached 2.1.0 bundle picks up the protected merge follow-through
+  command and review-source checks. Existing approval rules still apply.
+
 - `docs/feature-train.md` gains the staging-first rule for repositories with separate staging and production branches: the version bump and fixes land on staging before production, so releases need no copy-back PR. Guidance only; no workflow or pin changes.
 
 - PR Assessment no longer restarts when only a PR description changes. Review bots edit descriptions while an assessment runs, and each edit cancelled the running assessment and started another. New commits, title edits, base changes and ready or draft transitions still reassess.
