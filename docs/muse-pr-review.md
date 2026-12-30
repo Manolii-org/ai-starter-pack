@@ -216,10 +216,9 @@ owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
 comparison and would see the paths kept out of model review.
 
 The automation hands off in one more case. When the calling job sets
-`review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`
-(or its rendered local `codex-automation-worker.yml`), Codex does not review a
-change that Codex wrote. That change goes to Muse only if the repository's
-`.github/codex-automation.json` lists Muse next:
+`review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`,
+Codex does not review a change that Codex wrote. That change goes to Muse only if
+the repository's `.github/codex-automation.json` lists Muse next:
 
 ```json
 "review_providers": ["codex", "muse_code"]
@@ -251,13 +250,10 @@ reviewed by Codex as before.
 
 The Muse job runs only when Codex was out of capacity or wrote the change, so a
 normal run costs no extra runner. The rendered local `codex-automation-worker.yml` carries the
-same job, opt-in with `MUSE_FALLBACK_ENABLED=true`. Note that the local worker
-does not currently pass `REVIEW_PROVIDER_FAILOVER_ENABLED` to its worker step,
-so the Codex-authored hand-off is not active there even when Muse is listed
-next; enabling the hand-off locally also requires wiring that environment
-variable into the job's `env:` (or the value comes from a repository variable
-of the same name). The hosted `codex-automation-worker-reusable.yml` already
-honours the input.
+same job, opt-in with `MUSE_FALLBACK_ENABLED=true`, but only for lost capacity:
+that workflow does not pass `REVIEW_PROVIDER_FAILOVER_ENABLED` to its worker
+step, so setting the repository variable alone does not turn on the hand-off of
+Codex-written changes there.
 
 ## Outputs, one run per head, and recovery
 
