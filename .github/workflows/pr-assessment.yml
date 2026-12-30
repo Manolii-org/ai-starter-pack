@@ -33,8 +33,12 @@ on:
     branches: [main, master, develop]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
 
+# A description-only edit changes no reviewed input, and review bots rewrite
+# descriptions while an assessment runs. Such a run gets its own group, so it
+# cannot cancel the assessment, and `classify` skips it. Title and base edits
+# still reassess: the title carries the chore(sync) exclusion.
 concurrency:
-  group: pr-assessment-${{ github.ref }}
+  group: pr-assessment-${{ github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && !github.event.changes.title && format('-ignore-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -53,7 +57,9 @@ jobs:
               && '["ubuntu-latest"]' || '["self-hosted","fly"]'))
           || 'ubuntu-latest' }}
     timeout-minutes: 10
-    if: github.event_name == 'pull_request'
+    if: |
+      github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base || github.event.changes.title)
     outputs:
       invoke_skills: ${{ steps.classify.outputs.invoke_skills }}
       invoke_agents: ${{ steps.classify.outputs.invoke_agents }}

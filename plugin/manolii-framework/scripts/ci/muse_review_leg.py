@@ -30,6 +30,9 @@ publisher (never by the model), not prose alone:
 and, for a clean verdict, a line that OPENS with CLEAN_PHRASE (model text is
 rendered on single list lines, so it cannot supply that line).
 
+A clean review must also say something about the change (`explained`): one with
+no findings whose summary is empty or a stub, such as "Placeholder", is `none`.
+
 Each review also records the comparison it covered:
 
   <!-- muse-pr-review-comparison <base sha>...<head sha> -->
@@ -62,6 +65,7 @@ CLEAN_PHRASE = "Muse Code found no blocking issues on this commit."
 AUTHOR = "github-actions[bot]"
 AUTHOR_ID = 41898282
 VERDICTS = ("clean", "blocking")
+MIN_SUMMARY_WORDS = 5  # Distinct words. A stub such as "Placeholder" or "No issues found." has fewer.
 _PUBLICATION_KEYS = {"complete", "findings", "head", "model", "result", "verdict"}
 _SHA = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -143,6 +147,21 @@ def _has_clean_line(body: str) -> bool:
     return any(line.strip() == CLEAN_PHRASE for line in body.splitlines())
 
 
+def distinct_words(text: str) -> int:
+    """How many different words of two or more letters the text has."""
+    return len({word.casefold() for word in re.findall(r"[^\W\d_]{2,}", text)})
+
+
+def explained(body: str) -> bool:
+    """False only for a clean review with no findings and a stub summary: it shows no work."""
+    data = publication(body)
+    if data is None:
+        return False
+    summary = next((line[2:] for line in body.splitlines() if line.startswith("> ")), "")
+    return (data["verdict"] != "clean" or data["findings"] > 0
+            or distinct_words(summary) >= MIN_SUMMARY_WORDS)
+
+
 def _trusted(review: dict) -> bool:
     user = review.get("user")
     return (isinstance(user, dict) and user.get("login") == AUTHOR and user.get("type") == "Bot"
@@ -183,7 +202,8 @@ def _blocks(review: dict) -> bool:
 def _clean(review: dict, head_sha: str) -> bool:
     data = publication(review["body"])
     return bool(review.get("state") in ("COMMENTED", "APPROVED") and data and data["head"] == head_sha
-                and data["verdict"] == "clean" and _has_clean_line(review["body"]))
+                and data["verdict"] == "clean" and _has_clean_line(review["body"])
+                and explained(review["body"]))
 
 
 def _is_sha(value) -> bool:

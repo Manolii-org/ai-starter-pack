@@ -588,6 +588,36 @@ def require_content_path_scope(path: Path) -> None:
         raise _source_scope_failure(error) from None
 
 
+def require_write_path_scope(path: Path) -> None:
+    """Writes stay inside their lexical owner; reads keep the legacy scope.
+
+    ``require_content_path_scope`` holds only declared owners, so a symlinked
+    parent (for example ``.ai/agent-checks``) could route a receipt or cache
+    write outside the repository while no owner is declared there. A write
+    therefore also resolves against the nearest lexical ``.git`` ancestor:
+    the resolved target must stay inside that owner's resolved tree. Paths
+    with no such ancestor keep the previous behaviour, and links that stay
+    inside the owner (ambient aliases, nested checkouts) still pass.
+    """
+    require_content_path_scope(path)
+    requested = path.absolute()
+    try:
+        owner = None
+        for parent in requested.parents:
+            if _source_scope_exists(parent / ".git"):
+                owner = parent
+                break
+        if owner is None:
+            return
+        if not _source_scope_resolved_path(requested).is_relative_to(
+                _source_scope_resolved_path(owner)):
+            raise SourceScopeError("source-scope write route leaves this owner; writes held")
+    except SourceScopeError:
+        raise
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        raise _source_scope_failure(error) from None
+
+
 TOOLS = {
     "git": ["git", "--version"],
     "gh": ["gh", "--version"],
@@ -1816,13 +1846,52 @@ class CheckoutValidation(NamedTuple):
 
 
 @contextmanager
-def checkout_validation_lock(root: Path) -> Iterator[CheckoutValidation]:
-    """Give one validator or installer exclusive ownership in this worktree."""
-    try:
-        import fcntl
-    except ImportError:
-        raise ValueError("checkout validation requires advisory file locking") from None
+def _checkout_validation_lock_windows(root: Path, msvcrt) -> Iterator[CheckoutValidation]:
+    """Windows checkout lock: an ``msvcrt`` byte lock on a state lock file.
 
+    The POSIX backend locks the qualified checkout directory descriptor;
+    Windows has neither ``fcntl`` nor that dir_fd route, so this backend
+    locks one byte of ``<STATE>/checkout.lock`` instead. A symlinked lock
+    path, or a lock route leaving the owner, fails closed — the same refusal
+    shape as the resolver mutex in ``ai-resolve.py``.
+    """
+    lock_path = root / STATE / "checkout.lock"
+    require_write_path_scope(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise ValueError("checkout validation lock path is unsafe")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.fstat(descriptor).st_size == 0:
+            os.write(descriptor, b"\0")
+        details = os.fstat(descriptor)
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise ValueError("another validation or installation owns this checkout") from None
+
+        def require_owner() -> None:
+            if not os.path.samestat(lock_path.lstat(), details):
+                raise ValueError("checkout validation lock was replaced")
+
+        def revoke_receipt() -> None:
+            require_owner()
+            receipt = root / STATE / "receipt.json"
+            require_write_path_scope(receipt)
+            with suppress(FileNotFoundError):
+                receipt.unlink()
+
+        require_owner()
+        yield CheckoutValidation(require_owner, revoke_receipt)
+    finally:
+        with suppress(OSError):
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        os.close(descriptor)
+
+
+@contextmanager
+def _checkout_validation_lock_posix(root: Path, fcntl) -> Iterator[CheckoutValidation]:
+    """POSIX checkout lock on the qualified checkout directory descriptor."""
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     descriptor = open_qualified_path(root, directory_flags)
     try:
@@ -1849,6 +1918,29 @@ def checkout_validation_lock(root: Path) -> Iterator[CheckoutValidation]:
         yield CheckoutValidation(require_owner, revoke_receipt)
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def checkout_validation_lock(root: Path) -> Iterator[CheckoutValidation]:
+    """Give one validator or installer exclusive ownership in this worktree.
+
+    POSIX keeps the qualified directory-descriptor lock. Windows has no
+    ``fcntl`` (and no dir_fd route), so it uses the ``msvcrt`` byte-lock
+    backend instead of failing outright; a platform with neither backend
+    still refuses closed.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            import msvcrt
+        except ImportError:
+            raise ValueError("checkout validation requires advisory file locking") from None
+        with _checkout_validation_lock_windows(root, msvcrt) as checkout:
+            yield checkout
+    else:
+        with _checkout_validation_lock_posix(root, fcntl) as checkout:
+            yield checkout
 
 
 def require_completed_layout_install(root: Path) -> None:
@@ -2000,7 +2092,7 @@ def dotenv_bytes(path: Path, *, budget: list[int] | None = None) -> bytes | None
 
 
 def write_json(path: Path, value: dict, *, before_publish: Callable[[], bool] | None = None) -> bool:
-    require_content_path_scope(path)
+    require_write_path_scope(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:

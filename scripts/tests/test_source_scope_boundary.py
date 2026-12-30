@@ -22,6 +22,22 @@ def load(name):
     return module
 
 
+class FakeMsvcrt:
+    """Records byte-lock calls; optionally refuses the first lock attempt."""
+
+    LK_NBLCK = 1
+    LK_UNLCK = 0
+
+    def __init__(self, contend=False):
+        self.contend = contend
+        self.calls = []
+
+    def locking(self, descriptor, operation, size):
+        self.calls.append((operation, size))
+        if self.contend and operation == self.LK_NBLCK:
+            raise OSError("locked by another process")
+
+
 def fixed_probe_tail(test, command, kwargs, real, *, full=False):
     """Fixed probes: HEAD listing, or Git's own HEAD^{commit} resolution and that id's listing."""
     if full:
@@ -978,6 +994,68 @@ class ScopeControlCompatibility(unittest.TestCase):
                  patch.object(Path, "write_bytes", side_effect=AssertionError("scoped write")):
                 with self.assertRaises(self.runner.SourceScopeError):
                     operation()
+
+    def test_write_json_held_when_state_dir_links_outside_owner(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        outside_path = Path(outside.name)
+        state = self.root / self.runner.STATE
+        state.rename(self.root / ".ai/agent-checks-real")
+        state.symlink_to(outside_path, target_is_directory=True)
+        with self.assertRaises(self.runner.SourceScopeError):
+            self.runner.write_json(state / "receipt.json", {"outcome": "passed"})
+        self.assertFalse((outside_path / "receipt.json").exists())
+
+    def test_write_json_held_when_receipt_leaf_links_outside_owner(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "elsewhere.json"
+        target.write_text("keep me\n")
+        receipt = self.root / self.runner.STATE / "receipt.json"
+        receipt.symlink_to(target)
+        with self.assertRaises(self.runner.SourceScopeError):
+            self.runner.write_json(receipt, {"outcome": "passed"})
+        self.assertEqual(target.read_text(), "keep me\n")
+
+    def test_write_json_passes_through_alias_inside_owner(self):
+        target = self.root / "state-inside"
+        target.mkdir()
+        link = self.root / "linked-state"
+        link.symlink_to(target, target_is_directory=True)
+        self.assertTrue(self.runner.write_json(link / "receipt.json", {"outcome": "passed"}))
+        self.assertTrue((target / "receipt.json").is_file())
+
+    def test_windows_checkout_lock_backend_locks_and_revokes(self):
+        receipt = self.root / self.runner.STATE / "receipt.json"
+        receipt.write_text('{"outcome":"passed"}')
+        fake = FakeMsvcrt()
+        with self.runner._checkout_validation_lock_windows(self.root, fake) as checkout:
+            self.assertTrue((self.root / self.runner.STATE / "checkout.lock").is_file())
+            checkout.require_owner()
+            checkout.revoke_receipt()
+            self.assertFalse(receipt.exists())
+        self.assertIn((FakeMsvcrt.LK_NBLCK, 1), fake.calls)
+        self.assertIn((FakeMsvcrt.LK_UNLCK, 1), fake.calls)
+        with self.assertRaises(ValueError) as contended:
+            with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt(contend=True)):
+                pass
+        self.assertIn("another validation or installation owns this checkout", str(contended.exception))
+        lock_path = self.root / self.runner.STATE / "checkout.lock"
+        lock_path.unlink()
+        inside_target = self.root / "inside-target.lock"
+        inside_target.write_bytes(b"x")
+        lock_path.symlink_to(inside_target)
+        with self.assertRaises(ValueError) as unsafe:
+            with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()):
+                pass
+        self.assertIn("checkout validation lock path is unsafe", str(unsafe.exception))
+
+    def test_checkout_lock_without_any_backend_refuses_closed(self):
+        with patch.dict(sys.modules, {"fcntl": None, "msvcrt": None}):
+            with self.assertRaises(ValueError) as raised:
+                with self.runner.checkout_validation_lock(self.root):
+                    pass
+        self.assertIn("advisory file locking", str(raised.exception))
 
     def test_directory_input_checks_its_own_boundary_before_payload_or_enumeration(self):
         external = self.other_root()
