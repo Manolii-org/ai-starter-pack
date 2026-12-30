@@ -1,7 +1,7 @@
 ---
 name: watch-pr
 version: 2.2.0
-description: "Persistent PR resolution loop — subscribes to activity, monitors CI, review comments (Human/CodeRabbit/Gemini/bots), and merge conflicts. Loops until PR is clear or max rounds reached."
+description: "Persistent PR resolution loop — subscribes to activity, monitors CI, review comments (Human/CodeRabbit/Gemini/bots), and merge conflicts. Owns review, repair and protected merge through verified completion or a specific hold."
 type: command
 requires_mcp: [github]
 requires_scripts: [scripts/pr-watch-observe.py]
@@ -130,12 +130,29 @@ Update scoped observations only when facts change. Skip the model wait loop for 
 - Check `mergeable` flag: `null` = still computing (retain an eligible event or one bounded recovery), `false` = conflict, `true` = clean
 - List all review threads; mark unresolved ones
 
-**3b. Exit condition (ALL must be true):**
+**3b. Ready to attempt protected merge (ALL must be true):**
 - Required CI checks pass on the current full HEAD SHA
 - Zero unresolved review threads
 - Qualifying independent current-head review and all merge/release gates from
   `autonomy-follow-through` pass; elapsed time is never review evidence
 - No merge conflict
+
+For authorized integration work, apply the installed `autonomy-follow-through`
+Merge-When-Safe rules. Refresh the full head, target, checks, independent review,
+all threads, labels and holds immediately before acting. Respect drafts, explicit
+stops, security holds and production gates. Never self-approve or bypass protections.
+A CODEOWNERS request alone does not establish a required human review. Verify
+the live base rules and owning policy. Ask once only for a specific required
+human decision. Keep pending automated review with this owner and classify
+inaccessible evidence or permissions as infrastructure.
+
+When these gates pass, continue without a manual merge request. Use the owning
+repository's merge helper where mandated. Otherwise use its normal auto-merge
+or native queue, or a normal merge bound to the reviewed full SHA when no
+queue is required and auto-merge is unavailable. Never race an armed request.
+After a refusal or head change, re-read the PR and evaluate the gates again.
+Keep the same owner through GitHub-confirmed merge or closure. Report unmerged
+closure separately. Green CI or queue admission alone cannot finish the watch.
 
 **3c. Collect issues (priority order):**
 1. Merge conflicts (highest priority)
