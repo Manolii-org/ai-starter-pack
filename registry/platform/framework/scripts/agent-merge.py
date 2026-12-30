@@ -11,7 +11,9 @@ refuses unless, at the PR's current head:
      "unstable" are refused with the reason: a blocked PR merged with an admin
      token silently bypasses a rule;
   3. every required status check of the base branch (rulesets and classic
-     protection) has a latest run that succeeded, was skipped or neutral;
+     protection) has a latest run that succeeded, was skipped or neutral.
+     The Independent review check requires explicit success from its pinned App.
+     A same-name commit status must also succeed;
   4. no review thread is unresolved anywhere on the PR (a thread opened on an
      earlier commit still counts);
   5. when a completed Codex advisory review is bound to this head, it has no
@@ -52,6 +54,7 @@ import urllib.request
 
 API = "https://api.github.com"
 OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+INDEPENDENT_REVIEW = "Independent review"
 MERGEABLE_OK = {"clean", "has_hooks"}
 CODEX_MARKER = "<!-- codex-pr-review:v1 -->"
 CODEX_FOOTER = re.compile(r"<sub>head `([0-9a-f]{10,40})`</sub>\s*$", re.I)
@@ -164,12 +167,25 @@ def required_problems(required: set, runs: dict, statuses: dict) -> list[str]:
                 problems.append(f"required check '{ctx}' is {run.get('status')}")
             elif run.get("conclusion") not in OK_CONCLUSIONS:
                 problems.append(f"required check '{ctx}' concluded {run.get('conclusion')}")
-        elif ctx in statuses:
+        # GitHub can require a check run AND a commit status of the same name.
+        if ctx in statuses:
             if statuses[ctx] != "success":
                 problems.append(f"required status '{ctx}' is {statuses[ctx]}")
-        else:
+        elif run is None:
             problems.append(f"required check '{ctx}' has not reported on this head")
     return problems
+
+
+def review_check_problems(sources: set, checks: list) -> list[str]:
+    """A status, a different App or a skipped job cannot supply review."""
+    if len(sources) != 1 or any(type(i) is not int or i <= 0 for i in sources):
+        return ["Independent review must be pinned to one GitHub App"]
+    runs = [r for r in checks if r.get("name") == INDEPENDENT_REVIEW
+            and (r.get("app") or {}).get("id") in sources]
+    latest = latest_runs(runs).get(INDEPENDENT_REVIEW)
+    if not latest or latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        return ["Independent review has no completed success from the required GitHub App"]
+    return []
 
 
 def glob_match(path: str, pattern: str) -> bool:
@@ -224,17 +240,24 @@ def mergeable_state(gh: GitHub, repo: str, number: int) -> dict:
     return pr
 
 
-def required_contexts(gh: GitHub, repo: str, base: str) -> set:
-    ctx = set()
+def required_contexts(gh: GitHub, repo: str, base: str) -> tuple[set, set]:
+    ctx, sources = set(), set()
     for rule in gh.get(f"/repos/{repo}/rules/branches/{base}") or []:
         if rule.get("type") == "required_status_checks":
-            ctx |= {c["context"] for c in rule["parameters"]["required_status_checks"]}
+            for check in rule["parameters"]["required_status_checks"]:
+                ctx.add(check["context"])
+                if check["context"] == INDEPENDENT_REVIEW:
+                    sources.add(check.get("integration_id"))
     try:
         classic = gh.get(f"/repos/{repo}/branches/{base}/protection/required_status_checks")
     except RuntimeError:
         classic = None  # no admin read of classic protection; rulesets still apply
     ctx |= set((classic or {}).get("contexts") or [])
-    return ctx
+    for check in (classic or {}).get("checks") or []:
+        ctx.add(check["context"])
+        if check["context"] == INDEPENDENT_REVIEW:
+            sources.add(check.get("app_id"))
+    return ctx, sources
 
 
 def thread_resolved(thread: dict) -> bool:
@@ -287,11 +310,14 @@ def evaluate(gh: GitHub, repo: str, number: int, expected_head: str | None,
         raise Refused(f"head moved: PR is at {head[:10]}, you reviewed {expected_head[:10]}")
 
     # Required checks at the exact head.
-    runs = latest_runs(gh.paged(f"/repos/{repo}/commits/{head}/check-runs", key="check_runs"))
+    checks = gh.paged(f"/repos/{repo}/commits/{head}/check-runs", key="check_runs")
+    runs = latest_runs(checks)
     statuses = {s["context"]: s["state"] for s in
-                (gh.get(f"/repos/{repo}/commits/{head}/status") or {}).get("statuses", [])}
-    required = required_contexts(gh, repo, base)
+                gh.paged(f"/repos/{repo}/commits/{head}/status", key="statuses")}
+    required, sources = required_contexts(gh, repo, base)
     refusals += required_problems(required, runs, statuses)
+    if INDEPENDENT_REVIEW in required:
+        refusals += review_check_problems(sources, checks)
     other_red = sorted(n for n, r in runs.items() if n not in required and r.get("status") == "completed"
                        and r.get("conclusion") not in OK_CONCLUSIONS)
     pending = sorted(n for n, r in runs.items() if r.get("status") != "completed")
