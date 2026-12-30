@@ -972,6 +972,25 @@ class AgentCheckTests(unittest.TestCase):
         self.assertEqual((self.root / ".ai/agent-checks/check-base").read_text(), alternate)
         self.assertEqual((self.root / "node_modules/setup-base").read_text(), "missing")
 
+    def test_configured_check_base_wins_over_every_supplied_base(self):
+        self.config["checks"][0].update(env={"AGENT_CHECK_BASE": "configured-base"}, commands=[[sys.executable, "-c",
+            "import os; from pathlib import Path; "
+            "Path('.ai/agent-checks/check-base').write_text(os.environ.get('AGENT_CHECK_BASE', 'missing'))"]])
+        self.save_config()
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-ref", "refs/remotes/origin/staging", head)
+        seen = self.root / ".ai/agent-checks/check-base"
+        for inherited in (None, "external-event-base"):
+            for args in ((), ("--base", "origin/staging")):
+                with self.subTest(inherited=inherited, args=args):
+                    env = ascii_environment()
+                    env.pop("AGENT_CHECK_BASE", None)
+                    if inherited:
+                        env["AGENT_CHECK_BASE"] = inherited
+                    seen.unlink(missing_ok=True)
+                    self.run_check("--no-cache", *args, env=env)
+                    self.assertEqual(seen.read_text(), "configured-base")
+
     def test_explicit_base_overrides_inherited_check_base_only_for_checks(self):
         self.config["checks"][0]["commands"] = [[sys.executable, "-c",
             "import os; from pathlib import Path; "

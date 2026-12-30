@@ -735,7 +735,7 @@ def git(root: Path, *args: str) -> bytes:
 
 def execution_environment(item: dict, inherited: dict | None = None, *, extra_env: dict | None = None) -> dict:
     """Use the same effective environment for execution, probes and identity."""
-    item_env = {**item.get("env", {}), **(extra_env or {})}
+    item_env = {**(extra_env or {}), **item.get("env", {})}  # check configuration wins
     return {**git_environment(inherited), "CI": "true", "PYTHONDONTWRITEBYTECODE": "1", **item_env}
 
 
