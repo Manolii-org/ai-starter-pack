@@ -7,9 +7,11 @@ the product repo. Do not copy those into pack workflows.
 ## 1. Skip drafts on expensive PR automation
 
 `Classify PR` performs deterministic source classification on every
-`pull_request`, including drafts, without model or deployment credentials. It
-reads the trusted classifier's existing literal manifests without executing
-model code. Every observed nonempty diff, including unknown paths, selects the
+`pull_request` other than a description-only `edited` event, including
+drafts, without model or deployment credentials. Description-only `edited`
+events are skipped and isolated so review-bot rewrites do not cancel a
+running assessment. It reads the trusted classifier's existing literal
+manifests without executing model code. Every observed nonempty diff, including unknown paths, selects the
 existing full SAST scan; an empty diff does not. Optional `review-routing`,
 specialist, broad-agent and Judge jobs each require a non-draft PR. Provider
 validation and model credentials remain in those optional jobs. AI-review skip
@@ -20,7 +22,10 @@ Always list `ready_for_review`, `converted_to_draft` and `edited` in
 `on.pull_request.types`. Ready events enable optional model review; converting
 to draft keeps source qualification automatic while disabling model jobs. Pair
 these events with workflow-level `concurrency` and `cancel-in-progress: true`
-so older assessment runs are superseded. Do **not** add `paths` /
+so older assessment runs are superseded. Give a description-only edit (no
+`changes.base` or `changes.title`) its own concurrency group and skip it on
+`classify`: review bots rewrite descriptions, and each rewrite would otherwise
+cancel and restart a running assessment. Do **not** add `paths` /
 `paths-ignore`: those filters also apply to `converted_to_draft` and can prevent
 the latest event from occupying the concurrency group. Put model draft guards
 on the **job** `if:` so no model runner starts. Reusable callers must require
