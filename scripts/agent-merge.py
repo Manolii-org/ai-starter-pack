@@ -176,14 +176,24 @@ def required_problems(required: set, runs: dict, statuses: dict) -> list[str]:
     return problems
 
 
-def review_check_problems(sources: set, checks: list) -> list[str]:
+def review_check_problems(sources: list, checks: list) -> list[str]:
     """A status, a different App or a skipped job cannot supply review."""
+    # Validate before deduplication. Python considers True, 1 and 1.0 equal.
+    if any(i is not None and type(i) is not int for i in sources):
+        return ["Independent review has an invalid App ID"]
     # An any-App rule adds no constraint to a simultaneous pinned requirement.
-    sources = sources - {None, -1}
-    if len(sources) != 1 or any(type(i) is not int or i <= 0 for i in sources):
+    pins = set(sources) - {None, -1}
+    if len(pins) != 1 or next(iter(pins)) <= 0:
         return ["Independent review must be pinned to one GitHub App"]
-    runs = [r for r in checks if r.get("name") == INDEPENDENT_REVIEW
-            and (r.get("app") or {}).get("id") in sources]
+    runs = []
+    for run in checks:
+        if run.get("name") != INDEPENDENT_REVIEW:
+            continue
+        app_id = (run.get("app") or {}).get("id")
+        if type(app_id) is not int:
+            return ["Independent review has an invalid publisher ID"]
+        if app_id in pins:
+            runs.append(run)
     latest = latest_runs(runs).get(INDEPENDENT_REVIEW)
     if not latest or latest.get("status") != "completed" or latest.get("conclusion") != "success":
         return ["Independent review has no completed success from the required GitHub App"]
@@ -242,14 +252,14 @@ def mergeable_state(gh: GitHub, repo: str, number: int) -> dict:
     return pr
 
 
-def required_contexts(gh: GitHub, repo: str, base: str) -> tuple[set, set]:
-    ctx, sources = set(), set()
+def required_contexts(gh: GitHub, repo: str, base: str) -> tuple[set, list]:
+    ctx, sources = set(), []
     for rule in gh.get(f"/repos/{repo}/rules/branches/{base}") or []:
         if rule.get("type") == "required_status_checks":
             for check in rule["parameters"]["required_status_checks"]:
                 ctx.add(check["context"])
                 if check["context"] == INDEPENDENT_REVIEW:
-                    sources.add(check.get("integration_id"))
+                    sources.append(check.get("integration_id"))
     try:
         classic = gh.get(f"/repos/{repo}/branches/{base}/protection/required_status_checks")
     except RuntimeError:
@@ -258,7 +268,7 @@ def required_contexts(gh: GitHub, repo: str, base: str) -> tuple[set, set]:
     for check in (classic or {}).get("checks") or []:
         ctx.add(check["context"])
         if check["context"] == INDEPENDENT_REVIEW:
-            sources.add(check.get("app_id"))
+            sources.append(check.get("app_id"))
     return ctx, sources
 
 

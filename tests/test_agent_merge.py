@@ -263,6 +263,7 @@ def test_required_status_failure_cannot_hide_behind_a_green_check_run():
 @pytest.mark.parametrize("classic", [True, False])
 @pytest.mark.parametrize("source,app,result,passes", [
     (53, 53, "success", True), (None, 53, "success", False), (-1, 53, "success", False),
+    (53, 53.0, "success", False), (1, True, "success", False),
     (53, 88, "success", False), (53, 53, "skipped", False), (53, 53, "neutral", False),
     (53, 53, "failure", False), (53, 53, None, False),
 ])
@@ -286,6 +287,7 @@ def test_required_independent_review_is_app_bound(classic, source, app, result, 
 @pytest.mark.parametrize("rule,classic,passes", [
     (53, None, True), (53, -1, True), (None, 53, True), (-1, 53, True),
     (53, 53, True), (53, 88, False), (None, -1, False), (53, 0, False),
+    (53, -1.0, False), (53, 53.0, False), (1, True, False), (53, "53", False),
 ])
 def test_effective_review_source_across_protections(rule, classic, passes):
     fixtures = routes(pr())
