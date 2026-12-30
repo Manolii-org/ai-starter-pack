@@ -297,6 +297,7 @@ def test_effective_review_source_across_protections(rule, classic, passes):
     fixtures["/repos/o/r/branches/"] = {
         "contexts": [name], "checks": [{"context": name, "app_id": classic}]}
     fixtures[f"/repos/o/r/commits/{HEAD}/check-runs"]["check_runs"].append(
-        {"id": 9, "name": name, "status": "completed", "conclusion": "success", "app": {"id": 53}})
+        {"id": 9, "name": name, "status": "completed", "conclusion": "success",
+         "app": {"id": 1 if rule == 1 else 53}})
     _, refusals, _ = am.evaluate(FakeGitHub(fixtures), "o/r", 7, HEAD, None, False)
     assert (not refusals) == passes
