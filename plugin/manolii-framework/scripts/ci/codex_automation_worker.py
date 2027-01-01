@@ -141,10 +141,10 @@ def muse_handoff(target, result, full_scope=True):
     every eligible profile is at its usage ceiling), or when Codex wrote the
     change and the owner's ``review_providers`` order names Muse next. A busy
     session, missing credentials, any other hold or a failure never hand off.
-    An unknown author never does: it might be Muse. Nor does a change Muse wrote
-    any part of, or one whose authoring history cannot be read completely. Nor does a repository whose
-    owner narrowed the review scope (``review_exclude_paths``): Muse reviews a
-    whole comparison, so it would see paths the owner kept out of model review.
+    Nor does a repository whose owner narrowed the review scope
+    (``review_exclude_paths``): Muse reviews a whole comparison, so it would see
+    paths the owner kept out of model review. The Muse worker itself refuses a
+    change that Muse may have written, whichever case handed it over.
     The admitted base travels with the head, so Muse reviews exactly the
     comparison Codex admitted. The caller's Muse job runs
     muse-fallback-review-reusable.yml with these values (docs/muse-pr-review.md).
@@ -414,13 +414,7 @@ def authoring_texts(github, target, body):
         commits = github.pages(f"/pulls/{int(target['pull_request'])}/commits")
     except (Incomplete, OSError, ValueError):
         return None
-    # GitHub lists at most 250 commits; a list that reaches the cap may be cut.
-    if not isinstance(commits, list) or not 0 < len(commits) < 250:
-        return None
-    messages = [(c.get("commit") or {}).get("message") if isinstance(c, dict) else None for c in commits]
-    if not all(isinstance(m, str) for m in messages) or commits[-1].get("sha") != target["head_sha"]:
-        return None
-    return [body, *messages]
+    return independence.history_texts(body, commits, target["head_sha"])
 
 
 def independence_hold(github, target, config, pr_meta):
