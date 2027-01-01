@@ -250,3 +250,54 @@ def test_graphql_threads_are_paginated_and_null_safe():
     assert am.unresolved_threads(GraphQLOnly([page1, page2]), "o/r", 7) == 1
     with pytest.raises(RuntimeError):
         am.unresolved_threads(GraphQLOnly([{"data": {"repository": {"pullRequest": None}}}]), "o/r", 7)
+
+
+def test_required_status_failure_cannot_hide_behind_a_green_check_run():
+    fixtures = routes(pr())
+    fixtures[f"/repos/o/r/commits/{HEAD}/status"]["statuses"] = [
+        {"context": "test", "state": "failure"}]
+    _, refusals, _ = am.evaluate(FakeGitHub(fixtures), "o/r", 7, HEAD, None, False)
+    assert "required status 'test' is failure" in refusals
+
+
+@pytest.mark.parametrize("classic", [True, False])
+@pytest.mark.parametrize("source,app,result,passes", [
+    (53, 53, "success", True), (None, 53, "success", False), (-1, 53, "success", False),
+    (53, 53.0, "success", False), (1, True, "success", False),
+    (53, 88, "success", False), (53, 53, "skipped", False), (53, 53, "neutral", False),
+    (53, 53, "failure", False), (53, 53, None, False),
+])
+def test_required_independent_review_is_app_bound(classic, source, app, result, passes):
+    fixtures = routes(pr())
+    name = "Independent review"
+    if classic:
+        fixtures["/repos/o/r/branches/"] = {
+            "contexts": [name], "checks": [{"context": name, "app_id": source}]}
+    else:
+        fixtures["/repos/o/r/rules/branches/"][0]["parameters"]["required_status_checks"].append(
+            {"context": name, "integration_id": source})
+    fixtures[f"/repos/o/r/commits/{HEAD}/status"]["statuses"] = [{"context": name, "state": "success"}]
+    if result:
+        fixtures[f"/repos/o/r/commits/{HEAD}/check-runs"]["check_runs"].append(
+            {"id": 9, "name": name, "status": "completed", "conclusion": result, "app": {"id": app}})
+    _, refusals, _ = am.evaluate(FakeGitHub(fixtures), "o/r", 7, HEAD, None, False)
+    assert (not refusals) == passes
+
+
+@pytest.mark.parametrize("rule,classic,passes", [
+    (53, None, True), (53, -1, True), (None, 53, True), (-1, 53, True),
+    (53, 53, True), (53, 88, False), (None, -1, False), (53, 0, False),
+    (53, -1.0, False), (53, 53.0, False), (1, True, False), (53, "53", False),
+])
+def test_effective_review_source_across_protections(rule, classic, passes):
+    fixtures = routes(pr())
+    name = "Independent review"
+    fixtures["/repos/o/r/rules/branches/"][0]["parameters"]["required_status_checks"].append(
+        {"context": name, "integration_id": rule})
+    fixtures["/repos/o/r/branches/"] = {
+        "contexts": [name], "checks": [{"context": name, "app_id": classic}]}
+    fixtures[f"/repos/o/r/commits/{HEAD}/check-runs"]["check_runs"].append(
+        {"id": 9, "name": name, "status": "completed", "conclusion": "success",
+         "app": {"id": 1 if rule == 1 else 53}})
+    _, refusals, _ = am.evaluate(FakeGitHub(fixtures), "o/r", 7, HEAD, None, False)
+    assert (not refusals) == passes

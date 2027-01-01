@@ -167,6 +167,33 @@ def test_only_pull_request_context_runs_source_classification(workflow):
         assert not pr.get("paths") and not pr.get("paths-ignore")
 
 
+@pytest.mark.parametrize("action,changes,assesses", [
+    ("edited", {}, False),
+    ("edited", {"github.event.changes.body": {"from": "old"}}, False),
+    ("edited", {"github.event.changes.title": {"from": "old"}}, True),
+    ("edited", {"github.event.changes.base": {"ref": {"from": "develop"}}}, True),
+    ("synchronize", {}, True),
+    ("ready_for_review", {}, True),
+    ("converted_to_draft", {}, True),
+])
+def test_description_only_edit_neither_runs_nor_cancels(action, changes, assesses):
+    """A bot rewriting the description must not cancel a running assessment."""
+    spec = _workflow("pr-assessment.yml")
+    context = _context(**{"github.event.action": action, **changes})
+    assert _condition(spec["jobs"]["classify"]["if"], context) is assesses
+
+    concurrency = spec["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+    match = re.fullmatch(
+        r"pr-assessment-\$\{\{ github\.ref \}\}\$\{\{ (.+) && "
+        r"format\('-ignore-\{0\}', github\.run_id\) \|\| '' \}\}",
+        concurrency["group"])
+    assert match, concurrency["group"]
+    # Isolated exactly when skipped: a skipped run never cancels a real one,
+    # and a real run always supersedes the older one.
+    assert _condition(match.group(1), context) is not assesses
+
+
 @pytest.mark.parametrize("workflow", WORKFLOWS)
 def test_models_keep_explicit_draft_and_both_classification_guards(workflow):
     jobs = _workflow(workflow)["jobs"]
