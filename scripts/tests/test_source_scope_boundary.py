@@ -1070,16 +1070,18 @@ class ScopeControlCompatibility(unittest.TestCase):
                 else:
                     held[offset] = descriptor
 
-        lock = self.runner._checkout_validation_lock_windows
         self.assertFalse((self.root / self.runner.STATE / "checkout.lock").exists())
-        with lock(self.root, PositionalMsvcrt):
-            with self.assertRaisesRegex(ValueError, "owns this checkout"):
-                with lock(self.root, PositionalMsvcrt):
-                    self.fail("a second validator entered while the first held the lock")
-        self.assertEqual(held, {})
-        with lock(self.root, PositionalMsvcrt):
-            self.assertEqual(set(held), {0})
-        self.assertEqual(held, {})
+        # Enter through the public lock so its choice of backend is covered too.
+        lock = self.runner.checkout_validation_lock
+        with patch.dict(sys.modules, {"fcntl": None, "msvcrt": PositionalMsvcrt}):
+            with lock(self.root):
+                with self.assertRaisesRegex(ValueError, "owns this checkout"):
+                    with lock(self.root):
+                        self.fail("a second validator entered while the first held the lock")
+            self.assertEqual(held, {})
+            with lock(self.root):
+                self.assertEqual(set(held), {0})
+            self.assertEqual(held, {})
 
     def test_checkout_lock_without_any_backend_refuses_closed(self):
         with patch.dict(sys.modules, {"fcntl": None, "msvcrt": None}):
