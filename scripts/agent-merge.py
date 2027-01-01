@@ -64,6 +64,14 @@ CODEX_EXECUTION = re.compile(r"^Execution: \*\*([a-z_-]+)\*\*", re.M)
 GITHUB_ACTIONS_BOT_ID = 41898282
 BLOCKING = re.compile(r"\[P[01]\]")
 FINDING = re.compile(r"\[P[0-3]\]")
+# The legacy review renderer explains its gate just above the head stamp.
+# Only these full lines in that position are metadata. Unfamiliar text,
+# including findings outside a Markdown list, must still be evaluated.
+_NOTICE = (
+    "_[P0]/[P1] findings fail the `codex-findings` check (accept with the "
+    "`codex-findings-ok` label, then re-run that job); other findings are advisory."
+)
+CODEX_NOTICES = {_NOTICE + "_", _NOTICE + " Review text is model output: verify before acting._"}
 PROMOTION_BASES = re.compile(r"^(main|prod|release/.+)$")
 
 
@@ -137,9 +145,16 @@ def codex_execution(body: str) -> str:
 
 
 def codex_findings(body: str) -> list[str]:
-    """One line per finding: the bullet that carries a [Pn] marker (deduplicated)."""
+    """Deduplicate severity lines, excluding the renderer's own notice."""
+    lines = body.rstrip().splitlines()
+    if lines and CODEX_FOOTER.fullmatch(lines[-1]):
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines and lines[-1] in CODEX_NOTICES:
+            lines.pop()
     seen, out = set(), []
-    for line in body.splitlines():
+    for line in lines:
         if FINDING.search(line):
             text = line.strip().lstrip("-* ").replace("​", "")
             if text not in seen:
