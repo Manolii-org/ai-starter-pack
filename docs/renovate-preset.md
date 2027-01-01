@@ -59,9 +59,10 @@ uses: Manolii-org/ai-starter-pack/.github/workflows/secret-scan-reusable.yml@<40
 Renovate's built-in `github-actions` manager already updates these pins (SHA
 and comment together) — no regex manager is needed. The preset's
 `manolii-ai-starter-pack` rule groups **every** pack dependency (workflow and
-action pins, the `renovate.json` preset pin and `.starter-pack-source`) into
-one PR per release, so a repository never runs a mix of pack versions, and
-never automerges it — digest-only rotations of a pack pin included. It matches
+action pins, version-commented `pack_ref`/`pack_sha` inputs, the
+`renovate.json` preset pin and `.starter-pack-source`) into one PR per release,
+so a repository never runs a mix of pack versions, and never automerges it —
+digest-only rotations of a pack pin included. It matches
 the owner case-insensitively (`Manolii-org` and `manolii-org`).
 
 **Tag namespaces.** The pack also publishes component tags
