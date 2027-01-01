@@ -215,6 +215,35 @@ reviews exactly the `base...head` comparison Codex admitted. A repository whose
 owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
 comparison and would see the paths kept out of model review.
 
+The automation hands off in one more case. When the calling job sets
+`review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`,
+Codex does not review a change whose pull request body or head commit message
+names Codex as its author. Only those two texts are read for this. An
+`X-Authoring-Provider` trailer wins over `X-Originating-Agent`, and the last one of
+the chosen kind wins, so a Codex trailer on an earlier commit alone does not stop
+Codex reviewing. A held change goes to Muse only if the repository's policy
+file (`.github/codex-automation.json`, unless the caller sets `policy_path`)
+lists Muse next:
+
+```json
+"review_providers": ["codex", "muse_code"]
+```
+
+The default order is `["codex"]`, so without this key the change is held until
+another reviewer looks at it.
+
+Muse never reviews a change that it may have written, in either case or when a
+repository's own Codex review hands over. The Muse worker reads the authoring
+trailers in the pull request body and in every commit message. It posts nothing and
+leaves `reviewed` at `false` if one of them names Muse, if an author cannot be
+named, or if that history cannot be read completely (for example, 250 commits or
+more). The hosted automation makes the same check before it hands over a held change. An unrecognized origin such as `X-Originating-Agent: managed-cli` cannot be
+named on its own, but an `X-Authoring-Provider` trailer in the same body or commit
+message names it: with `X-Authoring-Provider: codex`, the change can go to Muse.
+
+A change with no authoring or origin trailer at all is treated as human, so either
+reviewer may review it. The check is only as good as the trailers.
+
 ```yaml
   muse_fallback:
     needs: automation   # the job that calls codex-automation-worker-reusable.yml
@@ -232,9 +261,12 @@ comparison and would see the paths kept out of model review.
       MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
 ```
 
-The Muse job runs only when Codex was out of capacity, so a normal run costs
-no extra runner. The rendered local `codex-automation-worker.yml` carries the
-same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
+The Muse job runs only when Codex was out of capacity or wrote the change, so a
+normal run costs no extra runner. The rendered local `codex-automation-worker.yml` carries the
+same job, opt-in with `MUSE_FALLBACK_ENABLED=true`, but only for lost capacity:
+that workflow does not pass `REVIEW_PROVIDER_FAILOVER_ENABLED` to its worker
+step, so setting the repository variable alone does not turn on the hand-off of
+Codex-written changes there.
 
 ## Outputs, one run per head, and recovery
 

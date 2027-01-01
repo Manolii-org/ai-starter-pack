@@ -588,29 +588,37 @@ def require_content_path_scope(path: Path) -> None:
         raise _source_scope_failure(error) from None
 
 
+def _write_route_stays_inside(requested: Path, owners: list[Path]) -> bool:
+    """Resolve the target and its parent against every owner's resolved tree.
+
+    The parent receives the temporary file and the replaced entry, so a leaf
+    that links back inside does not make an outside parent safe.
+    """
+    routes = [_source_scope_resolved_path(route) for route in (requested, requested.parent)]
+    roots = [_source_scope_resolved_path(owner) for owner in owners]
+    return all(route.is_relative_to(root) for route in routes for root in roots)
+
+
 def require_write_path_scope(path: Path) -> None:
     """Writes stay inside their lexical owner; reads keep the legacy scope.
 
     ``require_content_path_scope`` holds only declared owners, so a symlinked
     parent (for example ``.ai/agent-checks``) could route a receipt or cache
     write outside the repository while no owner is declared there. A write
-    therefore also resolves against the nearest lexical ``.git`` ancestor:
-    the resolved target must stay inside that owner's resolved tree. Paths
-    with no such ancestor keep the previous behaviour, and links that stay
-    inside the owner (ambient aliases, nested checkouts) still pass.
+    therefore also resolves against every lexical ``.git`` ancestor: the
+    resolved target must stay inside each one's resolved tree. The nearest
+    alone is not enough, because a link to another checkout would present
+    that checkout as the owner. Paths with no such ancestor keep the previous
+    behaviour, and links that stay inside the owner and physically nested
+    checkouts still pass.
     """
     require_content_path_scope(path)
     requested = path.absolute()
     try:
-        owner = None
-        for parent in requested.parents:
-            if _source_scope_exists(parent / ".git"):
-                owner = parent
-                break
-        if owner is None:
+        owners = [parent for parent in requested.parents if _source_scope_exists(parent / ".git")]
+        if not owners:
             return
-        if not _source_scope_resolved_path(requested).is_relative_to(
-                _source_scope_resolved_path(owner)):
+        if not _write_route_stays_inside(requested, owners):
             raise SourceScopeError("source-scope write route leaves this owner; writes held")
     except SourceScopeError:
         raise
@@ -1916,6 +1924,8 @@ def _checkout_validation_lock_windows(root: Path, msvcrt) -> Iterator[CheckoutVa
     try:
         if os.fstat(descriptor).st_size == 0:
             os.write(descriptor, b"\0")
+        # locking() starts at the file offset, which the initializing write advanced.
+        os.lseek(descriptor, 0, os.SEEK_SET)
         details = os.fstat(descriptor)
         try:
             msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
@@ -2469,6 +2479,10 @@ def main(argv=None) -> int:
                    "created_at": time.time(), "outcome": "passed", "snapshot": before,
                    "base": plan["base"], "tool_versions": tools, "results": results,
                    "review_paths": plan["review_paths"], "merge_authority": False}
+        # A held cache route must hold before a PASS is published, because the
+        # held exit leaves evidence in place. The failure path removes a cache
+        # entry through the same route, so this applies to every outcome.
+        require_write_path_scope(cache)
         # Compare ready paths after the source scan and after staging the
         # receipt, immediately before replacing the public path.
         if all(r["status"] == "passed" for r in results):

@@ -249,9 +249,9 @@ def _call_api(system_prompt: str, user_message: str, model: str, max_tokens: int
     # ~1k-token chain-of-thought exhausts a specialist's declared 800 and
     # returns stop_reason=max_tokens with an empty text block; every
     # specialist failed that way). Proxied calls therefore get headroom on
-    # top of the declared answer budget. Both lanes get one doubled-budget
-    # retry on starvation signals — an empty first block, or max_tokens
-    # output that fails the caller's parse validator (truncated mid-JSON).
+    # top of the declared answer budget. Both lanes retry an empty or invalid
+    # specialist answer once. Starvation and truncation still double the
+    # budget; cleanly finished malformed output only needs one fresh sample.
     budget = max_tokens + _PROXY_THINKING_HEADROOM if proxied else max_tokens
     if len(system_prompt.encode("utf-8")) + len(user_message.encode("utf-8")) > _MAX_REQUEST_BYTES:
         raise ValueError("complete review input exceeds Messages request size limit")
@@ -312,12 +312,12 @@ def _call_api(system_prompt: str, user_message: str, model: str, max_tokens: int
                 text = block["text"]
                 break
         if text:
-            if (_budget_attempt == 0 and validate is not None
-                    and data.get("stop_reason") == "max_tokens"
-                    and not validate(text)):
-                # Truncated mid-payload (e.g. reasoning + findings JSON cut
-                # at the declared budget): one doubled-budget retry.
-                budget *= 2
+            if _budget_attempt == 0 and validate is not None and not validate(text):
+                # Re-ask once for output that cannot satisfy the caller's
+                # schema. Starvation still needs more room; cleanly finished
+                # malformed output only needs another sample.
+                if data.get("stop_reason") == "max_tokens":
+                    budget *= 2
                 continue
             return text
         if _budget_attempt == 0:

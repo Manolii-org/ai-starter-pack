@@ -30,16 +30,16 @@ executable workflow pins stay exact SHAs. Explicitly opted-in Jev shadow callers
 use the [full patch release-tag exception](.github/workflows/REUSABLE-WORKFLOWS.md#opt-in-jev-shadow-exception)
 for `pack_ref`; the shadow stays off by default.
 
-For ordinary SHA-form inputs, a preset revision containing the `pack_ref`
-manager groups workflow SHA and version-commented `pack_ref` updates in the
-`manolii-ai-starter-pack` PR through
-the consumer's owning gates. The older `#v1.25.1` preset does not include that
-manager: a workflow-pin update alone does not update its `pack_ref`. Until the
-consumer adopts a preset revision containing the manager, the owning adoption
-agent must automatically prepare both pins together in one adoption PR and
-verify that they select the same release commit. This is required adoption
-behaviour, not evidence that every consumer has installed it. Publication alone
-does not qualify or activate any consumer.
+For ordinary SHA-form inputs, a preset revision containing the `pack_ref` manager
+and the `pack_sha` manager groups workflow SHA and version-commented input
+updates in the `manolii-ai-starter-pack` PR through the consumer's owning gates.
+The older `#v1.25.1` preset does not include either input manager: a workflow-pin
+update alone does not update its `pack_ref` or `pack_sha`. Until the consumer
+adopts a preset revision containing the managers, the owning adoption agent must
+automatically prepare both pins together in one adoption PR and verify that they
+select the same release commit. This is required adoption behaviour, not evidence
+that every consumer has installed it. Publication alone does not qualify or
+activate any consumer.
 
 Renovate preset: `extends: ["github>Manolii-org/ai-starter-pack"]` (optionally pin `#v2.4.0`).
 
