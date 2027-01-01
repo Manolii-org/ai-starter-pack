@@ -17,10 +17,10 @@ Dual-write, non-blocking, kill-switch-aware:
 
 Env:
   MESH_ENABLED          "true"/"false" kill-switch (default: proceed if absent)
-  MESH_ENDPOINT         base URL override (default: production mesh endpoint)
+  MESH_ENDPOINT         must match the private account endpoint pin
   MESH_BEARER_AGENT     bearer token for the remote POST (required for remote writes)
   MESH_TELEMETRY_DIR    local JSONL directory override (default: <repo>/.ai/telemetry)
-  MESH_TELEMETRY_REMOTE "1" to enable the remote POST (default: local-only)
+  MESH_TELEMETRY_REMOTE "1" requests remote delivery (also needs the account pin)
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ import datetime
 import json
 import os
 import pathlib
+import stat
 import sys
 import urllib.parse
 import urllib.request
@@ -75,6 +76,33 @@ def _safe_session(session_id: str | None) -> str:
     return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in sid)[:120]
 
 
+def _remote_allowed() -> bool:
+    """Require an independent account opt-in. A checkout can override HOME and env."""
+    if os.environ.get("MESH_TELEMETRY_REMOTE") != "1" or not MESH_ENDPOINT:
+        return False
+    try:
+        import pwd
+
+        uid = os.getuid()
+        home = pathlib.Path(pwd.getpwuid(uid).pw_dir)
+        if not home.is_absolute():
+            return False
+        # Use a direct child of the OS account home. Never follow a project
+        # symlink or block a hook on a pipe, and validate the opened file.
+        path = home / ".manolii-mesh-telemetry"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                return False
+            data = source.read(2049)
+        return len(data) <= 2048 and data.decode("ascii").strip().rstrip("/") == MESH_ENDPOINT
+    except (ImportError, AttributeError, KeyError, OSError, ValueError):
+        # Platforms without independent account discovery stay local-only.
+        return False
+
+
 def _post_remote(payload: dict[str, Any]) -> bool:
     """Best-effort POST of one telemetry event to <MESH_ENDPOINT>/telemetry.
 
@@ -87,7 +115,7 @@ def _post_remote(payload: dict[str, Any]) -> bool:
     try:
         endpoint = urllib.parse.urlsplit(MESH_ENDPOINT)
         local = endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (not endpoint.hostname or endpoint.username is not None or
+        if (not endpoint.hostname or endpoint.username is not None or endpoint.query or endpoint.fragment or
                 (endpoint.scheme != "https" and not (endpoint.scheme == "http" and local))):
             print("[mesh-telemetry] invalid remote endpoint", file=sys.stderr)
             return False
@@ -181,8 +209,8 @@ def emit_event(
         print(f"[mesh-telemetry] local write failed ({type(exc).__name__}: {exc})", file=sys.stderr)
         return None
 
-    do_remote = remote if remote is not None else (os.environ.get("MESH_TELEMETRY_REMOTE", "") == "1")
-    if do_remote:
+    # Callers may suppress delivery but cannot override the account policy.
+    if remote is not False and _remote_allowed():
         _post_remote(event)
     return event
 
