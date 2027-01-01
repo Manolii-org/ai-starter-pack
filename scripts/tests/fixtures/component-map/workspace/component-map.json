@@ -1,0 +1,117 @@
+{
+  "components": {
+    "jobs": {
+      "aliases": [],
+      "application": "workspace",
+      "checks": [
+        "pnpm --filter jobs test"
+      ],
+      "consumes_contracts": [
+        "workspace-schema"
+      ],
+      "depends_on": [
+        "schema"
+      ],
+      "deployment_targets": [],
+      "exports_contracts": [],
+      "inputs": [
+        "apps/jobs/package.json"
+      ],
+      "invalidates": [],
+      "lane": "node",
+      "lifecycle": "active",
+      "owner": "product-team",
+      "paths": [
+        "apps/jobs/**"
+      ],
+      "source": {
+        "path": "apps/jobs",
+        "repository": "example/workspace"
+      },
+      "type": "worker",
+      "working_directory": "."
+    },
+    "schema": {
+      "aliases": [],
+      "application": "workspace",
+      "checks": [
+        "pnpm --filter schema test"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [],
+      "deployment_targets": [],
+      "exports_contracts": [
+        "workspace-schema"
+      ],
+      "inputs": [
+        "packages/schema/package.json"
+      ],
+      "invalidates": [],
+      "lane": "node",
+      "lifecycle": "active",
+      "owner": "platform-team",
+      "paths": [
+        "packages/schema/**"
+      ],
+      "source": {
+        "path": "packages/schema",
+        "repository": "example/workspace"
+      },
+      "type": "contract",
+      "working_directory": "."
+    },
+    "web": {
+      "aliases": [
+        "portal"
+      ],
+      "application": "workspace",
+      "checks": [
+        "pnpm --filter web test",
+        "pnpm --filter web build"
+      ],
+      "consumes_contracts": [
+        "workspace-schema"
+      ],
+      "depends_on": [
+        "schema"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "preview",
+          "kind": "static-site",
+          "required_evidence": [
+            "preview-pass"
+          ],
+          "target": "preview",
+          "verification": [
+            "render-check"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [
+        "apps/web/package.json"
+      ],
+      "invalidates": [],
+      "lane": "node",
+      "lifecycle": "active",
+      "owner": "product-team",
+      "paths": [
+        "apps/web/**"
+      ],
+      "source": {
+        "path": "apps/web",
+        "repository": "example/workspace"
+      },
+      "type": "frontend",
+      "working_directory": "."
+    }
+  },
+  "global_invalidators": [
+    "pnpm-lock.yaml"
+  ],
+  "organisation": "example-org",
+  "repository": "example/workspace",
+  "schema_version": 1,
+  "unknown_paths": "block"
+}

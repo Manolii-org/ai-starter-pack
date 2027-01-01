@@ -1,7 +1,7 @@
 """Every remote `uses:` in the pack's workflows and actions is SHA-pinned.
 
 Tag refs are mutable: a moved upstream tag silently changes the code that runs
-with the caller's secrets and write token. Local `./` and bounded same-commit `$/` workflow paths are exempt;
+with the caller's secrets and write token. Local `./` and bounded same-commit `$/` references are exempt;
 docs code samples are never parsed (this reads YAML structure, not text).
 """
 
@@ -45,7 +45,7 @@ def unpinned(path: Path) -> list[str]:
     bad = []
     for ref in _uses(spec):
         ref = ref.strip()
-        if ref.startswith("./") or _pin_contract.SELF_WORKFLOW_RE.fullmatch(ref):
+        if ref.startswith("./") or _pin_contract.SELF_REFERENCE_RE.fullmatch(ref):
             continue
         if ref.startswith("docker://"):
             if not DOCKER_DIGEST.match(ref):
@@ -66,7 +66,7 @@ def test_every_remote_uses_is_sha_pinned() -> None:
     failures = {p.relative_to(ROOT).as_posix(): bad for p in _files() if (bad := unpinned(p))}
     assert not failures, (
         "pin these to a full 40-hex commit SHA with a `# vX.Y.Z` comment "
-        f"(local ./ and bounded same-commit $/ workflow paths are exempt): {failures}"
+        f"(local ./ and bounded same-commit $/ references are exempt): {failures}"
     )
 
 
@@ -87,6 +87,7 @@ def test_lint_rejects_tags_and_accepts_shas_and_local(tmp_path: Path) -> None:
         "      - uses: actions/checkout@v4\n"
         "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n"
         "      - uses: ./.github/actions/local\n"
+        "      - uses: $/.github/actions/self-action\n"
         "      - uses: docker://alpine:3\n",
         encoding="utf-8",
     )

@@ -1,0 +1,84 @@
+{
+  "components": {
+    "mobile": {
+      "aliases": [
+        "ios-client"
+      ],
+      "application": "mobile-client",
+      "checks": [
+        "xcodebuild test -scheme ExampleMobile -destination 'platform=iOS Simulator,name=iPhone 16'"
+      ],
+      "consumes_contracts": [
+        "mobile-api"
+      ],
+      "depends_on": [
+        "api-contract"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "validation",
+          "kind": "mobile-validation",
+          "required_evidence": [
+            "simulator-pass"
+          ],
+          "target": "simulator-validation",
+          "verification": [
+            "simulator-suite"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [
+        "mobile/ExampleMobile.xcodeproj/project.pbxproj",
+        "mobile/Package.resolved"
+      ],
+      "invalidates": [],
+      "lane": "mobile-validation",
+      "lifecycle": "active",
+      "owner": "client-team",
+      "paths": [
+        "mobile/**"
+      ],
+      "source": {
+        "path": "mobile",
+        "repository": "example/mobile-client"
+      },
+      "type": "mobile",
+      "working_directory": "."
+    },
+    "api-contract": {
+      "aliases": [],
+      "application": "mobile-client",
+      "checks": [
+        "python3 -m pytest contracts"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [],
+      "deployment_targets": [],
+      "exports_contracts": [
+        "mobile-api"
+      ],
+      "inputs": [
+        "contracts/mobile-api.openapi.json"
+      ],
+      "invalidates": [
+        "mobile"
+      ],
+      "lane": "contract",
+      "lifecycle": "active",
+      "owner": "service-team",
+      "paths": [
+        "contracts/**"
+      ],
+      "source": {
+        "path": "contracts",
+        "repository": "example/mobile-client"
+      },
+      "type": "contract",
+      "working_directory": "."
+    }
+  },
+  "organisation": "example-org",
+  "repository": "example/mobile-client",
+  "schema_version": 1
+}

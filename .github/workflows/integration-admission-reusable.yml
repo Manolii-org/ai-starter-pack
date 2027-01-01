@@ -10,6 +10,10 @@ on:
       config_path:
         type: string
         default: config/integration-admission.json
+      component_map_path:
+        type: string
+        default: config/component-map.json
+        description: Optional project-owned component map. When present, validate it and reject a stale generated admission config.
       base_sha:
         type: string
         required: true
@@ -71,7 +75,9 @@ jobs:
           repository: Manolii-org/ai-starter-pack
           ref: ${{ inputs.pack_ref }}
           path: .integration-admission-pack
-          sparse-checkout: scripts/ci/integration_admission.py
+          sparse-checkout: |
+            scripts/ci/integration_admission.py
+            scripts/ci/component_map.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -115,6 +121,61 @@ jobs:
           git diff --name-only -z "$BASE_SHA" "${HEAD_SHA}" |
             python3 -c 'import json,sys,pathlib; pathlib.Path(".integration-admission/changed.json").write_text(json.dumps([p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]))'
 
+      - name: Validate candidate component map and generated config
+        id: component-map
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+          COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          SHADOW: ${{ inputs.shadow }}
+        shell: bash -euo pipefail {0}
+        run: |
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          echo "valid=false" >> "$GITHUB_OUTPUT"
+          if [ ! -f "$COMPONENT_MAP_PATH" ]; then
+            if git cat-file -e "${BASE_SHA}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
+              message="Base ref has a component map at ${COMPONENT_MAP_PATH}, but the candidate removed it; de-adoption cannot be validated automatically."
+              if [ "$SHADOW" = "true" ]; then
+                echo "::warning::${message}"
+                exit 0
+              fi
+              echo "::error::${message}"
+              exit 1
+            fi
+            echo "No component map at ${COMPONENT_MAP_PATH}; hand-written admission config remains supported."
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          set +e
+          python3 .integration-admission-pack/scripts/ci/component_map.py validate \
+            --root . --map "$COMPONENT_MAP_PATH" --generated "$CONFIG_PATH" --check-generated \
+            > .integration-admission/component-map-validation.json
+          status=$?
+          set -e
+          cat .integration-admission/component-map-validation.json
+          if [ "$status" -ne 0 ]; then
+            if [ "$SHADOW" = "true" ]; then
+              echo "::warning::Component map validation failed in shadow mode (status ${status})."
+              exit 0
+            fi
+            echo "::error::Component map validation failed or generated admission config is stale."
+            exit "$status"
+          fi
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+
+      - name: Emit report-only component impact evidence
+        if: ${{ steps.component-map.outputs.valid == 'true' }}
+        # GitHub same-commit self-repository syntax is pinned to the running commit.
+        # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        uses: $/.github/actions/component-impact
+        with:
+          component_map_path: ${{ inputs.component_map_path }}
+          config_path: ${{ inputs.config_path }}
+          changed_files_json: .integration-admission/changed.json
+          output_json: .integration-admission/component-impact.json
+          output_markdown: .integration-admission/component-impact.md
+          component_map_script: .integration-admission-pack/scripts/ci/component_map.py
+
       - name: Plan admission
         id: plan
         env:
@@ -146,6 +207,17 @@ jobs:
         with:
           name: integration-admission-plan-${{ inputs.head_sha }}
           path: .integration-admission/plan.json
+          retention-days: 7
+
+      - name: Upload component impact evidence
+        if: ${{ steps.component-map.outputs.valid == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: component-impact-${{ inputs.head_sha }}
+          path: |
+            .integration-admission/component-impact.json
+            .integration-admission/component-impact.md
+            .integration-admission/component-map-validation.json
           retention-days: 7
 
   execute:

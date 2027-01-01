@@ -353,13 +353,24 @@ def test_documented_callers_pin_pack_ref_to_the_uses_sha():
 
 @pytest.mark.parametrize('ref,ok',[
     ('$/.github/workflows/internal.yml',True),('$/.github/workflows/inner.yaml',True),
+    ('$/.github/actions/component-impact',True),('$/actions/build',True),
     ('$/.github/workflows/../other.yml',False),('$/.github/workflows/inner.yml@main',False),
-    ('$/other/workflow.yml',False),('$/action',False),('$/.github/workflows/nested/inner.yml',False)])
-def test_same_commit_workflow_pin_spelling_is_bounded(ref,ok):
+    ('$/other/../workflow.yml',False),('$/action/',False),('$//action',False),('$',False),('$/',False)])
+def test_same_commit_reference_spelling_is_bounded(ref,ok):
     assert (pins.classify(ref,[]) is None) is ok
 
 
-def test_actionlint_view_changes_only_actual_job_uses_and_keeps_source_positions():
+def test_self_repository_action_reference_is_followed_to_its_action_file(tmp_path):
+    action_dir = tmp_path/'.github/actions/component-impact'
+    action_dir.mkdir(parents=True)
+    action = action_dir/'action.yml'
+    action.write_text('name: fixture\nruns:\n  using: composite\n  steps: []\n')
+    workflow = tmp_path/'caller.yml'
+    workflow.write_text('jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: $/.github/actions/component-impact\n')
+    assert pins.local_action_files(workflow,tmp_path)==[action]
+
+
+def test_actionlint_view_changes_only_actual_uses_and_keeps_source_positions():
     source='''name: example
 on: workflow_call
 jobs:
@@ -370,14 +381,17 @@ jobs:
   b:
     runs-on: ubuntu-latest
     steps:
+      - uses: $/.github/actions/component-impact
       - run: echo '$/.github/workflows/script.yml'
 '''
     view=pins.actionlint_view(source)
-    assert view==source.replace('uses: "$/.github/workflows/inner.yml"','uses: "./.github/workflows/inner.yml"')
+    expected=source.replace('uses: "$/.github/workflows/inner.yml"','uses: "./.github/workflows/inner.yml"')
+    expected=expected.replace('uses: $/.github/actions/component-impact','uses: ./.github/actions/component-impact')
+    assert view==expected
     assert len(view)==len(source) and view.count('\n')==source.count('\n')
 
 
-@pytest.mark.parametrize('ref',['$/.github/workflows/../other.yml','$/other/workflow.yml','$/.github/workflows/inner.yml@main'])
+@pytest.mark.parametrize('ref',['$/.github/workflows/../other.yml','$//action','$/.github/workflows/inner.yml@main','$/'])
 def test_invalid_self_calls_are_not_hidden_from_actionlint(ref):
     source='jobs:\n  a:\n    uses: '+ref+'\n'
     assert pins.actionlint_view(source)==source
