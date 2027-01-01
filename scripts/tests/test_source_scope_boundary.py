@@ -1017,6 +1017,23 @@ class ScopeControlCompatibility(unittest.TestCase):
             self.runner.write_json(receipt, {"outcome": "passed"})
         self.assertEqual(target.read_text(), "keep me\n")
 
+    def test_write_json_held_when_a_linked_directory_is_another_checkout(self):
+        other = self.other_root()
+        self.init_source(other)
+        for relative in ("linked", "environments/nested"):
+            with self.subTest(relative=relative):
+                link = self.root / self.runner.STATE / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(other, target_is_directory=True)
+                with self.assertRaises(self.runner.SourceScopeError):
+                    self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
+                self.assertFalse((other / "receipt.json").exists())
+
+    def test_write_json_passes_in_a_nested_checkout(self):
+        nested = self.root / "nested"
+        self.init_source(nested)
+        self.assertTrue(self.runner.write_json(nested / self.runner.STATE / "receipt.json", {"outcome": "passed"}))
+
     def test_write_json_passes_through_alias_inside_owner(self):
         target = self.root / "state-inside"
         target.mkdir()

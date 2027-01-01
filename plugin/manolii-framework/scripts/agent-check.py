@@ -594,23 +594,21 @@ def require_write_path_scope(path: Path) -> None:
     ``require_content_path_scope`` holds only declared owners, so a symlinked
     parent (for example ``.ai/agent-checks``) could route a receipt or cache
     write outside the repository while no owner is declared there. A write
-    therefore also resolves against the nearest lexical ``.git`` ancestor:
-    the resolved target must stay inside that owner's resolved tree. Paths
-    with no such ancestor keep the previous behaviour, and links that stay
-    inside the owner (ambient aliases, nested checkouts) still pass.
+    therefore also resolves against every lexical ``.git`` ancestor: the
+    resolved target must stay inside each one's resolved tree. The nearest
+    alone is not enough, because a link to another checkout would present
+    that checkout as the owner. Paths with no such ancestor keep the previous
+    behaviour, and links that stay inside the owner and physically nested
+    checkouts still pass.
     """
     require_content_path_scope(path)
     requested = path.absolute()
     try:
-        owner = None
-        for parent in requested.parents:
-            if _source_scope_exists(parent / ".git"):
-                owner = parent
-                break
-        if owner is None:
+        owners = [parent for parent in requested.parents if _source_scope_exists(parent / ".git")]
+        if not owners:
             return
-        if not _source_scope_resolved_path(requested).is_relative_to(
-                _source_scope_resolved_path(owner)):
+        target = _source_scope_resolved_path(requested)
+        if not all(target.is_relative_to(_source_scope_resolved_path(owner)) for owner in owners):
             raise SourceScopeError("source-scope write route leaves this owner; writes held")
     except SourceScopeError:
         raise
