@@ -1864,6 +1864,8 @@ def _checkout_validation_lock_windows(root: Path, msvcrt) -> Iterator[CheckoutVa
     try:
         if os.fstat(descriptor).st_size == 0:
             os.write(descriptor, b"\0")
+        # locking() starts at the file offset, which the initializing write advanced.
+        os.lseek(descriptor, 0, os.SEEK_SET)
         details = os.fstat(descriptor)
         try:
             msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)

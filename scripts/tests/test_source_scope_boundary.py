@@ -1050,6 +1050,37 @@ class ScopeControlCompatibility(unittest.TestCase):
                 pass
         self.assertIn("checkout validation lock path is unsafe", str(unsafe.exception))
 
+    def test_windows_first_holder_and_later_opener_contend_for_the_same_byte(self):
+        held = {}
+
+        class PositionalMsvcrt:
+            """Like the real API, locks the byte at the descriptor's offset."""
+
+            LK_NBLCK, LK_UNLCK = 2, 0
+
+            @classmethod
+            def locking(cls, descriptor, mode, _length):
+                offset = os.lseek(descriptor, 0, os.SEEK_CUR)
+                if mode == cls.LK_UNLCK:
+                    if held.get(offset) != descriptor:
+                        raise OSError("byte not locked by this descriptor")
+                    del held[offset]
+                elif offset in held:
+                    raise OSError("byte already locked")
+                else:
+                    held[offset] = descriptor
+
+        lock = self.runner._checkout_validation_lock_windows
+        self.assertFalse((self.root / self.runner.STATE / "checkout.lock").exists())
+        with lock(self.root, PositionalMsvcrt):
+            with self.assertRaisesRegex(ValueError, "owns this checkout"):
+                with lock(self.root, PositionalMsvcrt):
+                    self.fail("a second validator entered while the first held the lock")
+        self.assertEqual(held, {})
+        with lock(self.root, PositionalMsvcrt):
+            self.assertEqual(set(held), {0})
+        self.assertEqual(held, {})
+
     def test_checkout_lock_without_any_backend_refuses_closed(self):
         with patch.dict(sys.modules, {"fcntl": None, "msvcrt": None}):
             with self.assertRaises(ValueError) as raised:
