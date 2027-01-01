@@ -1029,6 +1029,34 @@ class ScopeControlCompatibility(unittest.TestCase):
                     self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
                 self.assertFalse((other / "receipt.json").exists())
 
+    def test_write_json_held_when_an_outside_parent_links_its_leaf_back_inside(self):
+        outside = self.other_root()
+        kept = self.root / self.runner.STATE / "kept.json"
+        kept.write_text("keep me\n")
+        (outside / "receipt.json").symlink_to(kept)
+        link = self.root / self.runner.STATE / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(self.runner.SourceScopeError):
+            self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
+        self.assertTrue((outside / "receipt.json").is_symlink())
+        self.assertEqual(kept.read_text(), "keep me\n")
+
+    def test_held_cache_route_leaves_no_passing_receipt(self):
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c", "pass"]]
+        (self.root / "config/agent-checks.json").write_text(json.dumps(self.config))
+        (self.root / "src/value.py").write_text("value = 2\n")
+        state, outside = self.root / self.runner.STATE, self.other_root()
+        arguments = ["--repo-root", str(self.root)]
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(self.runner.main(arguments), 0)
+        self.assertTrue(list((state / "cache").iterdir()), "fixture must be cacheable")
+        (state / "cache").rename(state / "cache-original")
+        (state / "cache").symlink_to(outside, target_is_directory=True)
+        with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(self.runner.main(arguments), self.runner.SOURCE_SCOPE_EXIT)
+        self.assertFalse((state / "receipt.json").exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_write_json_passes_in_a_nested_checkout(self):
         nested = self.root / "nested"
         self.init_source(nested)
