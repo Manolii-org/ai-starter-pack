@@ -281,3 +281,14 @@ def test_bootstrap_uses_verified_object_not_worktree_or_pythonpath(checkpoint, s
     assert checkpoint.read_bytes() == before
     assert store(checkpoint).is_file()
     assert not list((root / '.git').glob('pr-watch-observer.*'))
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_clean_round_attempts_protected_merge_without_retiring_owner(source):
+    command = source.read_text()
+    step = command.split('**3b.', 1)[1].split('**3c.', 1)[0]
+    assert 'Exit condition' not in step
+    for phrase in ('independent current-head review', 'Merge-When-Safe',
+                   'merge helper', 'reviewed full SHA', 'Never race an armed request',
+                   'GitHub-confirmed merge or closure', 'Never self-approve'):
+        assert phrase in step

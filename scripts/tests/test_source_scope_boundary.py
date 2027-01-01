@@ -1017,6 +1017,51 @@ class ScopeControlCompatibility(unittest.TestCase):
             self.runner.write_json(receipt, {"outcome": "passed"})
         self.assertEqual(target.read_text(), "keep me\n")
 
+    def test_write_json_held_when_a_linked_directory_is_another_checkout(self):
+        other = self.other_root()
+        self.init_source(other)
+        for relative in ("linked", "environments/nested"):
+            with self.subTest(relative=relative):
+                link = self.root / self.runner.STATE / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(other, target_is_directory=True)
+                with self.assertRaises(self.runner.SourceScopeError):
+                    self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
+                self.assertFalse((other / "receipt.json").exists())
+
+    def test_write_json_held_when_an_outside_parent_links_its_leaf_back_inside(self):
+        outside = self.other_root()
+        kept = self.root / self.runner.STATE / "kept.json"
+        kept.write_text("keep me\n")
+        (outside / "receipt.json").symlink_to(kept)
+        link = self.root / self.runner.STATE / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(self.runner.SourceScopeError):
+            self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
+        self.assertTrue((outside / "receipt.json").is_symlink())
+        self.assertEqual(kept.read_text(), "keep me\n")
+
+    def test_held_cache_route_leaves_no_passing_receipt(self):
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c", "pass"]]
+        (self.root / "config/agent-checks.json").write_text(json.dumps(self.config))
+        (self.root / "src/value.py").write_text("value = 2\n")
+        state, outside = self.root / self.runner.STATE, self.other_root()
+        arguments = ["--repo-root", str(self.root)]
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(self.runner.main(arguments), 0)
+        self.assertTrue(list((state / "cache").iterdir()), "fixture must be cacheable")
+        (state / "cache").rename(state / "cache-original")
+        (state / "cache").symlink_to(outside, target_is_directory=True)
+        with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(self.runner.main(arguments), self.runner.SOURCE_SCOPE_EXIT)
+        self.assertFalse((state / "receipt.json").exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_write_json_passes_in_a_nested_checkout(self):
+        nested = self.root / "nested"
+        self.init_source(nested)
+        self.assertTrue(self.runner.write_json(nested / self.runner.STATE / "receipt.json", {"outcome": "passed"}))
+
     def test_write_json_passes_through_alias_inside_owner(self):
         target = self.root / "state-inside"
         target.mkdir()
@@ -1049,6 +1094,53 @@ class ScopeControlCompatibility(unittest.TestCase):
             with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()):
                 pass
         self.assertIn("checkout validation lock path is unsafe", str(unsafe.exception))
+
+    def test_windows_lock_replacement_keeps_the_receipt(self):
+        receipt = self.root / self.runner.STATE / "receipt.json"
+        receipt.write_text('{"outcome":"passed"}')
+        lock_path = self.root / self.runner.STATE / "checkout.lock"
+        with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()) as checkout:
+            # Renaming keeps the first inode in use, so the new file cannot reuse it.
+            lock_path.rename(lock_path.with_name("checkout.lock.original"))
+            lock_path.write_bytes(b"\0")
+            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+                checkout.require_owner()
+            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+                checkout.revoke_receipt()
+        self.assertTrue(receipt.exists())
+
+    def test_windows_first_holder_and_later_opener_contend_for_the_same_byte(self):
+        held = {}
+
+        class PositionalMsvcrt:
+            """Like the real API, locks the byte at the descriptor's offset."""
+
+            LK_NBLCK, LK_UNLCK = 2, 0
+
+            @classmethod
+            def locking(cls, descriptor, mode, _length):
+                offset = os.lseek(descriptor, 0, os.SEEK_CUR)
+                if mode == cls.LK_UNLCK:
+                    if held.get(offset) != descriptor:
+                        raise OSError("byte not locked by this descriptor")
+                    del held[offset]
+                elif offset in held:
+                    raise OSError("byte already locked")
+                else:
+                    held[offset] = descriptor
+
+        self.assertFalse((self.root / self.runner.STATE / "checkout.lock").exists())
+        # Enter through the public lock so its choice of backend is covered too.
+        lock = self.runner.checkout_validation_lock
+        with patch.dict(sys.modules, {"fcntl": None, "msvcrt": PositionalMsvcrt}):
+            with lock(self.root):
+                with self.assertRaisesRegex(ValueError, "owns this checkout"):
+                    with lock(self.root):
+                        self.fail("a second validator entered while the first held the lock")
+            self.assertEqual(held, {})
+            with lock(self.root):
+                self.assertEqual(set(held), {0})
+            self.assertEqual(held, {})
 
     def test_checkout_lock_without_any_backend_refuses_closed(self):
         with patch.dict(sys.modules, {"fcntl": None, "msvcrt": None}):

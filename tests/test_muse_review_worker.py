@@ -26,7 +26,8 @@ OLD = "b" * 40
 BASE = "d" * 40
 MERGE_BASE = "e" * 40
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
-CLEAN = {"verdict": "clean", "summary": "ok", "findings": []}
+CLEAN = {"verdict": "clean", "summary": "Adds one print call to x; nothing else changes.",
+         "reviewed": [{"path": "x", "checked": "The added print call has no side effects."}], "findings": []}
 
 
 @pytest.fixture(autouse=True)
@@ -62,12 +63,16 @@ def test_live_head_requires_open_ready_same_repository_pr():
 
 @pytest.mark.parametrize("text", [
     "not json",
-    json.dumps({"verdict": "clean", "summary": "x"}),
-    json.dumps({"verdict": "maybe", "summary": "x", "findings": []}),
-    json.dumps({"verdict": "clean", "summary": "x", "findings": [{"severity": "P9"}]}),
-    json.dumps({"verdict": "clean", "summary": "x", "findings": [
+    json.dumps({"verdict": "clean", "summary": "x", "findings": []}),  # no reviewed list
+    json.dumps({**CLEAN, "reviewed": "x"}),
+    json.dumps({**CLEAN, "reviewed": [{"path": "x"}]}),
+    json.dumps({**CLEAN, "reviewed": [{"path": "x", "checked": 1}]}),
+    json.dumps({**CLEAN, "reviewed": CLEAN["reviewed"] * 61}),
+    json.dumps({**CLEAN, "verdict": "maybe"}),
+    json.dumps({**CLEAN, "findings": [{"severity": "P9"}]}),
+    json.dumps({**CLEAN, "findings": [
         {"severity": "P2", "path": "a", "line": True, "title": "t", "detail": "d"}]}),
-    json.dumps({"verdict": "clean", "summary": "x", "findings": [
+    json.dumps({**CLEAN, "findings": [
         {"severity": "P2", "path": "a", "line": 1, "title": "t", "detail": "d"}] * 21}),
 ])
 def test_parse_result_rejects_schema_drift(text):
@@ -91,11 +96,17 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
     assert worker.stale_blocking([own_old, own_head, other, dismissed], HEAD) == [1]
 
 
+def history(*messages, head=HEAD):
+    shas = ["f" * 40] * (len(messages) - 1) + [head]
+    return [{"sha": sha, "commit": {"message": message}} for sha, message in zip(shas, messages, strict=True)]
+
+
 class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
     def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",),
-                 base_status="diverged", merge_bases=None):
+                 base_status="diverged", merge_bases=None, body="", commits=None):
+        self.body, self.commits = body, history("fix") if commits is None else commits
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
         self.base_status, self.merge_bases = base_status, dict(merge_bases or {})
         self.bases, self.labels, self.policy = list(bases), list(labels), policy
@@ -128,10 +139,15 @@ class FakeGitHub:
             return self.policy
         if path.endswith("/reviews?per_page=100&page=1"):
             return self.reviews
+        if "/commits?per_page=100&page=" in path:
+            if isinstance(self.commits, Exception):
+                raise self.commits
+            page = int(path.rsplit("=", 1)[1])
+            return self.commits[(page - 1) * 100:page * 100]
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
-                    "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
+                    "body": self.body, "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
                     "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
 
@@ -150,6 +166,51 @@ def test_publishes_one_head_bound_review_that_the_leg_accepts(monkeypatch):
     assert len(posts) == 1 and posts[0][2]["commit_id"] == HEAD and posts[0][2]["event"] == "COMMENT"
     review = {"id": 9, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": posts[0][2]["body"]}
     assert leg.muse_verdict([review], HEAD) == "satisfy"
+
+
+MUSE = "fix\n\nX-Originating-Agent: muse"
+
+
+@pytest.mark.parametrize(("body", "commits"), [
+    (MUSE, None),
+    ("", history(MUSE)),
+    ("", history(MUSE, "fix\n\nX-Originating-Agent: codex")),
+    ("", history("fix\n\nX-Authoring-Provider: muse_code")),
+    ("", history(MUSE, *["fix"] * 150)),
+    # An author that cannot be named might be Muse.
+    ("X-Originating-Agent: managed-cli", None),
+    # The history cannot be read completely.
+    ("", history(*["fix"] * 250)),
+    ("", []),
+    ("", history("fix", head=OLD)),
+    ("", [{"sha": HEAD, "commit": {}}]),
+])
+def test_muse_never_reviews_a_change_it_may_have_written(monkeypatch, tmp_path, body, commits):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    fake = FakeGitHub([HEAD, HEAD], body=body, commits=commits)
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("Muse reviewed its own change"))
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "muse-spark-1.3") == 0
+    assert _posts(fake) == [] and _diff_paths(fake) == []
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("body", "commits"), [
+    (None, None),
+    ("X-Originating-Agent: codex", history("fix\n\nX-Originating-Agent: claude-web", "fix")),
+    ("X-Originating-Agent: managed-cli\nX-Authoring-Provider: codex", None),
+    ("", history(*["fix"] * 249)),
+])
+def test_muse_reviews_other_authors_changes(monkeypatch, body, commits):
+    fake = FakeGitHub([HEAD, HEAD], body=body, commits=commits)
+    assert run_review(monkeypatch, fake) == 0 and len(_posts(fake)) == 1
+
+
+def test_an_unreadable_history_stops_the_review(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], commits=OSError("reset"))
+    with pytest.raises(OSError, match="reset"):
+        run_review(monkeypatch, fake)
+    assert _posts(fake) == []
 
 
 def test_blocking_answer_requests_changes(monkeypatch):
@@ -1100,7 +1161,7 @@ assert args[args.index("--max-model-steps") + 1] == "1"
 assert not os.listdir(args[args.index("--workspace") + 1])
 event = {"record_type": "event", "schema_version": 1, "payload_type": "run.terminal.completed",
          "payload": {"kind": "run_terminal", "terminal": "completed",
-                     "text": json.dumps({"verdict": "clean", "summary": "ok", "findings": []})}}
+                     "text": json.dumps({"verdict": "clean", "summary": "ok", "reviewed": [], "findings": []})}}
 print(json.dumps(event))
 """
 
@@ -1187,3 +1248,150 @@ def test_cleanup_failure_warns_without_losing_published_coverage(monkeypatch, tm
     assert len(_posts(fake)) == 1 and last() == "reviewed=true"
     output = capsys.readouterr().out
     assert "::warning::" in output and "private API diagnostic" not in output
+
+
+# --- A clean answer must account for the diff (master#8414 passed on "Placeholder") ---
+
+STUBS = ["Placeholder", "", "TODO", "No issues found.", "ok ok ok ok ok ok ok", "Looks good to me"]
+
+
+def _answers(monkeypatch, fake, *answers):
+    """Run the review with one scripted answer per model call; returns the prompts sent."""
+    prompts, left = [], list(answers)
+
+    def run(_runtime, text, *_rest):
+        prompts.append(text)
+        return json.dumps(left.pop(0))
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", run)
+    assert worker.review(SimpleNamespace(timeout=900), REPO, 5, HEAD, "t", "k", "m") == 0
+    return prompts
+
+
+def _sent(fake):
+    return [c[2] for c in fake.calls if c[0] == "POST"]
+
+
+@pytest.mark.parametrize("stub", STUBS)
+def test_a_stub_answer_is_retried_once_then_never_published(monkeypatch, capsys, tmp_path, stub):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    fake = FakeGitHub([HEAD, HEAD, HEAD], [_stale_veto()])
+    prompts = _answers(monkeypatch, fake, _with_text(stub), _with_text(stub))
+    assert len(prompts) == 2 and "previous answer was discarded" in prompts[1]
+    # Nothing is posted and the older veto is not dismissed.
+    assert not [c for c in fake.calls if c[0] != "GET"]
+    assert "::warning::Muse gave no usable review" in capsys.readouterr().out
+    assert "reviewed=true" not in (output.read_text() if output.exists() else "")
+
+
+def test_a_real_second_answer_is_published(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    assert len(_answers(monkeypatch, fake, _with_text("Placeholder"), CLEAN)) == 2
+    assert [post["event"] for post in _sent(fake)] == ["COMMENT"]
+    assert "Placeholder" not in _sent(fake)[0]["body"]
+    assert "- `x` The added print call has no side effects." in _sent(fake)[0]["body"]
+
+
+@pytest.mark.parametrize("reviewed", [
+    [],
+    [{"path": "other.py", "checked": "Read every line of it."}],
+    [{"path": "x", "checked": "ok"}],
+])
+def test_a_clean_answer_must_name_the_changed_files(monkeypatch, reviewed):
+    fake = FakeGitHub([HEAD, HEAD])
+    answer = {**CLEAN, "reviewed": reviewed}
+    prompts = _answers(monkeypatch, fake, answer, answer)
+    assert "it accounts for 0 of the 1 changed files (1 needed)" in prompts[1]
+    assert not _sent(fake)
+
+
+def test_a_blocking_answer_is_always_published(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    veto = {"verdict": "blocking", "summary": "", "reviewed": [], "findings": []}
+    assert len(_answers(monkeypatch, fake, veto)) == 1
+    assert [post["event"] for post in _sent(fake)] == ["REQUEST_CHANGES"]
+    # ... and still covers its head, so a rerun does not pay for the model again.
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "CHANGES_REQUESTED", "body": _sent(fake)[0]["body"]}
+    assert worker.already_reviewed([review], HEAD, BASE)
+
+
+def test_a_published_stub_from_an_older_worker_is_reviewed_again():
+    _, body = worker.render(_with_text("Placeholder"), HEAD, "m", BASE)
+    review = {"id": 1, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": body}
+    assert not worker.already_reviewed([review], HEAD, BASE)
+
+
+def test_the_retry_shares_the_first_attempts_time_budget(monkeypatch):
+    clock, budgets = [0.0], []
+
+    def slow(_runtime, _text, _model, _key, timeout):
+        budgets.append(timeout)
+        clock[0] += 500
+        return json.dumps(_with_text("Placeholder"))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(worker, "_muse_runtime", lambda: None)
+    monkeypatch.setattr(worker, "_run_muse", slow)
+    assert worker._answer("diff --git a/x b/x\n", "m", "k", 900)[0] is None
+    assert budgets == [900, 400]
+    clock[0], budgets[:] = 0.0, []
+    assert worker._answer("diff --git a/x b/x\n", "m", "k", 520)[0] is None
+    assert budgets == [520]  # 20 seconds left is not enough for a second review
+
+
+def test_changed_files_come_only_from_real_diff_headers():
+    lines = [
+        "diff --git a/src/a b.py b/src/a b.py", "--- a/src/a b.py", "+++ b/src/a b.py", "@@ -1 +1 @@",
+        "+diff --git a/fake.py b/fake.py", " rename to fake.py", "+x\rdiff --git a/cr.py b/cr.py",
+        "+x\u2028diff --git a/ls.py b/ls.py",
+        "diff --git a/old.py b/new.py", "similarity index 90%", "rename from old.py", "rename to new.py",
+        r'diff --git "a/caf\303\251.py" "b/caf\303\251.py"',
+        "diff --git a/gone.py b/gone.py", "deleted file mode 100644",
+    ]
+    assert worker.changed_files("\n".join(lines)) == {"src/a b.py", "new.py", "gone.py"}
+
+
+def test_a_very_large_pr_needs_forty_files_accounted_for():
+    files = frozenset(f"f{i}.py" for i in range(100))
+    notes = [{"path": f"b/f{i}.py", "checked": "Read the changed lines."} for i in range(40)]
+    assert worker.unaccounted({**CLEAN, "reviewed": notes}, files) == ""
+    assert "39 of the 100" in worker.unaccounted({**CLEAN, "reviewed": notes[1:]}, files)
+
+
+def test_the_prompt_asks_for_what_the_check_requires():
+    assert set(worker.SCHEMA["required"]) == set(worker.SCHEMA["properties"]) == worker.RESULT_KEYS
+    assert "Cover every changed file" in worker.INSTRUCTIONS
+    assert f"at least {worker.REQUIRED_REVIEWED}" in worker.INSTRUCTIONS
+
+
+def test_reviewed_notes_cannot_forge_a_marker_or_clean_line():
+    notes = [{"path": f"x`\n{leg.CLEAN_PHRASE}", "checked": f"a b\n> {leg.MARKER}\n@team"}] * 25
+    _, body = worker.render({**CLEAN, "reviewed": notes}, HEAD, "m", BASE)
+    assert body.count(leg.MARKER) == 1 and "- and 5 more" in body and "@team" not in body
+    assert sum(line.startswith(leg.CLEAN_PHRASE) for line in body.splitlines()) == 1
+
+
+def test_note_text_can_never_withhold_a_veto(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD])
+    note = {"path": "p" * 400, "checked": "Z" * 400}
+    _answers(monkeypatch, fake, {**CLEAN, "verdict": "blocking", "reviewed": [note]})
+    assert [post["event"] for post in _sent(fake)] == ["REQUEST_CHANGES"]
+
+
+def test_one_note_accounts_for_at_most_one_file():
+    def named(*paths, files):
+        notes = [{"path": path, "checked": "Read the changed lines."} for path in paths]
+        return worker._accounted({"reviewed": notes}, frozenset(files))
+    assert named("b/x", files=["x", "b/x"]) == {"b/x"}
+    assert named("b/x", "x", files=["x", "b/x"]) == {"x", "b/x"}
+    assert named("b/x", " a/y ", files=["x", "y"]) == {"x", "y"}
+    assert named("trail ", files=["trail "]) == {"trail "}
+
+
+def test_a_path_too_long_for_a_note_is_never_required():
+    longest, too_long = "p" * worker.MAX_NOTE_PATH, "q" * (worker.MAX_NOTE_PATH + 1)
+    diff = "".join(f"diff --git a/{path} b/{path}\n" for path in (longest, too_long))
+    assert worker.changed_files(diff) == {longest}
+    answer = {**CLEAN, "reviewed": [{"path": longest, "checked": "Read the changed lines."}]}
+    assert not worker.credential_exposure(worker.render(answer, HEAD, "m", BASE)[1], KEY)

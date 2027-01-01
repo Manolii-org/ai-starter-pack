@@ -82,6 +82,19 @@ Codex review.
    PR code is never checked out or executed.
 8. The verdict is decided in code: any P0/P1 finding, or a `blocking` answer,
    blocks.
+
+   A clean answer must also show its work, or it is not a review. Its summary
+   must describe the change (a stub such as "Placeholder" does not), and its
+   `reviewed` list must name every changed file with a note on what was checked
+   (at least 40 of them in a larger diff). A path that `git` quotes inside its
+   header — one with control or non-ASCII characters — or one longer than 250
+   characters is never required: it cannot be named in a note, and a smaller
+   diff of only such paths is treated as already complete. Otherwise Muse is
+   asked once more, inside the same time limit and only when at least 60
+   seconds of that limit remain. If the second answer falls short too, nothing
+   is posted, the run warns, and the head has no Muse coverage. A blocking
+   answer is always published. This check rejects empty and incomplete answers;
+   it cannot prove that a note is true.
 9. Before publishing, the fallback re-checks the live PR the same way: head,
    hold labels, allowed base branch and admitted base. Any change publishes nothing.
 10. It posts one review on that commit:
@@ -202,6 +215,35 @@ reviews exactly the `base...head` comparison Codex admitted. A repository whose
 owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
 comparison and would see the paths kept out of model review.
 
+The automation hands off in one more case. When the calling job sets
+`review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`,
+Codex does not review a change whose pull request body or head commit message
+names Codex as its author. Only those two texts are read for this. An
+`X-Authoring-Provider` trailer wins over `X-Originating-Agent`, and the last one of
+the chosen kind wins, so a Codex trailer on an earlier commit alone does not stop
+Codex reviewing. A held change goes to Muse only if the repository's policy
+file (`.github/codex-automation.json`, unless the caller sets `policy_path`)
+lists Muse next:
+
+```json
+"review_providers": ["codex", "muse_code"]
+```
+
+The default order is `["codex"]`, so without this key the change is held until
+another reviewer looks at it.
+
+Muse never reviews a change that it may have written, in either case or when a
+repository's own Codex review hands over. The Muse worker reads the authoring
+trailers in the pull request body and in every commit message. It posts nothing and
+leaves `reviewed` at `false` if one of them names Muse, if an author cannot be
+named, or if that history cannot be read completely (for example, 250 commits or
+more). The hosted automation makes the same check before it hands over a held change. An unrecognized origin such as `X-Originating-Agent: managed-cli` cannot be
+named on its own, but an `X-Authoring-Provider` trailer in the same body or commit
+message names it: with `X-Authoring-Provider: codex`, the change can go to Muse.
+
+A change with no authoring or origin trailer at all is treated as human, so either
+reviewer may review it. The check is only as good as the trailers.
+
 ```yaml
   muse_fallback:
     needs: automation   # the job that calls codex-automation-worker-reusable.yml
@@ -219,9 +261,12 @@ comparison and would see the paths kept out of model review.
       MUSE_CODE_SUBSCRIPTION_KEY: ${{ secrets.MUSE_CODE_SUBSCRIPTION_KEY }}
 ```
 
-The Muse job runs only when Codex was out of capacity, so a normal run costs
-no extra runner. The rendered local `codex-automation-worker.yml` carries the
-same job, opt-in with `MUSE_FALLBACK_ENABLED=true`.
+The Muse job runs only when Codex was out of capacity or wrote the change, so a
+normal run costs no extra runner. The rendered local `codex-automation-worker.yml` carries the
+same job, opt-in with `MUSE_FALLBACK_ENABLED=true`, but only for lost capacity:
+that workflow does not pass `REVIEW_PROVIDER_FAILOVER_ENABLED` to its worker
+step, so setting the repository variable alone does not turn on the hand-off of
+Codex-written changes there.
 
 ## Outputs, one run per head, and recovery
 
@@ -286,7 +331,10 @@ The leg trusts a review only when all of these hold:
   - `<!-- muse-pr-review:v1 -->`;
   - exactly one typed publication line naming the same head;
   - for a clean verdict, the exact line
-    `Muse Code found no blocking issues on this commit.`
+    `Muse Code found no blocking issues on this commit.`;
+  - for a clean verdict with no findings, a summary of at least five different
+    words. A stub is no evidence, including one an older worker published, so
+    a rerun of the fallback reviews that head again.
 
 The publisher renders every line of model text on a single flattened line, with:
 
