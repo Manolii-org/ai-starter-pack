@@ -8,11 +8,11 @@ specialist lane silently produced zero coverage.
 _call_api must therefore add headroom on top of the declared answer budget
 for proxied calls and retry once at a doubled budget when the response comes
 back starved (no text block + stop_reason=max_tokens). Anthropic-direct
-calls keep the declared budget verbatim but retry an empty response once —
-transient empty output is cheaper to re-ask than to let collapse a
-specialist into an api_error skip marker (observed 2026-10-09: an
-end_turn empty text block on the direct lane silently skipped
-docs-fact-check).
+calls keep the declared budget verbatim but retry an empty or malformed
+response once — transient invalid output is cheaper to re-ask than to let
+collapse a specialist into an api_error skip marker (observed 2026-10-09: an
+end_turn empty text block, and 2026-12-24: an end_turn prose-only
+docs-fact-check response, silently skipped coverage).
 """
 from __future__ import annotations
 
@@ -184,16 +184,19 @@ def test_truncated_unparseable_max_tokens_retries_doubled(monkeypatch):
     assert sent[1]["max_tokens"] == 1600
 
 
-def test_unparseable_end_turn_text_not_retried(monkeypatch):
-    """Unparseable output that finished cleanly is a real answer, not
-    starvation — no retry regardless of the validator."""
+def test_unparseable_end_turn_text_retried_once_without_extra_budget(monkeypatch):
+    """Cleanly finished malformed output is still a failed specialist answer:
+    re-ask once at the same budget, then preserve the coverage marker if the
+    retry is malformed too."""
     _patch_endpoint(monkeypatch, proxied=False)
     weird = _api_payload(
         [{"type": "text", "text": "no json here"}], stop_reason="end_turn")
-    sent = _fake_urlopen(monkeypatch, [weird])
-    assert MODULE._call_api("sys", "user", "claude-haiku-4-5-20251001", 800,
-                            validate=lambda t: False) == "no json here"
-    assert len(sent) == 1
+    sent = _fake_urlopen(monkeypatch, [weird, _ANSWER])
+    out = MODULE._call_api("sys", "user", "claude-haiku-4-5-20251001", 800,
+                           validate=lambda t: '"findings"' in t)
+    assert json.loads(out)["findings"] == []
+    assert len(sent) == 2
+    assert sent[0]["max_tokens"] == sent[1]["max_tokens"] == 800
 
 
 def test_parse_findings_extracts_json_after_prose():
@@ -218,9 +221,10 @@ def _invoke_security(monkeypatch, tmp_path, diff, response=None):
     monkeypatch.setenv("ANTHROPIC_DIRECT_API_KEY", "offline-test-value")
     monkeypatch.setenv("LITELLM_PROXY_URL", "https://proxy.example")
     monkeypatch.setenv("LLM_API_KEY", "offline-proxy-value")
-    sent = _fake_urlopen(monkeypatch, [response or _api_payload([
+    responses = response if isinstance(response, list) else [response or _api_payload([
         {"type": "text", "text": '{"source":"security-boundary-test","findings":[]}'}
-    ])])
+    ])]
+    sent = _fake_urlopen(monkeypatch, responses)
     result = MODULE._invoke_skill("security-boundary-test", diff, tmp_path)
     return result, sent, json.loads((tmp_path / "security-boundary-test.json").read_text())
 
@@ -309,8 +313,10 @@ def test_provider_context_size_or_usage_rejection_is_safe_failed_review(monkeypa
     _api_payload([{"type": "text", "text": "PRIVATE-MALFORMED-OUTPUT"}]),
 ])
 def test_missing_required_result_metadata_or_malformed_output_cannot_pass(monkeypatch, tmp_path, response):
-    (_, error), sent, marker = _invoke_security(monkeypatch, tmp_path, "+assert tail\n", response)
-    assert len(sent) == 1
+    malformed = b"PRIVATE-MALFORMED-OUTPUT" in response
+    responses = [response, response] if malformed else response
+    (_, error), sent, marker = _invoke_security(monkeypatch, tmp_path, "+assert tail\n", responses)
+    assert len(sent) == (2 if malformed else 1)
     assert error is not None and "PRIVATE-MALFORMED-OUTPUT" not in error
     assert marker["first_party"] is True and marker["skipped"] == "api_error"
 
