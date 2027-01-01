@@ -96,14 +96,30 @@ def contributors(*texts: object) -> set:
     return found - {None}
 
 
-def confirm_next(held: dict, texts: list | None) -> dict:
-    """Keep ``next_provider`` only when that provider wrote no part of the change.
+def history_texts(body: object, commits: object, head_sha: str) -> list | None:
+    """The pull request body and every commit message, or None when incomplete."""
+    # GitHub lists at most 250 commits; a list that reaches the cap may be cut.
+    if not isinstance(commits, list) or not 0 < len(commits) < 250:
+        return None
+    messages = [(c.get("commit") or {}).get("message") if isinstance(c, dict) else None for c in commits]
+    if not all(isinstance(m, str) for m in messages) or commits[-1].get("sha") != head_sha:
+        return None
+    return [body, *messages]
 
-    ``texts`` is the whole authoring history, or None when it could not be read
-    completely. An unnamed author might be the next provider, so it also drops it.
+
+def may_have_written(provider: str | None, texts: list | None) -> bool:
+    """True unless the whole history shows that ``provider`` wrote no part of the change.
+
+    ``texts`` is None when the history could not be read completely. An unnamed
+    author might be ``provider``, so it also counts.
     """
     authors = {UNKNOWN} if texts is None else contributors(*texts)
-    if UNKNOWN in authors or held.get("next_provider") in authors:
+    return UNKNOWN in authors or provider in authors
+
+
+def confirm_next(held: dict, texts: list | None) -> dict:
+    """Keep ``next_provider`` only when that provider wrote no part of the change."""
+    if may_have_written(held.get("next_provider"), texts):
         return {key: value for key, value in held.items() if key != "next_provider"}
     return held
 
