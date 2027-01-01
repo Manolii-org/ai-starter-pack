@@ -58,6 +58,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import muse_review_leg as leg
+import review_independence as independence
 
 MODELS = ("muse-spark-1.3", "muse-ember-1.1", "muse-wonder-1.0")
 DEFAULT_MODEL = "muse-spark-1.3"
@@ -65,6 +66,7 @@ MAX_DIFF_BYTES = 400_000
 MAX_JSON_BYTES = 8_000_000  # A review page can hold 100 long bot bodies; never truncate JSON.
 MIN_CLI = (1, 4, 9)
 MAX_FINDINGS = 20
+PROVIDER = "muse_code"  # This reviewer's name in authoring trailers (review_independence.py).
 MAX_REVIEWED = 60
 MAX_NOTE_PATH = 250  # Below LONG_TOKEN, so a note path alone never withholds a review.
 REQUIRED_REVIEWED = 40  # A larger PR must account for at least this many of its files.
@@ -209,6 +211,17 @@ def _reviews(repo: str, number: int, token: str) -> list:
         if len(batch) < 100:
             return reviews
         page += 1
+
+
+def own_change(repo: str, number: int, head: str, body: object, token: str) -> bool:
+    """True when Muse may have written part of this change, so it must not review it."""
+    commits = []
+    for page in (1, 2, 3):  # GitHub lists at most 250 commits.
+        batch = _api("GET", f"/repos/{repo}/pulls/{number}/commits?per_page=100&page={page}", token)
+        commits.extend(batch)
+        if len(batch) < 100:
+            break
+    return independence.may_have_written(PROVIDER, independence.history_texts(body, commits, head))
 
 
 def handoff(pr: str, head: str) -> tuple[int, str]:
@@ -845,6 +858,10 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
 
     if (skip := _live_refusal(pr, repo, head, base, holds, bases, forward)):
         print(f"Skipped: {skip}.")
+        return 0
+    if own_change(repo, number, head, pr.get("body"), token):
+        print("::warning::Muse may have written part of this change, so it did not review it. "
+              "Another reviewer is needed.")
         return 0
     compared = comparison_base(pr, base)
     # The live check above proved the admitted and live diffs equivalent.

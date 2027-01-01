@@ -96,11 +96,17 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
     assert worker.stale_blocking([own_old, own_head, other, dismissed], HEAD) == [1]
 
 
+def history(*messages, head=HEAD):
+    shas = ["f" * 40] * (len(messages) - 1) + [head]
+    return [{"sha": sha, "commit": {"message": message}} for sha, message in zip(shas, messages, strict=True)]
+
+
 class FakeGitHub:
     """PR reads return successive heads, bases and label sets; the last one sticks."""
 
     def __init__(self, heads, reviews=(), bases=(BASE,), labels=((),), policy=None, base_refs=("main",),
-                 base_status="diverged", merge_bases=None):
+                 base_status="diverged", merge_bases=None, body="", commits=None):
+        self.body, self.commits = body, history("fix") if commits is None else commits
         self.heads, self.reviews, self.calls = list(heads), list(reviews), []
         self.base_status, self.merge_bases = base_status, dict(merge_bases or {})
         self.bases, self.labels, self.policy = list(bases), list(labels), policy
@@ -133,10 +139,15 @@ class FakeGitHub:
             return self.policy
         if path.endswith("/reviews?per_page=100&page=1"):
             return self.reviews
+        if "/commits?per_page=100&page=" in path:
+            if isinstance(self.commits, Exception):
+                raise self.commits
+            page = int(path.rsplit("=", 1)[1])
+            return self.commits[(page - 1) * 100:page * 100]
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
-                    "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
+                    "body": self.body, "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
                     "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
 
@@ -155,6 +166,51 @@ def test_publishes_one_head_bound_review_that_the_leg_accepts(monkeypatch):
     assert len(posts) == 1 and posts[0][2]["commit_id"] == HEAD and posts[0][2]["event"] == "COMMENT"
     review = {"id": 9, "user": BOT, "commit_id": HEAD, "state": "COMMENTED", "body": posts[0][2]["body"]}
     assert leg.muse_verdict([review], HEAD) == "satisfy"
+
+
+MUSE = "fix\n\nX-Originating-Agent: muse"
+
+
+@pytest.mark.parametrize(("body", "commits"), [
+    (MUSE, None),
+    ("", history(MUSE)),
+    ("", history(MUSE, "fix\n\nX-Originating-Agent: codex")),
+    ("", history("fix\n\nX-Authoring-Provider: muse_code")),
+    ("", history(MUSE, *["fix"] * 150)),
+    # An author that cannot be named might be Muse.
+    ("X-Originating-Agent: managed-cli", None),
+    # The history cannot be read completely.
+    ("", history(*["fix"] * 250)),
+    ("", []),
+    ("", history("fix", head=OLD)),
+    ("", [{"sha": HEAD, "commit": {}}]),
+])
+def test_muse_never_reviews_a_change_it_may_have_written(monkeypatch, tmp_path, body, commits):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    fake = FakeGitHub([HEAD, HEAD], body=body, commits=commits)
+    monkeypatch.setattr(worker, "_api", fake)
+    monkeypatch.setattr(worker, "_run_muse", lambda *a: pytest.fail("Muse reviewed its own change"))
+    assert worker.review(SimpleNamespace(timeout=5), REPO, 5, HEAD, "t", "k", "muse-spark-1.3") == 0
+    assert _posts(fake) == [] and _diff_paths(fake) == []
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("body", "commits"), [
+    (None, None),
+    ("X-Originating-Agent: codex", history("fix\n\nX-Originating-Agent: claude-web", "fix")),
+    ("X-Originating-Agent: managed-cli\nX-Authoring-Provider: codex", None),
+    ("", history(*["fix"] * 249)),
+])
+def test_muse_reviews_other_authors_changes(monkeypatch, body, commits):
+    fake = FakeGitHub([HEAD, HEAD], body=body, commits=commits)
+    assert run_review(monkeypatch, fake) == 0 and len(_posts(fake)) == 1
+
+
+def test_an_unreadable_history_stops_the_review(monkeypatch):
+    fake = FakeGitHub([HEAD, HEAD], commits=OSError("reset"))
+    with pytest.raises(OSError, match="reset"):
+        run_review(monkeypatch, fake)
+    assert _posts(fake) == []
 
 
 def test_blocking_answer_requests_changes(monkeypatch):
