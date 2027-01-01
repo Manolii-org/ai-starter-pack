@@ -71,6 +71,34 @@ def test_hold_names_the_next_provider_only_when_the_owner_listed_one():
     assert ri.hold(both, "X-Originating-Agent: muse") is None
 
 
+@pytest.mark.parametrize(("texts", "expected"), [
+    (["X-Originating-Agent: muse", "fix\n\nX-Originating-Agent: codex"], {"muse_code", "codex"}),
+    (["X-Originating-Agent: codex\nX-Originating-Agent: muse"], {"muse_code", "codex"}),
+    (["X-Originating-Agent: muse\nX-Authoring-Provider: codex"], {"muse_code", "codex"}),
+    (["X-Authoring-Provider: Muse-Code\r\n"], {"muse_code"}),
+    # An explicit trailer names an unattributable agent in the same text only.
+    (["X-Originating-Agent: managed-cli\nX-Authoring-Provider: codex"], {"codex"}),
+    (["X-Originating-Agent: managed-cli", "X-Authoring-Provider: codex"], {ri.UNKNOWN, "codex"}),
+    (["plain", None, "X-Originating-Agent: human"], set()),
+])
+def test_contributors_counts_every_author(texts, expected):
+    assert ri.contributors(*texts) == expected
+
+
+@pytest.mark.parametrize(("texts", "kept"), [
+    (["plain", "X-Originating-Agent: codex"], True),
+    (["X-Originating-Agent: claude-web", "X-Originating-Agent: codex"], True),
+    (["X-Originating-Agent: muse", "X-Originating-Agent: codex"], False),
+    (["X-Originating-Agent: managed-cli", "X-Originating-Agent: codex"], False),
+    (None, False),
+])
+def test_next_provider_is_kept_only_when_it_wrote_no_part(texts, kept):
+    held = ri.hold(["codex", "muse_code"], "X-Originating-Agent: codex")
+    confirmed = ri.confirm_next(held, texts)
+    assert ("next_provider" in confirmed) is kept
+    assert confirmed["state"] == "held" and confirmed["reason"] == ri.REASON
+
+
 @pytest.mark.parametrize(("order", "ok"), [
     (["codex"], True), (["muse_code", "codex"], True),
     ([], False), (["codex", "codex"], False), (["Codex"], False), ("codex", False), ([1], False),

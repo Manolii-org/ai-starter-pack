@@ -225,9 +225,17 @@ the repository's `.github/codex-automation.json` lists Muse next:
 ```
 
 The default order is `["codex"]`, so without this key the change is held until
-another reviewer looks at it. A change whose author is an unrecognized origin
-(for example `X-Originating-Agent: managed-cli`) is always held, because the
-provider otherwise cannot be named and Muse might have written it. A change
+another reviewer looks at it.
+
+Muse never gets a change it wrote any part of. Before handing over, the worker
+reads the authoring trailers in the pull request body and in every commit
+message. The change stays held if one of them names Muse, if an author cannot be
+named, or if that history cannot be read completely (for example, 250 commits or
+more). An unrecognized origin such as `X-Originating-Agent: managed-cli` cannot be
+named on its own, but an `X-Authoring-Provider` trailer in the same body or commit
+message names it: with `X-Authoring-Provider: codex`, the change can go to Muse.
+
+A change
 with no authoring or origin trailer at all is treated as human and is
 reviewed by Codex as before.
 

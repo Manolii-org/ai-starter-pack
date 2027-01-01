@@ -861,6 +861,12 @@ def test_a_held_claim_is_not_recorded(harness, monkeypatch):
     assert result["state"] == "held" and worker._claimed() == []
 
 
+def _history(*messages):
+    rows = [{"sha": "0" * 40, "commit": {"message": m}} for m in messages]
+    rows[-1]["sha"] = TARGET["head_sha"]
+    return rows
+
+
 def _commit_message(monkeypatch, message):
     calls = []
 
@@ -886,12 +892,63 @@ def test_a_codex_authored_change_goes_to_muse_when_the_owner_lists_it(harness, m
     run, events, _, _ = harness
     monkeypatch.setenv("REVIEW_PROVIDER_FAILOVER_ENABLED", "true")
     _commit_message(monkeypatch, "fix\n\nX-Originating-Agent: codex")
+    monkeypatch.setattr(FakeGitHub, "pages", lambda self, route: _history(
+        "start\n\nX-Originating-Agent: claude-web", "fix\n\nX-Originating-Agent: codex"), raising=False)
     original = worker.independence_hold
     monkeypatch.setattr(worker, "independence_hold", lambda g, t, c, m: original(
         g, t, {**c, "review_providers": ["codex", "muse_code"]}, m))
     result, rows = run(pr_meta={"title": "t", "body": "plain"})
     assert result["state"] == "held" and events == [] and rows == []
     assert worker.muse_handoff(TARGET, result)["muse_head_sha"] == TARGET["head_sha"]
+
+
+CODEX = "fix\n\nX-Originating-Agent: codex"
+
+
+class _History:
+    def __init__(self, pages):
+        self.rows, self.routes = pages, []
+
+    def json(self, route):
+        return {"commit": {"message": CODEX}}
+
+    def pages(self, route):
+        self.routes.append(route)
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return self.rows
+
+
+@pytest.mark.parametrize(("body", "pages", "handed_over"), [
+    ("plain", _history(CODEX), True),
+    ("plain", _history(*["start"] * 248, CODEX), True),
+    # Muse wrote part of it: in the body, or in a commit before the head.
+    ("X-Originating-Agent: muse", _history(CODEX), False),
+    ("plain", _history("start\n\nX-Originating-Agent: muse", CODEX), False),
+    ("plain", _history("start\n\nX-Originating-Agent: managed-cli", CODEX), False),
+    # The history cannot be read completely.
+    ("x" * 9 + worker.TRUNCATED, _history(CODEX), False),
+    ("plain", _history(*["start"] * 249, CODEX), False),
+    ("plain", [], False),
+    ("plain", None, False),
+    ("plain", [None], False),
+    ("plain", [{"sha": TARGET["head_sha"], "commit": {}}], False),
+    ("plain", [{"sha": "0" * 40, "commit": {"message": CODEX}}], False),
+    ("plain", worker.Incomplete("github_rate_limited"), False),
+    ("plain", OSError("reset"), False),
+])
+def test_muse_never_gets_a_change_it_may_have_written(body, pages, handed_over):
+    github = _History(pages)
+    held = worker.independence_hold(
+        github, TARGET, {"review_providers": ["codex", "muse_code"]}, {"body": body})
+    assert held["state"] == "held" and held["authoring_provider"] == "codex"
+    assert bool(worker.muse_handoff(TARGET, held)) is handed_over
+
+
+def test_the_default_order_reads_no_commit_history():
+    github = _History(_history(CODEX))
+    worker.independence_hold(github, TARGET, {}, {"body": "plain"})
+    assert github.routes == []
 
 
 def test_independence_reviews_another_providers_change(harness, monkeypatch):

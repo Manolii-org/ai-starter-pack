@@ -5,7 +5,8 @@ This lane reviews with the Codex subscription, so a Codex-authored change is
 held with reason ``review_independence_wait`` and left to the independent
 legs (native review bots, CodeRabbit, a human). The hold is advisory: the
 lane never fails a check. When the owner's ``review_providers`` order names
-another provider, the hold carries the first one as ``next_provider``.
+another provider, the hold carries the first one as ``next_provider``. The
+caller confirms it with ``confirm_next`` before handing the change over.
 
 Authorship comes from the pull request body and head commit message, both
 untrusted data used only for this decision:
@@ -75,6 +76,36 @@ def authoring_provider(*texts: object) -> str | None:
     if origin is None or origin in HUMAN_ORIGINS:
         return None
     return ORIGIN_PROVIDER.get(origin, UNKNOWN)
+
+
+def contributors(*texts: object) -> set:
+    """Every provider that wrote part of the change, with ``unknown`` for an unnamed one.
+
+    Each text (the pull request body, one commit message) is read on its own, so
+    a later author never hides an earlier one. A text's explicit trailer names
+    the provider behind an unattributable agent in that same text only.
+    """
+    found = set()
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        text = text.replace("\r\n", "\n")
+        explicit = {authoring_provider(m.group(0)) for m in _EXPLICIT.finditer(text)}
+        origins = {authoring_provider(m.group(0)) for m in _ORIGIN.finditer(text)}
+        found |= explicit | (origins - {UNKNOWN} if explicit else origins)
+    return found - {None}
+
+
+def confirm_next(held: dict, texts: list | None) -> dict:
+    """Keep ``next_provider`` only when that provider wrote no part of the change.
+
+    ``texts`` is the whole authoring history, or None when it could not be read
+    completely. An unnamed author might be the next provider, so it also drops it.
+    """
+    authors = {UNKNOWN} if texts is None else contributors(*texts)
+    if UNKNOWN in authors or held.get("next_provider") in authors:
+        return {key: value for key, value in held.items() if key != "next_provider"}
+    return held
 
 
 def reviewers(order, author: str | None) -> list[str]:

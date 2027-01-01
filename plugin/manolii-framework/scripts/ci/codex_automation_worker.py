@@ -60,6 +60,7 @@ MUSE_LOW_CAPACITY = frozenset({"subscription_quota_exhausted", "profile_capacity
 MUSE_PROVIDER = "muse_code"
 MAX_PR_TITLE_BYTES = 1024
 MAX_PR_BODY_BYTES = 64 * 1024
+TRUNCATED = "\n[truncated]"
 # Demand shaping (opt-in `skip_paths`): fixed reason, never PR-derived text.
 DEMAND_SKIPPED_PATHS = "demand_skipped_paths"
 REVIEW_EXCLUDED_ALL_PATHS = "review_excluded_all_paths"
@@ -140,7 +141,8 @@ def muse_handoff(target, result, full_scope=True):
     every eligible profile is at its usage ceiling), or when Codex wrote the
     change and the owner's ``review_providers`` order names Muse next. A busy
     session, missing credentials, any other hold or a failure never hand off.
-    An unknown author never does: it might be Muse. Nor does a repository whose
+    An unknown author never does: it might be Muse. Nor does a change Muse wrote
+    any part of, or one whose authoring history cannot be read completely. Nor does a repository whose
     owner narrowed the review scope (``review_exclude_paths``): Muse reviews a
     whole comparison, so it would see paths the owner kept out of model review.
     The admitted base travels with the head, so Muse reviews exactly the
@@ -222,7 +224,7 @@ def _bounded(text, limit):
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
-    return raw[:limit].decode("utf-8", "ignore") + "\n[truncated]"
+    return raw[:limit].decode("utf-8", "ignore") + TRUNCATED
 
 
 def pr_metadata(github, target):
@@ -404,6 +406,23 @@ def write_pr_meta(directory, meta):
     return path
 
 
+def authoring_texts(github, target, body):
+    """The pull request body and every commit message, or None when incomplete."""
+    if isinstance(body, str) and body.endswith(TRUNCATED):
+        return None  # Trailers sit at the end, so a cut body may have lost one.
+    try:
+        commits = github.pages(f"/pulls/{int(target['pull_request'])}/commits")
+    except (Incomplete, OSError, ValueError):
+        return None
+    # GitHub lists at most 250 commits; a list that reaches the cap may be cut.
+    if not isinstance(commits, list) or not 0 < len(commits) < 250:
+        return None
+    messages = [(c.get("commit") or {}).get("message") if isinstance(c, dict) else None for c in commits]
+    if not all(isinstance(m, str) for m in messages) or commits[-1].get("sha") != target["head_sha"]:
+        return None
+    return [body, *messages]
+
+
 def independence_hold(github, target, config, pr_meta):
     """Held result when this lane's provider authored the change (advisory)."""
     commit = github.json(f"/commits/{target['head_sha']}")
@@ -412,7 +431,11 @@ def independence_hold(github, target, config, pr_meta):
     # Validated here, after admission, so policy() stays a pure pre-admission read.
     if not independence.valid_order(order):
         raise Incomplete("controller_policy_invalid")
-    return independence.hold(order, (pr_meta or {}).get("body"), message)
+    body = (pr_meta or {}).get("body")
+    held = independence.hold(order, body, message)
+    if held and "next_provider" in held:
+        held = independence.confirm_next(held, authoring_texts(github, target, body))
+    return held
 
 
 def _valid_glob(glob):
