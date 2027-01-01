@@ -1029,6 +1029,34 @@ class ScopeControlCompatibility(unittest.TestCase):
                     self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
                 self.assertFalse((other / "receipt.json").exists())
 
+    def test_write_json_held_when_an_outside_parent_links_its_leaf_back_inside(self):
+        outside = self.other_root()
+        kept = self.root / self.runner.STATE / "kept.json"
+        kept.write_text("keep me\n")
+        (outside / "receipt.json").symlink_to(kept)
+        link = self.root / self.runner.STATE / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(self.runner.SourceScopeError):
+            self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
+        self.assertTrue((outside / "receipt.json").is_symlink())
+        self.assertEqual(kept.read_text(), "keep me\n")
+
+    def test_held_cache_route_leaves_no_passing_receipt(self):
+        self.config["checks"][0]["commands"] = [[sys.executable, "-c", "pass"]]
+        (self.root / "config/agent-checks.json").write_text(json.dumps(self.config))
+        (self.root / "src/value.py").write_text("value = 2\n")
+        state, outside = self.root / self.runner.STATE, self.other_root()
+        arguments = ["--repo-root", str(self.root)]
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(self.runner.main(arguments), 0)
+        self.assertTrue(list((state / "cache").iterdir()), "fixture must be cacheable")
+        (state / "cache").rename(state / "cache-original")
+        (state / "cache").symlink_to(outside, target_is_directory=True)
+        with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(self.runner.main(arguments), self.runner.SOURCE_SCOPE_EXIT)
+        self.assertFalse((state / "receipt.json").exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_write_json_passes_in_a_nested_checkout(self):
         nested = self.root / "nested"
         self.init_source(nested)
@@ -1066,6 +1094,20 @@ class ScopeControlCompatibility(unittest.TestCase):
             with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()):
                 pass
         self.assertIn("checkout validation lock path is unsafe", str(unsafe.exception))
+
+    def test_windows_lock_replacement_keeps_the_receipt(self):
+        receipt = self.root / self.runner.STATE / "receipt.json"
+        receipt.write_text('{"outcome":"passed"}')
+        lock_path = self.root / self.runner.STATE / "checkout.lock"
+        with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()) as checkout:
+            # Renaming keeps the first inode in use, so the new file cannot reuse it.
+            lock_path.rename(lock_path.with_name("checkout.lock.original"))
+            lock_path.write_bytes(b"\0")
+            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+                checkout.require_owner()
+            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+                checkout.revoke_receipt()
+        self.assertTrue(receipt.exists())
 
     def test_windows_first_holder_and_later_opener_contend_for_the_same_byte(self):
         held = {}
