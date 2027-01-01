@@ -1,6 +1,6 @@
 ---
 name: systems-consistency
-version: 1.2.1
+version: 1.2.2
 description: "Broad agent: reads a deployment workflow and its referenced configuration together and checks cross-file invariants."
 type: agent
 model: sonnet
@@ -24,6 +24,10 @@ Broad Stage 2 agent. Triggered by `pr-classifier` (RULE 1) when changed files in
 |---|---|---|
 | Claude-only | sonnet → claude-sonnet-4-6 | $3.00 / $15.00 |
 | Claude + OSS | tier-2-agentic → Kimi K2.5 via Together (262K ctx) | $0.50 / $2.80 |
+
+## Execution modes
+
+Use only tools actually supplied by the caller. In API assessment sessions no file reads, Grep, Glob, Bash or file writes are available. The supplied diff is the complete evidence for that pass. File-reading and tool-running instructions below describe interactive sessions only and are not prerequisites for the no-tool pass. Do not claim unavailable source was inspected or a command was executed. If evidence required for the assigned checks is unavailable, report `"skipped": "missing_context"` rather than a clean review. Tool availability does not change the review criteria or schema.
 
 <!-- api-interactive:start -->
 ## Tools
