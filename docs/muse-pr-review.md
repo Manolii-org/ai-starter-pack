@@ -217,8 +217,12 @@ comparison and would see the paths kept out of model review.
 
 The automation hands off in one more case. When the calling job sets
 `review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`,
-Codex does not review a change that Codex wrote. That change goes to Muse only if
-the repository's `.github/codex-automation.json` lists Muse next:
+Codex does not review a change whose pull request body or head commit message
+names Codex as its author. Only those two texts are read for this, and the last
+matching trailer wins, so a Codex trailer on an earlier commit alone does not
+stop Codex reviewing. A held change goes to Muse only if the repository's policy
+file (`.github/codex-automation.json`, unless the caller sets `policy_path`)
+lists Muse next:
 
 ```json
 "review_providers": ["codex", "muse_code"]
@@ -227,16 +231,19 @@ the repository's `.github/codex-automation.json` lists Muse next:
 The default order is `["codex"]`, so without this key the change is held until
 another reviewer looks at it.
 
-Muse never gets a change it wrote any part of. Before handing over, the worker
-reads the authoring trailers in the pull request body and in every commit
+In this case, Muse never gets a change that names it as an author of any part.
+Before handing over, the worker reads the authoring trailers in the pull request body and in every commit
 message. The change stays held if one of them names Muse, if an author cannot be
 named, or if that history cannot be read completely (for example, 250 commits or
 more). An unrecognized origin such as `X-Originating-Agent: managed-cli` cannot be
 named on its own, but an `X-Authoring-Provider` trailer in the same body or commit
 message names it: with `X-Authoring-Provider: codex`, the change can go to Muse.
 
-A change
-with no authoring or origin trailer at all is treated as human and is
+A capacity hand-off (`blocked_quota`, above) does not make this check. When Codex
+is out of capacity, Muse can be handed a change that Muse wrote, so do not count
+that review as independent of its author.
+
+A change with no authoring or origin trailer at all is treated as human and is
 reviewed by Codex as before.
 
 ```yaml
