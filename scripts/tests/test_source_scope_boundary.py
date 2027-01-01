@@ -1017,6 +1017,23 @@ class ScopeControlCompatibility(unittest.TestCase):
             self.runner.write_json(receipt, {"outcome": "passed"})
         self.assertEqual(target.read_text(), "keep me\n")
 
+    def test_write_json_held_when_a_linked_directory_is_another_checkout(self):
+        other = self.other_root()
+        self.init_source(other)
+        for relative in ("linked", "environments/nested"):
+            with self.subTest(relative=relative):
+                link = self.root / self.runner.STATE / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(other, target_is_directory=True)
+                with self.assertRaises(self.runner.SourceScopeError):
+                    self.runner.write_json(link / "receipt.json", {"outcome": "passed"})
+                self.assertFalse((other / "receipt.json").exists())
+
+    def test_write_json_passes_in_a_nested_checkout(self):
+        nested = self.root / "nested"
+        self.init_source(nested)
+        self.assertTrue(self.runner.write_json(nested / self.runner.STATE / "receipt.json", {"outcome": "passed"}))
+
     def test_write_json_passes_through_alias_inside_owner(self):
         target = self.root / "state-inside"
         target.mkdir()
@@ -1049,6 +1066,39 @@ class ScopeControlCompatibility(unittest.TestCase):
             with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()):
                 pass
         self.assertIn("checkout validation lock path is unsafe", str(unsafe.exception))
+
+    def test_windows_first_holder_and_later_opener_contend_for_the_same_byte(self):
+        held = {}
+
+        class PositionalMsvcrt:
+            """Like the real API, locks the byte at the descriptor's offset."""
+
+            LK_NBLCK, LK_UNLCK = 2, 0
+
+            @classmethod
+            def locking(cls, descriptor, mode, _length):
+                offset = os.lseek(descriptor, 0, os.SEEK_CUR)
+                if mode == cls.LK_UNLCK:
+                    if held.get(offset) != descriptor:
+                        raise OSError("byte not locked by this descriptor")
+                    del held[offset]
+                elif offset in held:
+                    raise OSError("byte already locked")
+                else:
+                    held[offset] = descriptor
+
+        self.assertFalse((self.root / self.runner.STATE / "checkout.lock").exists())
+        # Enter through the public lock so its choice of backend is covered too.
+        lock = self.runner.checkout_validation_lock
+        with patch.dict(sys.modules, {"fcntl": None, "msvcrt": PositionalMsvcrt}):
+            with lock(self.root):
+                with self.assertRaisesRegex(ValueError, "owns this checkout"):
+                    with lock(self.root):
+                        self.fail("a second validator entered while the first held the lock")
+            self.assertEqual(held, {})
+            with lock(self.root):
+                self.assertEqual(set(held), {0})
+            self.assertEqual(held, {})
 
     def test_checkout_lock_without_any_backend_refuses_closed(self):
         with patch.dict(sys.modules, {"fcntl": None, "msvcrt": None}):
