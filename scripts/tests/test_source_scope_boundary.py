@@ -1095,6 +1095,20 @@ class ScopeControlCompatibility(unittest.TestCase):
                 pass
         self.assertIn("checkout validation lock path is unsafe", str(unsafe.exception))
 
+    def test_windows_lock_replacement_keeps_the_receipt(self):
+        receipt = self.root / self.runner.STATE / "receipt.json"
+        receipt.write_text('{"outcome":"passed"}')
+        lock_path = self.root / self.runner.STATE / "checkout.lock"
+        with self.runner._checkout_validation_lock_windows(self.root, FakeMsvcrt()) as checkout:
+            # Renaming keeps the first inode in use, so the new file cannot reuse it.
+            lock_path.rename(lock_path.with_name("checkout.lock.original"))
+            lock_path.write_bytes(b"\0")
+            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+                checkout.require_owner()
+            with self.assertRaisesRegex(ValueError, "lock was replaced"):
+                checkout.revoke_receipt()
+        self.assertTrue(receipt.exists())
+
     def test_windows_first_holder_and_later_opener_contend_for_the_same_byte(self):
         held = {}
 
