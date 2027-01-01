@@ -19,6 +19,13 @@ Keep intermediate commits local when the task does not need a remote preview,
 an independent review or an explicit checkpoint. Validate the affected candidate
 against its owning integration base, then batch fixes into one push. Run focused
 tests after edits and add regression tests for recurring defects.
+`agent-check` exposes `AGENT_CHECK_BASE` to check commands. When the validator
+supplies it, the value is the resolved commit of the selected integration ref;
+an explicit `--base` overrides an inherited value, while an inherited exact event
+base is otherwise preserved. One precedence exception: a check's own configured
+`env.AGENT_CHECK_BASE` always wins for that check, `--base` included, because
+check configuration applies over the supplied environment. The validator adds it
+only to check execution and cache identity, not to dependency setup provisioning.
 Independently review settled diffs,
 contracts, generated files and seams once at required scope/tier. Open ready only
 with a passing exact-head `agent-check` receipt, no expected pushes and no
