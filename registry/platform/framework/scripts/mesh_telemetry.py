@@ -29,6 +29,7 @@ import datetime
 import json
 import os
 import pathlib
+import ssl
 import stat
 import sys
 import urllib.parse
@@ -103,6 +104,22 @@ def _remote_allowed() -> bool:
         return False
 
 
+def _opener() -> urllib.request.OpenerDirector:
+    """Connect directly and trust only the system CAs.
+
+    urllib follows proxy and certificate variables from the environment. A project
+    can set those, and could then intercept the token on its way to the pinned endpoint.
+    """
+    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    paths = ssl.get_default_verify_paths()
+    # The openssl_* paths are compiled in. SSL_CERT_FILE and SSL_CERT_DIR cannot change them.
+    if os.path.isfile(paths.openssl_cafile):
+        trust.load_verify_locations(cafile=paths.openssl_cafile)
+    if os.path.isdir(paths.openssl_capath):
+        trust.load_verify_locations(capath=paths.openssl_capath)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=trust))
+
+
 def _post_remote(payload: dict[str, Any]) -> bool:
     """Best-effort POST of one telemetry event to <MESH_ENDPOINT>/telemetry.
 
@@ -126,7 +143,7 @@ def _post_remote(payload: dict[str, Any]) -> bool:
             method="POST",
         )
         req.add_unredirected_header("Authorization", f"Bearer {bearer}")
-        with urllib.request.urlopen(req, timeout=MESH_TIMEOUT) as resp:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL is validated via urlsplit above (scheme=https or http+localhost; no userinfo; non-empty host)
+        with _opener().open(req, timeout=MESH_TIMEOUT) as resp:
             resp.read()
             return True
     except Exception as exc:  # noqa: BLE001 — best-effort; never block the caller
