@@ -1,0 +1,257 @@
+"""Reference-only credential lines in a diff are proved from Git, never guessed.
+
+The strict text screen cannot tell a plain environment lookup from the
+first line of an expression that ends in a literal, so it refuses both and the
+whole review is withheld. These tests pin what the complete Git blobs may
+prove, and that a literal stays refused in every shape.
+"""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+REFUSED = "sensitive review material"
+# Fixtures carry this mark before an operator so that this file's own diff
+# passes the screen it tests. Every fixture file is written without it.
+MARK = "@"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("diff_proof_" + name.replace("-", "_").replace("/", "_"),
+                                                  ROOT / "scripts" / name)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+judge = load("run-judge.py")
+policy = load("lib/agent_capabilities.py")
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.email", "fixture@example.invalid")
+    git(tmp_path, "config", "user.name", "Fixture")
+    git(tmp_path, "config", "commit.gpgsign", "false")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    return tmp_path
+
+
+def commit(root, files):
+    for name, text in files.items():
+        path = root / name
+        if text is None:
+            path.unlink()
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.replace(MARK, "").encode())
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "--allow-empty", "-m", "fixture")
+
+
+def change(root, before, after, *options):
+    commit(root, before)
+    commit(root, after)
+    return git(root, "diff", *options, "HEAD~1", "HEAD")
+
+
+def admitted(diff):
+    proved = judge._review_diff_text(diff)
+    assert str(proved) == diff  # Proof never edits the reviewed text.
+    judge._require_safe_packet(proved)
+    return proved
+
+
+def refused(diff):
+    proved = judge._review_diff_text(diff)
+    assert str(proved) == diff
+    with pytest.raises(ValueError, match=REFUSED):
+        judge._require_safe_packet(proved)
+
+
+@pytest.mark.parametrize("statement", [
+    'token @= os.environ.get("GH_TOKEN")',
+    'token @= os.environ["GH_TOKEN"]',
+    'self.password @= os.getenv("PASSWORD") or os.getenv("BACKUP_PASSWORD")',
+    'token @= os.getenv("GH_TOKEN") or (\n        os.getenv("GITHUB_TOKEN")\n    )',
+])
+def test_python_reference_is_admitted_from_the_exact_blob(repo, statement):
+    before = "import os\n\n\ndef read(self):\n    return None\n"
+    after = f"import os\n\n\ndef read(self):\n    {statement}\n    return token\n"
+    diff = change(repo, {"a.py": before}, {"a.py": after})
+    with pytest.raises(ValueError, match=REFUSED):
+        judge._require_safe_packet(diff)  # The same text without Git proof.
+    assert len(admitted(diff).reference_spans) == 1
+    # Removing the line, and keeping it as context, are proved the same way.
+    admitted(change(repo, {"a.py": after}, {"a.py": before}))
+    admitted(change(repo, {"a.py": after}, {"a.py": after + "\n\nVALUE = 1\n"}))
+
+
+@pytest.mark.parametrize("statement", [
+    'password @= "offline-fixture-value"',
+    'password @= os.getenv("PASSWORD", "offline-fixture-value")',
+    'password @= os.getenv("PASSWORD") or "offline-fixture-value"',
+    'password @= os.getenv("PASSWORD") or (\n    "offline-fixture-value"\n)',
+    'connect(\n    password@=os.getenv("PASSWORD")\n    or "offline-fixture-value"\n)',
+    'password @= os.getenv("PASSWORD") + "offline-fixture-value"',
+    'password @= load_from("offline-fixture-value")',
+    'token @= os.getenv("TOKEN"); password @= offline_fixture_value',
+    'token @= os.getenv("TOKEN")  # password @= offline_fixture_value',
+    'doc = """\npassword @= os.getenv("PASSWORD")\n"""',
+])
+def test_python_literals_and_unproved_text_stay_refused(repo, statement):
+    refused(change(repo, {"a.py": "import os\n"}, {"a.py": f"import os\n{statement}\n"}))
+
+
+def test_context_line_needs_proof_in_both_versions(repo):
+    """An old literal must not ride on an identifier only the new file proves."""
+    first = 'import os\npassword @= os.getenv("PASSWORD") or (\n'
+    literal = first + '    "offline-fixture-value"\n)\n'
+    reference = first + '    os.getenv("BACKUP_PASSWORD")\n)\n'
+    admitted(change(repo, {"a.py": reference}, {"a.py": reference + "VALUE = 1\n"}))
+    diff = change(repo, {"a.py": literal}, {"a.py": reference})
+    assert '\n password @= os.getenv("PASSWORD") or (\n'.replace(MARK, "") in diff
+    refused(diff)
+    refused(change(repo, {"a.py": reference}, {"a.py": literal}))
+
+
+def test_proof_covers_only_its_own_file(repo):
+    good = 'import os\ntoken @= os.environ.get("GH_TOKEN")\n'
+    diff = change(repo, {"a.py": "import os\n", "b.py": "\n", "c.md": "\n"},
+                  {"a.py": good, "b.py": 'password @= "offline-fixture-value"\n', "c.md": "\n"})
+    refused(diff)
+    refused(change(repo, {"c.md": "\n"}, {"c.md": 'token @= os.environ.get("GH_TOKEN")\n'}))
+
+
+def test_token_shapes_are_never_exempt(repo):
+    shaped = "ghp_" + "a" * 36  # Shape-only fixture, not an actual credential.
+    refused(change(repo, {"a.py": "import os\n"}, {"a.py": f'import os\ntoken @= os.environ.get("{shaped}")\n'}))
+    refused(change(repo, {"a.sh": "true\n"}, {"a.sh": f'GH_TOKEN@="$GH_TOKEN" run {shaped}\n'}))
+
+
+def test_new_deleted_and_renamed_files(repo):
+    good = 'import os\ntoken @= os.environ.get("GH_TOKEN")\n' + "VALUE = 1\n" * 20
+    admitted(change(repo, {"z.txt": "\n"}, {"a.py": good}))
+    admitted(change(repo, {}, {"a.py": None}))
+    renamed = change(repo, {"a.py": good}, {"a.py": None, "b.py": good + 'password @= os.environ["PASSWORD"]\n'})
+    assert "rename from a.py" in renamed
+    admitted(renamed)
+
+
+def test_altered_or_unreadable_source_is_never_trusted(repo):
+    diff = change(repo, {"a.py": "import os\n"}, {"a.py": 'import os\ntoken @= os.environ.get("GH_TOKEN")\n'})
+    refused(diff.replace(" import os", " import sys"))  # Text that is not the named blob.
+    refused(diff.replace("index ", "index 0123456.."))  # Unknown index shape.
+    oids = next(line for line in diff.splitlines() if line.startswith("index ")).split()[1]
+    refused(diff.replace(oids, "1234567..7654321"))  # Blobs this repository does not have.
+
+    def unavailable(oid):
+        raise OSError("offline")
+
+    plain = judge._diff_source_text(diff, unavailable)
+    assert str(plain) == diff and not plain.reference_spans
+
+
+def test_malformed_hunks_stop_proof_but_keep_complete_earlier_files(repo):
+    good = 'import os\ntoken @= os.environ.get("GH_TOKEN")\n'
+    diff = change(repo, {"a.py": "import os\n", "b.py": "import os\n"}, {"a.py": good, "b.py": good})
+    admitted(diff)
+    # A cut in the second file leaves only that file unproved.
+    cut = diff[:diff.rindex("+token")] + '+token @= os.environ.get("GH_TOKEN")'.replace(MARK, "")
+    cut = cut.replace("@@ -1 +1,2 @@", "@@ -1 +1,9 @@").replace("@@ -1 +1,9 @@", "@@ -1 +1,2 @@", 1)
+    assert len(judge._review_diff_text(cut).reference_spans) == 1
+    refused(cut)
+    for text in ("", "\n", "not a diff", "diff --git a/a.py b/a.py", "diff --git a/a.py b/a.py\n@@ nonsense @@\n"):
+        assert judge._review_diff_text(text) == text
+
+
+def test_hunk_text_cannot_impersonate_a_header(repo):
+    """Removed/added lines that look like headers stay inside their counted hunk."""
+    before = "x\n-- a/fake.py\n"
+    after = 'x\n++ b/fake.py\npassword @= "offline-fixture-value"\n'
+    diff = change(repo, {"notes.md": before}, {"notes.md": after})
+    assert "\n--- a/fake.py\n" in diff and "\n+++ b/fake.py\n" in diff
+    entry, end = judge._diff_file(diff.split("\n"), 0, len(diff.split("\n")) - 1)
+    assert entry["old"] == entry["new"] == "notes.md" and end == len(diff.split("\n")) - 1
+    refused(diff)
+
+
+@pytest.mark.parametrize("line", [
+    'GH_TOKEN@="$LOOP_READ_TOKEN" gh api user',
+    'GH_TOKEN@="${GH_CI_READ_TOKEN@:-${GH_TOKEN:-}}" run',
+    'export GH_TOKEN@="${GH_CI_READ_TOKEN}"',
+    '  GH_TOKEN@="${GH_CI_READ_TOKEN:-}"; run',
+    'X="${GH_TOKEN@:-${GITHUB_TOKEN@:-$BACKUP_TOKEN}}"',
+])
+@pytest.mark.parametrize("name", ["scripts/run.sh", ".github/workflows/run.yml"])
+def test_complete_shell_reference_words_are_admitted(repo, line, name):
+    diff = change(repo, {name: "true\n"}, {name: f"true\n{line}\n"})
+    with pytest.raises(ValueError, match=REFUSED):
+        judge._require_safe_packet(diff)
+    admitted(diff)
+
+
+@pytest.mark.parametrize("line", [
+    "GH_TOKEN@='fixture-read-value'",
+    'GH_TOKEN@="fixture-read-value"',
+    'GH_TOKEN@="${GH_CI_READ_TOKEN@:-fixture-read-value}"',
+    'GH_TOKEN@="${GH_CI_READ_TOKEN@:-${GH_TOKEN@:-fixture-read-value}}"',
+    'GH_TOKEN@="$LOOP_READ_TOKEN"fixture-read-value',
+    'GH_TOKEN@="$LOOP_READ_TOKEN"\\\nfixture-read-value',
+    'GH_TOKEN@="$LOOP_READ_TOKEN-fixture-read-value"',
+    'GH_TOKEN@="$LOOP_READ_TOKEN" PASSWORD@=fixture-read-value',
+    'GH_TOKEN@=$LOOP_READ_TOKEN',
+    'GH_TOKEN@="$loop_read_token"',
+    'GH_TOKEN@="$(print-read-token)"',
+])
+def test_shell_literals_and_other_values_stay_refused(repo, line):
+    refused(change(repo, {"run.sh": "true\n"}, {"run.sh": f"true\n{line}\n"}))
+
+
+def test_shell_rule_does_not_apply_to_other_file_types(repo):
+    for name in ("notes.md", "settings.py", "run"):
+        refused(change(repo, {name: "\n"}, {name: 'GH_TOKEN@="$LOOP_READ_TOKEN"\n'}))
+
+
+def test_shell_recognizer_is_linear_on_long_input():
+    import time
+    started = time.perf_counter()
+    for probe in ("A" * 200_000 + '="', 'T="' + "${A:-" * 40_000, 'GH_TOKEN="$' + "A" * 200_000):
+        assert judge._SHELL_REFERENCE_ASSIGNMENT.search(probe) is None
+    assert time.perf_counter() - started < 2.0
+
+
+def test_windows_line_endings_stay_unproved(repo):
+    refused(change(repo, {"a.py": "import os\r\n"}, {"a.py": 'import os\r\ntoken @= os.environ.get("GH_TOKEN")\r\n'}))
+
+
+def test_message_proof_reaches_the_wire_check_and_only_there(repo):
+    diff = change(repo, {"a.py": "import os\n"}, {"a.py": 'import os\ntoken @= os.environ.get("GH_TOKEN")\n'})
+    message = policy.review_message("before\n", diff, "\nafter")
+    assert str(message) == "before\n" + diff + "\nafter"
+    request = {"system": "Review", "messages": [{"role": "user", "content": message}]}
+    payload = json.dumps(request).encode()
+    assert policy.admit_review_wire(payload, proved_value=request) == payload
+    with pytest.raises(policy.ReviewInputError):
+        policy.admit_review_wire(payload)  # Parsed JSON can never carry proof.
+    unsafe = policy.review_message('password @= "offline-fixture-value"\n'.replace(MARK, ""), diff, "")
+    request = {"messages": [{"role": "user", "content": unsafe}]}
+    with pytest.raises(policy.ReviewInputError):
+        policy.admit_review_wire(json.dumps(request).encode(), proved_value=request)
+
+
+def test_message_is_plain_text_when_the_guard_cannot_load(monkeypatch):
+    monkeypatch.setattr(policy, "_REVIEW_PACKET_GUARD", None)
+    monkeypatch.setattr(policy, "REVIEW_ROUTING_ROOT", Path("/nonexistent"))
+    message = policy.review_message("a", "b", "c")
+    assert type(message) is str and message == "abc"

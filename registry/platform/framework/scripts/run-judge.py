@@ -15,7 +15,7 @@ Usage:
 import argparse
 import ast
 from array import array
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import hashlib
 import importlib.util
 import json
@@ -534,6 +534,170 @@ def _source_text(text: str, path: str) -> str:
             if isinstance(terminal, (ast.Name, ast.Attribute)):
                 add_identifier(terminal)
     return _VerifiedSourceText(text, spans)
+
+
+# Shell words whose complete double-quoted value is conventional uppercase
+# environment names, optionally with (nested) empty or reference defaults. The
+# closing quote must end the word, so no literal can be concatenated to it.
+_SHELL_REF_0 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-)?\}})"
+_SHELL_REF_1 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-(?:{_SHELL_REF_0})?)?\}})"
+_SHELL_REF_2 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-(?:{_SHELL_REF_1})?)?\}})"
+_SHELL_REFERENCE_ASSIGNMENT = re.compile(
+    rf'(?<![^\s;(])[A-Za-z_][A-Za-z0-9_]*="{_SHELL_REF_2}"(?=[\s;]|$)')
+_SHELL_REFERENCE_SUFFIXES = {".sh", ".bash", ".yml", ".yaml"}
+_SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DIFF_HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+_DIFF_INDEX = re.compile(r"index ([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})(?: [0-7]{6})?")
+# Lines each marker consumes from the (old, new) version.
+_DIFF_MARKERS = {" ": (1, 1), "-": (1, 0), "+": (0, 1), "\\": (0, 0)}
+
+
+def _diff_file(lines: list[str], at: int, end: int) -> tuple[dict, int]:
+    """Parse one complete ``diff --git`` section, or refuse an unknown shape.
+
+    ``rows`` holds ``(line index, marker, old number, new number)`` for every
+    hunk line. Hunk counts are followed exactly, so text inside a hunk can
+    never be read as a header.
+    """
+    if not lines[at].startswith("diff --git "):
+        raise ValueError("unsupported diff section")
+    entry: dict = {"old": "", "new": "", "blobs": None, "rows": []}
+    at += 1
+    while at < end and not lines[at].startswith(("diff --git ", "@@ ")):
+        line = lines[at]
+        index = _DIFF_INDEX.fullmatch(line)
+        if index:
+            entry["blobs"] = index.groups()
+        elif line.startswith("--- a/"):
+            entry["old"] = line[6:]
+        elif line.startswith("+++ b/"):
+            entry["new"] = line[6:]
+        at += 1
+    while at < end and lines[at].startswith("@@ "):
+        at = _diff_hunk(lines, at, entry["rows"])
+    return entry, at
+
+
+def _diff_hunk(lines: list[str], at: int, rows: list) -> int:
+    match = _DIFF_HUNK.match(lines[at])
+    if not match:
+        raise ValueError("unsupported diff hunk")
+    old, old_count, new, new_count = (1 if value is None else int(value) for value in match.groups())
+    old_end, new_end = old + old_count, new + new_count
+    at += 1
+    while old < old_end or new < new_end:
+        marker = lines[at][:1]
+        uses_old, uses_new = _DIFF_MARKERS[marker]  # Any other text is a LookupError.
+        if marker != "\\":
+            rows.append((at, marker, old, new))
+        old, new, at = old + uses_old, new + uses_new, at + 1
+    if (old, new) != (old_end, new_end):
+        raise ValueError("unsupported diff hunk body")
+    return at + lines[at].startswith("\\")  # "\ No newline at end of file"
+
+
+def _blob_line_spans(text: str, path: str) -> tuple[list[str], dict[int, set]]:
+    """Exact Git lines with the identifier columns the AST proof admits."""
+    lines = text.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    # A lone carriage return is a line break to Python but not to Git.
+    proof = () if "\r" in text else getattr(_source_text(text, path), "reference_spans", ())
+    by_line: dict[int, set] = {}
+    for a, b in proof:
+        number = bisect_right(starts, a)
+        by_line.setdefault(number, set()).add((a - starts[number - 1], b - starts[number - 1]))
+    return lines, by_line
+
+
+def _python_diff_spans(entry: dict, lines: list[str], read_blob) -> dict[int, set]:
+    """Columns proved on every side a diff line belongs to, else nothing.
+
+    Each hunk line must equal the named blob's line at its number. A context
+    line belongs to both versions, so one whose old right-hand side is a
+    literal stays unproved even when its new one is a reference.
+    """
+    def load(path, oid):
+        absent = not path.endswith(".py") or set(oid) == {"0"}
+        return ([], {}) if absent else _blob_line_spans(read_blob(oid), path)
+
+    old_oid, new_oid = entry["blobs"] or ("0", "0")
+    sides = [load(entry["old"], old_oid), load(entry["new"], new_oid)]
+    proved = {}
+    for index, marker, *numbers in entry["rows"]:
+        used = [(side, number) for side, number, uses in zip(sides, numbers, _DIFF_MARKERS[marker]) if uses]
+        if any(source[number - 1:number] != [lines[index][1:]] for (source, _), number in used):
+            return {}
+        proved[index] = set.intersection(*(spans.get(number, set()) for (_, spans), number in used))
+    return proved
+
+
+def _shell_diff_spans(entry: dict, lines: list[str]) -> dict[int, set]:
+    """Credential names inside complete reference-only shell words."""
+    proved: dict[int, set] = {}
+    for index, marker, _old, _new in entry["rows"]:
+        paths = [entry[name] for name, uses in zip(("old", "new"), _DIFF_MARKERS[marker]) if uses]
+        if not all(PurePosixPath(path).suffix in _SHELL_REFERENCE_SUFFIXES for path in paths):
+            continue
+        source = lines[index][1:]
+        for word in _SHELL_REFERENCE_ASSIGNMENT.finditer(source):
+            proved.setdefault(index, set()).update(
+                name.span() for name in _SHELL_NAME.finditer(source, *word.span())
+                if _credential_assignment_target(name.group()))
+    return proved
+
+
+def _diff_file_spans(entry: dict, lines: list[str], read_blob) -> dict[int, set]:
+    if not entry["old"].endswith(".py") and not entry["new"].endswith(".py"):
+        return _shell_diff_spans(entry, lines)
+    try:
+        return _python_diff_spans(entry, lines, read_blob)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def _diff_source_text(diff: str, read_blob) -> str:
+    """Carry source-proved reference identifiers into an unchanged unified diff.
+
+    A diff line alone cannot show that an expression ends there, so the strict
+    text screen refuses even a plain environment lookup. The complete file
+    can: every Python line is compared with the exact Git blobs the diff names
+    and keeps only what ``_source_text`` already proves. Shell words need no
+    file because their closing quote ends the value. The text never changes,
+    the token catalog still scans all of it, and an unreadable blob, a
+    mismatch or an unknown diff shape leaves that text unproved (refused as
+    before).
+    """
+    lines = diff.split("\n")
+    offsets, used = [], 0
+    for line in lines:
+        offsets.append(used)
+        used += len(line) + 1
+    spans: set = set()
+    at, end = 0, len(lines) - (lines[-1] == "")
+    lines.append("")  # Reading one line past the end finds no diff marker.
+    while at < end:
+        start = at
+        try:
+            entry, at = _diff_file(lines, at, end)
+        except (LookupError, ValueError):
+            break  # Complete earlier sections stay proved; the rest stays strict.
+        if _CREDENTIAL_ASSIGNMENT.search("\n".join(lines[start:at])):
+            for index, columns in _diff_file_spans(entry, lines, read_blob).items():
+                # One column for the diff marker in front of the source line.
+                spans.update((offsets[index] + 1 + a, offsets[index] + 1 + b) for a, b in columns)
+    return _join_review_text(_VerifiedSourceText(diff, spans))
+
+
+def _review_diff_text(diff: str) -> str:
+    """Prove a review diff against the candidate repository's own objects."""
+    root = Path(os.environ.get("GITHUB_WORKSPACE") or Path.cwd())
+
+    def read_blob(oid: str) -> str:
+        return _git_bounded(root, "cat-file", "blob", oid, limit=_EVIDENCE_MAX_FILE_BYTES).decode("utf-8")
+
+    return _diff_source_text(diff, read_blob)
 
 
 def _numbered_source(text: str, start: int = 1, end: int | None = None) -> str:

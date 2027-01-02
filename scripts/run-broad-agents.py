@@ -264,15 +264,16 @@ def _neutralize(text: str) -> str:
 
 def build_user_message(diff: str, changed_files: list[str]) -> str:
     """Build user message with untrusted diff and changed files."""
-    diff = _neutralize(diff)
+    paths = ""
     if changed_files:
         # File paths are PR-author-controlled — keep them inside the
         # untrusted boundary (changed_paths convention, same as
         # run-specialists.py) rather than as plain trailing text, and
         # neutralize them so a crafted path can't close the boundary.
         files_str = "\n".join(f"  - {_neutralize(f)}" for f in changed_files)
-        diff = f"{diff}\n<changed_paths>\n{files_str}\n</changed_paths>"
-    return f"<untrusted_diff>\n{diff}\n</untrusted_diff>"
+        paths = f"\n<changed_paths>\n{files_str}\n</changed_paths>"
+    return _policy_module.review_message(
+        "<untrusted_diff>\n", _neutralize(diff), f"{paths}\n</untrusted_diff>")
 
 
 # Provider-free preparation only. No caller in run_broad_agents/invoke_agent is
