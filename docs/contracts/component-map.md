@@ -107,14 +107,33 @@ python3 scripts/ci/component_map.py replay \
 The machine report identifies:
 
 - directly changed components and matched files;
-- build prerequisites and reverse dependents;
-- explicit and contract-driven invalidation edges;
+- three separate sets under `selection`: `test` (components whose result the change can
+  affect), `build` (prerequisites they need) and `candidates` (tested components with a
+  deployment target);
+- why each component is there, including explicit and contract-driven invalidation edges;
+- the owner of each changed file in the candidate map and, with `--base-map`, in the trusted
+  base, so a move shows its source and destination;
 - unmapped files and the owner-selected `block`/`all` policy outcome;
 - validation commands in deterministic prerequisite-first order;
 - release candidates, whether each is an initial direct selection or dependent evidence,
   target evidence requirements and recovery references;
 - a short `agent_context` block suitable for a coding-agent prompt;
 - stable component-map and integration-contract digests.
+
+Reports use schema 2. Check `schema_version` and `blocked` before using any list:
+
+- A blocked report lists every component, nominates no release and sets
+  `full_validation_required`. What it does know is in `known_impact`, marked with authority
+  `none`, for diagnosis only.
+- A schema 1 report can list unrelated components. `explain` still renders it, marked as
+  history. Do not select work from it.
+- An unknown schema means full validation.
+
+No report approves a release or replaces a required check.
+
+With `--base-map`, a map that differs from the base selects every component, because ownership
+itself changed. `removed_components` names the ones that are gone. Replaying such a report
+needs the same base map.
 
 The report contains no timestamps, absolute paths, host-specific data, credentials or random
 values. Replaying the recorded input against an unchanged map reproduces it byte-for-byte.
@@ -129,7 +148,7 @@ rejects stale generated state, and emits a report-only machine impact artifact p
 CI summary; it never executes component commands from that report. The report action is
 referenced with GitHub's same-commit `$/` self-repository syntax rather than a workspace
 path; the action explicitly invokes the component-map runtime hydrated from the pinned pack.
-Keep the reusable workflow in `shadow: true` first, compare its plan against the incumbent
+Start the reusable workflow with `report_only: true`, compare its plan against the incumbent
 checks, and retire no incumbent check until the required observation window and owner
 approval allow replacement.
 

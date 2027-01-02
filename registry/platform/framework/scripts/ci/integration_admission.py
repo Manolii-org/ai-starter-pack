@@ -2,9 +2,10 @@
 """Plan deterministic integration admission without executing repository commands.
 
 The planner is intentionally standard-library-only. It validates the portable JSON
-configuration, expands affected-surface dependencies, computes deterministic contract and
-per-surface input-closure digests, and accepts provenance-bound evidence. A caller executes
-the returned lane commands; this module never evaluates PR-authored strings as shell code.
+configuration, selects the surfaces to test and the prerequisites to build, computes
+deterministic contract and per-surface input-closure digests, and accepts provenance-bound
+evidence that has not expired. A caller executes the returned lane commands; this module
+never evaluates PR-authored strings as shell code.
 """
 
 from __future__ import annotations
@@ -13,14 +14,30 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import re
 import subprocess
 import sys
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
-ENGINE_VERSION = "1"
+SCHEMA_VERSION = 1  # The admission configuration a project owns or generates.
+PLAN_SCHEMA_VERSION = 2
+EVIDENCE_SCHEMA_VERSION = 2
+ENGINE_VERSION = "2"
+MAX_EVIDENCE_LIFETIME = timedelta(days=7)
+MAX_CLOCK_SKEW = timedelta(minutes=5)
+_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_IMMUTABLE_PRODUCER = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_RUN_ID = re.compile(r"[1-9][0-9]{0,19}")
+_EVIDENCE_TEXT_FIELDS = (
+    "repository", "installation_id", "tree_oid", "test_contract_digest", "producer_version",
+    "surface", "input_closure_digest", "execution_environment", "verdict", "issued_at",
+    "expires_at", "run_id",
+)
+_EVIDENCE_FIELDS = frozenset(_EVIDENCE_TEXT_FIELDS) | {"schema_version", "run_attempt"}
 
 
 class AdmissionError(ValueError):
@@ -113,36 +130,98 @@ def matches(path: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(path, pattern) or (prefix is not None and path == prefix)
 
 
-def affected_surfaces(config: dict[str, Any], changed: list[str]) -> tuple[set[str], list[str]]:
+@dataclass(frozen=True)
+class Selection:
+    """What a change needs. `test` and `build` never overlap."""
+
+    test: frozenset[str]
+    build: frozenset[str]
+    unknown: tuple[str, ...] = ()
+    scope: str = "mapped"  # or why every surface was selected
+
+
+def _closure(start: Iterable[str], edges: dict[str, set[str]]) -> set[str]:
+    reached = set(start)
+    pending = list(reached)
+    while pending:
+        for target in edges.get(pending.pop(), set()) - reached:
+            reached.add(target)
+            pending.append(target)
+    return reached
+
+
+def downstream(surfaces: dict[str, Any], start: Iterable[str]) -> set[str]:
+    """Surfaces whose result can change: dependants and invalidation targets, transitively."""
+    edges: dict[str, set[str]] = {name: set(surface["invalidates"]) for name, surface in surfaces.items()}
+    for name, surface in surfaces.items():
+        for dependency in surface["depends_on"]:
+            edges[dependency].add(name)
+    return _closure(start, edges)
+
+
+def prerequisites(surfaces: dict[str, Any], start: Iterable[str]) -> set[str]:
+    """`start` and everything it needs built first, transitively."""
+    return _closure(start, {name: set(surface["depends_on"]) for name, surface in surfaces.items()})
+
+
+def split_selection(surfaces: dict[str, Any], direct: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Resolve impact first and prerequisites second.
+
+    The order matters. Following a prerequisite back to its other consumers would select
+    every sibling that shares a library with the one surface that changed.
+    """
+    test = downstream(surfaces, direct)
+    return frozenset(test), frozenset(prerequisites(surfaces, test) - test)
+
+
+def execution_order(surfaces: dict[str, Any], names: Collection[str]) -> list[str]:
+    """Prerequisite-first order, deterministic for equal inputs."""
+    order: list[str] = []
+    visited: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in visited:
+            return
+        visited.add(name)
+        for dependency in sorted(surfaces[name]["depends_on"]):
+            visit(dependency)
+        if name in names:
+            order.append(name)
+
+    for name in sorted(names):
+        visit(name)
+    return order
+
+
+def _matches_any(path: str, patterns: Iterable[str]) -> bool:
+    return any(matches(path, pattern) for pattern in patterns)
+
+
+def _touched(surfaces: dict[str, Any], changed: list[str], *keys: str) -> dict[str, list[str]]:
+    """Changed files matched by each surface's patterns under `keys`."""
+    patterns = {name: [item for key in keys for item in surface[key]] for name, surface in surfaces.items()}
+    return {name: [path for path in changed if _matches_any(path, patterns[name])] for name in surfaces}
+
+
+def select_surfaces(config: dict[str, Any], changed: list[str], also: Iterable[str] = ()) -> Selection:
+    """Select from changed files, plus any surfaces the caller names in `also`."""
     surfaces = config["surfaces"]
-    all_names = set(surfaces)
-    if any(matches(path, pattern) for path in changed for pattern in config["global_invalidators"]):
-        return all_names, []
-    direct = {
-        name
-        for name, surface in surfaces.items()
-        if any(matches(path, pattern) for path in changed for pattern in surface["paths"])
-    }
-    unknown = [
-        path
-        for path in changed
-        if not any(matches(path, pattern) for surface in surfaces.values() for pattern in surface["paths"])
-    ]
+    if any(_matches_any(path, config["global_invalidators"]) for path in changed):
+        return Selection(frozenset(surfaces), frozenset(), scope="global_invalidator")
+    owned = {path for paths in _touched(surfaces, changed, "paths").values() for path in paths}
+    unknown = tuple(path for path in changed if path not in owned)
     if unknown and config["unknown_paths"] == "all":
-        direct = all_names
-        unknown = []
-    closure = set(direct)
-    changed_set = True
-    while changed_set:
-        before = set(closure)
-        for name in list(closure):
-            closure.update(surfaces[name]["depends_on"])
-            closure.update(surfaces[name]["invalidates"])
-        for name, surface in surfaces.items():
-            if set(surface["depends_on"]) & closure:
-                closure.add(name)
-        changed_set = closure != before
-    return closure, unknown
+        return Selection(frozenset(surfaces), frozenset(), scope="unknown_path_selects_all")
+    # Declared inputs are part of the evidence identity, so a change to one is an impact too.
+    touched = _touched(surfaces, changed, "paths", "inputs")
+    test, build = split_selection(surfaces, {name for name, paths in touched.items() if paths} | set(also))
+    return Selection(test, build, unknown)
+
+
+def affected_surfaces(config: dict[str, Any], changed: list[str]) -> tuple[set[str], list[str]]:
+    """Every surface with work to do, and the unmapped files that block the plan."""
+    selection = select_surfaces(config, changed)
+    return set(selection.test | selection.build), list(selection.unknown)
 
 
 def git_files(root: Path) -> dict[str, tuple[str, str]]:
@@ -183,16 +262,29 @@ def contract_digest(config: dict[str, Any]) -> str:
     return canonical_digest({"engine_version": ENGINE_VERSION, "config": config})
 
 
+def unmapped_digest(root: Path, config: dict[str, Any], files: dict[str, tuple[str, str]]) -> str:
+    """Identity of tracked files no surface declares.
+
+    Nobody has said what these files affect, so every surface's evidence depends on them.
+    """
+    declared = [
+        pattern for surface in config["surfaces"].values()
+        for pattern in surface["paths"] + surface["inputs"]
+    ] + config["global_invalidators"]
+    unmapped = {path: entry for path, entry in files.items() if not _matches_any(path, declared)}
+    return file_digest(root, ["*"], unmapped)
+
+
 def surface_input_digest(
     root: Path, config: dict[str, Any], name: str,
-    files: dict[str, tuple[str, str]],
+    files: dict[str, tuple[str, str]], *, unmapped: str | None = None,
 ) -> str:
     surfaces = config["surfaces"]
     influencers = {name}
     changed = True
     while changed:
         before = set(influencers)
-        for current in list(influencers):
+        for current in before:
             influencers.update(surfaces[current]["depends_on"])
         for candidate, candidate_config in surfaces.items():
             if set(candidate_config["invalidates"]) & influencers:
@@ -210,6 +302,7 @@ def surface_input_digest(
         "influencers": sorted(influencers),
         "commands": surface["commands"],
         "files": file_digest(root, patterns, files),
+        "unmapped_files": unmapped if unmapped is not None else unmapped_digest(root, config, files),
     })
 
 
@@ -219,98 +312,256 @@ class EvidenceDecision:
     reason: str
 
 
+def evidence_digest(evidence: dict[str, Any]) -> str:
+    """Identity a caller lists after it has authenticated the producer of this item."""
+    return canonical_digest(evidence)
+
+
+def _timestamp(value: str) -> datetime | None:
+    if not _TIMESTAMP.fullmatch(value):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _malformed(evidence: dict[str, Any]) -> bool:
+    attempt = evidence["run_attempt"]
+    if any(not isinstance(evidence[key], str) or not evidence[key] for key in _EVIDENCE_TEXT_FIELDS):
+        return True
+    return type(attempt) is not int or attempt < 1 or not _RUN_ID.fullmatch(evidence["run_id"])
+
+
+def _shape_problem(evidence: dict[str, Any]) -> str | None:
+    """Why this item cannot be read as current evidence, or None."""
+    version = evidence.get("schema_version")
+    if type(version) is not int or version > EVIDENCE_SCHEMA_VERSION:
+        return "schema version mismatch"
+    if version < EVIDENCE_SCHEMA_VERSION:
+        return f"evidence schema {version} has no expiry; kept as history only"
+    missing = _EVIDENCE_FIELDS - set(evidence)
+    if missing:
+        return f"missing fields: {sorted(missing)}"
+    if set(evidence) - _EVIDENCE_FIELDS:
+        return "unknown fields"
+    return "malformed fields" if _malformed(evidence) else None
+
+
+def _validity_problem(evidence: dict[str, Any], now: datetime) -> str | None:
+    issued, expires = _timestamp(evidence["issued_at"]), _timestamp(evidence["expires_at"])
+    if issued is None or expires is None or expires <= issued:
+        return "malformed validity period"
+    if expires - issued > MAX_EVIDENCE_LIFETIME:
+        return "validity period too long"
+    if issued > now + MAX_CLOCK_SKEW:
+        return "issued in the future"
+    if expires <= now:
+        return "expired"
+    return None
+
+
+@dataclass(frozen=True)
+class EvidencePolicy:
+    """What the caller trusts for one plan. None of it comes from the evidence itself."""
+
+    repository: str
+    installation_id: str
+    tree_oid: str
+    contract: str
+    accepted_producers: Collection[str]
+    now: datetime
+    execution_environment: str = "unspecified"
+    revoked_runs: Collection[str] = ()
+    # Digests whose producer the caller has verified. None means it did not ask for that.
+    authenticated: Collection[str] | None = None
+
+
+def _trust_problem(evidence: dict[str, Any], policy: EvidencePolicy) -> str | None:
+    """Why this producer or run may not stand in for a fresh one, or None."""
+    run = f"{evidence['run_id']}/{evidence['run_attempt']}"
+    if evidence["producer_version"] not in policy.accepted_producers:
+        return "producer not accepted"
+    if not _IMMUTABLE_PRODUCER.fullmatch(evidence["producer_version"]):
+        return "producer is not immutable"
+    if {run, evidence["run_id"]} & set(policy.revoked_runs):
+        return "producer run revoked"
+    if policy.authenticated is not None and evidence_digest(evidence) not in policy.authenticated:
+        return "producer not authenticated"
+    return _validity_problem(evidence, policy.now)
+
+
+def judge_evidence(
+    evidence: dict[str, Any], policy: EvidencePolicy, *, surface: str, input_digest: str
+) -> EvidenceDecision:
+    """Decide whether one result may replace a fresh run. Every refusal leads to a fresh run."""
+    problem = _shape_problem(evidence)
+    if problem:
+        return EvidenceDecision(False, problem)
+    expected = (
+        ("repository", policy.repository, "repository mismatch"),
+        ("installation_id", policy.installation_id, "installation mismatch"),
+        ("test_contract_digest", policy.contract, "test contract mismatch"),
+        ("surface", surface, "surface mismatch"),
+        ("input_closure_digest", input_digest, "input closure mismatch"),
+        ("execution_environment", policy.execution_environment, "execution environment mismatch"),
+        ("verdict", "executed_pass", "evidence is not an executed pass"),
+    )
+    for field, value, reason in expected:
+        if evidence[field] != value:
+            return EvidenceDecision(False, reason)
+    problem = _trust_problem(evidence, policy)
+    if problem:
+        return EvidenceDecision(False, problem)
+    mode = "exact tree" if evidence["tree_oid"] == policy.tree_oid else "composed input closure"
+    return EvidenceDecision(True, mode)
+
+
 def validate_evidence(
     evidence: dict[str, Any], *, repository: str, installation_id: str, tree_oid: str,
-    contract: str, surface: str, input_digest: str, accepted_producers: set[str]
+    contract: str, surface: str, input_digest: str, accepted_producers: Collection[str],
+    now: datetime | None = None, **trust: Any,
 ) -> EvidenceDecision:
-    required = {
-        "schema_version", "repository", "installation_id", "tree_oid", "test_contract_digest",
-        "producer_version", "surface", "input_closure_digest", "verdict"
-    }
-    missing = required - set(evidence)
-    if missing:
-        return EvidenceDecision(False, f"missing fields: {sorted(missing)}")
-    checks = (
-        (evidence["schema_version"] == SCHEMA_VERSION, "schema version mismatch"),
-        (evidence["repository"] == repository, "repository mismatch"),
-        (str(evidence["installation_id"]) == installation_id, "installation mismatch"),
-        (evidence["test_contract_digest"] == contract, "test contract mismatch"),
-        (evidence["producer_version"] in accepted_producers, "producer not accepted"),
-        (evidence["surface"] == surface, "surface mismatch"),
-        (evidence["input_closure_digest"] == input_digest, "input closure mismatch"),
-        (evidence["verdict"] == "executed_pass", "evidence is not an executed pass"),
+    """Keyword form of `judge_evidence`; `now` defaults to this machine's clock."""
+    policy = EvidencePolicy(
+        repository, installation_id, tree_oid, contract, accepted_producers, now or datetime.now(UTC), **trust
     )
-    for valid, reason in checks:
-        if not valid:
-            return EvidenceDecision(False, reason)
-    mode = "exact tree" if evidence["tree_oid"] == tree_oid else "composed input closure"
-    return EvidenceDecision(True, mode)
+    return judge_evidence(evidence, policy, surface=surface, input_digest=input_digest)
+
+
+def _plan_lanes(
+    surfaces: dict[str, Any], required: Collection[str], digests: dict[str, str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Make each lane a self-contained job.
+
+    Lanes run as separate jobs on clean checkouts, so one lane cannot use files another
+    lane built. Each lane starts with the prerequisites its own surfaces need, in order.
+    """
+    members: dict[str, set[str]] = {}
+    for name in required:
+        members.setdefault(surfaces[name]["lane"], set()).add(name)
+    return {
+        lane: [
+            {
+                "surface": name, "commands": surfaces[name]["commands"],
+                "working_directory": surfaces[name]["working_directory"],
+                "input_closure_digest": digests[name],
+                "purpose": "validate" if name in names else "build_prerequisite",
+            }
+            for name in execution_order(surfaces, prerequisites(surfaces, names))
+        ]
+        for lane, names in sorted(members.items())
+    }
+
+
+def _review_evidence(
+    name: str, digest: str, items: list[dict[str, Any]], policy: EvidencePolicy
+) -> tuple[str, list[dict[str, str]]]:
+    """The surface's verdict, plus the reason each refused item was refused."""
+    rejected = []
+    for evidence in items:
+        if evidence.get("surface") != name:
+            continue
+        decision = judge_evidence(evidence, policy, surface=name, input_digest=digest)
+        if decision.reusable:
+            return ("reused_exact_pass" if decision.reason == "exact tree" else "reused_composed_pass"), rejected
+        rejected.append({"surface": name, "reason": decision.reason})
+    return "execution_required", rejected
+
+
+def _admit(
+    root: Path, config: dict[str, Any], selection: Selection, items: list[dict[str, Any]], policy: EvidencePolicy
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], list[dict[str, str]]]:
+    """Per-surface verdicts, lane work and refused evidence for a fully mapped change."""
+    surfaces = config["surfaces"]
+    report: dict[str, Any] = {name: {"verdict": "not_applicable", "reason": "surface not affected"} for name in surfaces}
+    selected = selection.test | selection.build
+    if not selected:
+        return report, {}, []
+    files = git_files(root)
+    unmapped = unmapped_digest(root, config, files)
+    digests = {name: surface_input_digest(root, config, name, files, unmapped=unmapped) for name in selected}
+    rejected: list[dict[str, str]] = []
+    for name in sorted(selection.test):
+        verdict, refused = _review_evidence(name, digests[name], items, policy)
+        rejected += refused
+        report[name] = {"verdict": verdict, "input_closure_digest": digests[name]}
+    required = {name for name in selection.test if report[name]["verdict"] == "execution_required"}
+    needed = prerequisites(surfaces, required)
+    for name in selection.build:
+        report[name] = (
+            {"verdict": "prerequisite_only", "input_closure_digest": digests[name]} if name in needed
+            else {"verdict": "not_applicable", "reason": "prerequisite output not needed"}
+        )
+    return report, _plan_lanes(surfaces, required, digests), rejected
 
 
 def build_plan(
     root: Path, config: dict[str, Any], changed: list[str], evidence_items: list[dict[str, Any]],
-    *, repository: str, installation_id: str, tree_oid: str, accepted_producers: set[str]
+    *, repository: str, installation_id: str, tree_oid: str, accepted_producers: Collection[str],
+    now: datetime | None = None, **trust: Any,
 ) -> dict[str, Any]:
-    affected, unknown = affected_surfaces(config, changed)
-    contract = contract_digest(config)
-    files = git_files(root)
-    surfaces: dict[str, Any] = {}
-    lanes: dict[str, list[dict[str, Any]]] = {}
-    for name in sorted(config["surfaces"]):
-        if name not in affected:
-            surfaces[name] = {"verdict": "not_applicable", "reason": "surface not affected"}
-            continue
-        digest = surface_input_digest(root, config, name, files)
-        decision = EvidenceDecision(False, "no evidence")
-        for evidence in evidence_items:
-            candidate = validate_evidence(
-                evidence, repository=repository, installation_id=installation_id,
-                tree_oid=tree_oid, contract=contract, surface=name, input_digest=digest,
-                accepted_producers=accepted_producers,
-            )
-            if candidate.reusable:
-                decision = candidate
-                break
-        if decision.reusable:
-            verdict = "reused_exact_pass" if decision.reason == "exact tree" else "reused_composed_pass"
-            surfaces[name] = {"verdict": verdict, "input_closure_digest": digest}
-        else:
-            surface = config["surfaces"][name]
-            work = {
-                "surface": name, "commands": surface["commands"],
-                "working_directory": surface["working_directory"], "input_closure_digest": digest,
-            }
-            lanes.setdefault(surface["lane"], []).append(work)
-            surfaces[name] = {"verdict": "execution_required", "input_closure_digest": digest}
+    surfaces = config["surfaces"]
+    selection = select_surfaces(config, changed)
+    policy = EvidencePolicy(
+        repository, installation_id, tree_oid, contract_digest(config), accepted_producers,
+        now or datetime.now(UTC), **trust
+    )
+    blocked = bool(selection.unknown)
+    if blocked:
+        # An unmapped file can affect anything, so a partial answer is not an answer.
+        selection = Selection(frozenset(), frozenset(), selection.unknown)
+        report: dict[str, Any] = {name: {"verdict": "blocked", "reason": "unmapped files"} for name in surfaces}
+        lanes: dict[str, list[dict[str, Any]]] = {}
+        rejected: list[dict[str, str]] = []
+    else:
+        report, lanes, rejected = _admit(root, config, selection, evidence_items, policy)
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": PLAN_SCHEMA_VERSION,
         "engine_version": ENGINE_VERSION,
         "required_context": config["required_context"],
         "repository": repository,
         "installation_id": installation_id,
         "tree_oid": tree_oid,
-        "test_contract_digest": contract,
+        "test_contract_digest": policy.contract,
+        "execution_environment": policy.execution_environment,
         "changed_files": changed,
-        "unknown_files": unknown,
-        "blocked": bool(unknown),
-        "surfaces": surfaces,
+        "unknown_files": list(selection.unknown),
+        "blocked": blocked,
+        "full_validation_required": blocked,
+        "selection": {
+            "test": execution_order(surfaces, selection.test),
+            "build": execution_order(surfaces, selection.build),
+        },
+        "surfaces": report,
         "lanes": lanes,
+        "rejected_evidence": rejected,
     }
 
 
-def _read_evidence(directory: Path | None) -> list[dict[str, Any]]:
+def _read_evidence(directory: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Read candidate evidence. Anything unreadable is reported and cannot be reused."""
+    items: list[dict[str, Any]] = []
+    unreadable: list[dict[str, str]] = []
     if directory is None or not directory.exists():
-        return []
-    result = []
+        return items, unreadable
     for path in sorted(directory.glob("*.json")):
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise AdmissionError(f"invalid evidence {path}: {exc}") from exc
-        if not isinstance(item, dict):
-            raise AdmissionError(f"evidence {path} must be an object")
-        result.append(item)
-    return result
+        except (OSError, ValueError, RecursionError):
+            item = None
+        if isinstance(item, dict):
+            items.append(item)
+        else:
+            unreadable.append({"surface": "unknown", "reason": f"unreadable evidence file {path.name}"})
+    return items, unreadable
+
+
+def _string_set(path: Path, where: str) -> set[str]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+        raise AdmissionError(f"{where} must be a JSON array of non-empty strings")
+    return set(value)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -327,6 +578,12 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--installation-id", required=True)
     plan.add_argument("--tree-oid", required=True)
     plan.add_argument("--accepted-producer", action="append", required=True)
+    plan.add_argument("--execution-environment", default="unspecified")
+    plan.add_argument(
+        "--authenticated-evidence-json", type=Path,
+        help="array of evidence digests whose producer the caller verified; when given, other evidence is refused",
+    )
+    plan.add_argument("--revoked-runs-json", type=Path, help="array of run IDs or run_id/attempt pairs to refuse")
     plan.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
@@ -340,11 +597,23 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(extra, list) or any(not isinstance(item, str) for item in extra):
                 raise AdmissionError("changed-files JSON must be an array of strings")
             changed.extend(extra)
+        evidence, unreadable = _read_evidence(args.evidence_dir)
         result = build_plan(
-            args.root.resolve(), config, sorted(set(changed)), _read_evidence(args.evidence_dir),
+            args.root.resolve(), config, sorted(set(changed)), evidence,
             repository=args.repository, installation_id=args.installation_id,
             tree_oid=args.tree_oid, accepted_producers=set(args.accepted_producer),
+            execution_environment=args.execution_environment,
+            authenticated=(
+                _string_set(args.authenticated_evidence_json, "authenticated evidence")
+                if args.authenticated_evidence_json else None
+            ),
+            revoked_runs=_string_set(args.revoked_runs_json, "revoked runs") if args.revoked_runs_json else set(),
         )
+        unreadable += [
+            {"surface": "unknown", "reason": "surface mismatch"} for item in evidence
+            if item.get("surface") not in list(config["surfaces"])
+        ]
+        result["rejected_evidence"] = unreadable + result["rejected_evidence"]
         payload = json.dumps(result, indent=2, sort_keys=True) + "\n"
         if args.output:
             args.output.write_text(payload, encoding="utf-8")

@@ -33,13 +33,30 @@ on:
       evidence_bundle_json:
         type: string
         default: '[]'
-        description: Provenance-validated evidence candidates supplied by a trusted caller/broker.
+        description: Evidence candidates supplied by a trusted caller or broker. Unreadable items lead to fresh checks.
+      authenticated_evidence_json:
+        type: string
+        default: '[]'
+        description: Digests (`evidence_digest`) of the items whose producer the caller verified. Other evidence is never reused.
+      revoked_runs_json:
+        type: string
+        default: '[]'
+        description: Producer runs to refuse, as `run_id` or `run_id/attempt`.
+      execution_environment:
+        type: string
+        default: ''
+        description: Identity of the runner image and toolchain. Defaults to the runs_on label. Evidence from another environment is never reused.
       runs_on:
         type: string
         default: ubuntu-latest
       shadow:
         type: boolean
         default: true
+        description: Report configuration problems as warnings. Commands still run once the base has a config; use report_only to run none.
+      report_only:
+        type: boolean
+        default: false
+        description: Plan and report without running any command. Existing checks must stay required.
       timeout_minutes:
         type: number
         default: 15
@@ -62,6 +79,7 @@ jobs:
       lanes: ${{ steps.plan.outputs.lanes }}
       blocked: ${{ steps.plan.outputs.blocked }}
       bootstrap: ${{ steps.trusted-config.outputs.bootstrap }}
+      component_map: ${{ steps.component-map.outputs.status }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -88,6 +106,7 @@ jobs:
           CONFIG_PATH: ${{ inputs.config_path }}
           EVIDENCE_BUNDLE_JSON: ${{ inputs.evidence_bundle_json }}
           SHADOW: ${{ inputs.shadow }}
+          REPORT_ONLY: ${{ inputs.report_only }}
           HEAD_SHA: ${{ inputs.head_sha }}
         shell: bash -euo pipefail {0}
         run: |
@@ -95,6 +114,14 @@ jobs:
             echo "::error::base_sha and head_sha must be full 40-character Git object IDs."
             exit 1
           fi
+          # A missing commit is not the same as a base without a config. Without the
+          # base there is no trusted policy and no diff, so nothing can be planned.
+          for commit in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! git cat-file -e "${commit}^{commit}" 2>/dev/null; then
+              echo "::error::Commit ${commit} is not in this checkout, so its changes are unknown."
+              exit 1
+            fi
+          done
           # The candidate checkout can carry this path as files or a symlink. Start
           # from nothing so only caller-supplied inputs reach the planner.
           rm -rf .integration-admission
@@ -102,7 +129,7 @@ jobs:
           if git cat-file -e "${BASE_SHA}:${CONFIG_PATH}" 2>/dev/null; then
             git show "${BASE_SHA}:${CONFIG_PATH}" > .integration-admission/trusted-config.json
             echo "bootstrap=false" >> "$GITHUB_OUTPUT"
-          elif [ "$SHADOW" = "true" ]; then
+          elif [ "$SHADOW" = "true" ] || [ "${REPORT_ONLY:-false}" = "true" ]; then
             cp "$CONFIG_PATH" .integration-admission/trusted-config.json
             echo "bootstrap=true" >> "$GITHUB_OUTPUT"
             echo "::warning::Base has no admission config; validating candidate config in non-executing bootstrap mode."
@@ -113,16 +140,20 @@ jobs:
           # -I keeps candidate files such as json.py off the import path.
           printf '%s' "$EVIDENCE_BUNDLE_JSON" | python3 -I -c '
           import json, pathlib, sys
-          value = json.load(sys.stdin)
+          try:
+              value = json.load(sys.stdin)
+          except (ValueError, RecursionError):
+              value = None
           if not isinstance(value, list):
-              raise SystemExit("evidence_bundle_json must be an array")
+              print("::warning::evidence_bundle_json is not a JSON array; no evidence will be reused.")
+              value = []
           out = pathlib.Path(".integration-admission/evidence")
           for index, item in enumerate(value):
-              if not isinstance(item, dict):
-                  raise SystemExit(f"evidence[{index}] must be an object")
               (out / f"{index:04d}.json").write_text(json.dumps(item, sort_keys=True))
           '
-          git diff --name-only -z "$BASE_SHA" "${HEAD_SHA}" |
+          # Without rename detection a move lists both paths. The submodule flag stops a
+          # candidate .gitmodules from hiding a moved submodule pointer.
+          git diff --no-renames --ignore-submodules=none --name-only -z "$BASE_SHA" "${HEAD_SHA}" |
             python3 -I -c 'import json,sys,pathlib; pathlib.Path(".integration-admission/changed.json").write_text(json.dumps([p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]))'
 
       - name: Validate candidate component map and generated config
@@ -138,6 +169,7 @@ jobs:
           echo "valid=false" >> "$GITHUB_OUTPUT"
           if [ ! -f "$COMPONENT_MAP_PATH" ]; then
             if git cat-file -e "${BASE_SHA}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
+              echo "status=removed" >> "$GITHUB_OUTPUT"
               message="Base ref has a component map at ${COMPONENT_MAP_PATH}, but the candidate removed it; de-adoption cannot be validated automatically."
               if [ "$SHADOW" = "true" ]; then
                 echo "::warning::${message}"
@@ -146,6 +178,7 @@ jobs:
               echo "::error::${message}"
               exit 1
             fi
+            echo "status=absent" >> "$GITHUB_OUTPUT"
             echo "No component map at ${COMPONENT_MAP_PATH}; hand-written admission config remains supported."
             exit 0
           fi
@@ -158,6 +191,7 @@ jobs:
           set -e
           cat .integration-admission/component-map-validation.json
           if [ "$status" -ne 0 ]; then
+            echo "status=invalid" >> "$GITHUB_OUTPUT"
             if [ "$SHADOW" = "true" ]; then
               echo "::warning::Component map validation failed in shadow mode (status ${status})."
               exit 0
@@ -166,6 +200,18 @@ jobs:
             exit "$status"
           fi
           echo "valid=true" >> "$GITHUB_OUTPUT"
+          echo "status=valid" >> "$GITHUB_OUTPUT"
+          # The base map labels both sides of a move. A base map this engine cannot read
+          # only costs the labels: the changed map already selects every component.
+          base_map=.integration-admission/base-component-map.json
+          if git cat-file -e "${BASE_SHA}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
+            git show "${BASE_SHA}:${COMPONENT_MAP_PATH}" > "$base_map"
+            if ! python3 .integration-admission-pack/scripts/ci/component_map.py validate \
+              --root . --map "$base_map" --no-verify-pins > /dev/null; then
+              echo "::warning::The base component map is not readable, so the report has no source labels for moved files."
+              rm -f "$base_map"
+            fi
+          fi
 
       - name: Emit report-only component impact evidence
         if: ${{ steps.component-map.outputs.valid == 'true' }}
@@ -179,6 +225,7 @@ jobs:
           output_json: .integration-admission/component-impact.json
           output_markdown: .integration-admission/component-impact.md
           component_map_script: .integration-admission-pack/scripts/ci/component_map.py
+          base_map_json: .integration-admission/base-component-map.json
 
       - name: Plan admission
         id: plan
@@ -187,9 +234,14 @@ jobs:
           INSTALLATION_ID: ${{ inputs.installation_id }}
           HEAD_SHA: ${{ inputs.head_sha }}
           ACCEPTED_PRODUCER: ${{ inputs.accepted_producer }}
+          AUTHENTICATED_EVIDENCE_JSON: ${{ inputs.authenticated_evidence_json }}
+          REVOKED_RUNS_JSON: ${{ inputs.revoked_runs_json }}
+          EXECUTION_ENVIRONMENT: ${{ inputs.execution_environment || inputs.runs_on }}
         shell: bash -euo pipefail {0}
         run: |
           TREE_OID=$(git rev-parse "${HEAD_SHA}^{tree}")
+          printf '%s' "$AUTHENTICATED_EVIDENCE_JSON" > .integration-admission/authenticated.json
+          printf '%s' "$REVOKED_RUNS_JSON" > .integration-admission/revoked.json
           set +e
           python3 .integration-admission-pack/scripts/ci/integration_admission.py \
             --config .integration-admission/trusted-config.json --root . plan \
@@ -197,10 +249,19 @@ jobs:
             --evidence-dir .integration-admission/evidence \
             --repository "$REPOSITORY" --installation-id "$INSTALLATION_ID" \
             --tree-oid "$TREE_OID" --accepted-producer "$ACCEPTED_PRODUCER" \
+            --execution-environment "$EXECUTION_ENVIRONMENT" \
+            --authenticated-evidence-json .integration-admission/authenticated.json \
+            --revoked-runs-json .integration-admission/revoked.json \
             --output .integration-admission/plan.json
           status=$?
           set -e
           [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || exit "$status"
+          # An older engine has no expiry rule and orders lanes differently, so its plan is not usable here.
+          if ! jq -e '.schema_version == 2 and (.blocked | type == "boolean") and (.lanes | type == "object")' \
+            .integration-admission/plan.json > /dev/null 2>&1; then
+            echo "::error::The planner gave no plan this workflow can read. Pin pack_ref to the same release as this workflow."
+            exit 1
+          fi
           plan=$(jq -c . .integration-admission/plan.json)
           echo "plan=$plan" >> "$GITHUB_OUTPUT"
           echo "lanes=$(jq -c '.lanes | to_entries | map({lane:.key, work:.value})' .integration-admission/plan.json)" >> "$GITHUB_OUTPUT"
@@ -227,7 +288,7 @@ jobs:
   execute:
     name: Integration Admission · ${{ matrix.item.lane }}
     needs: plan
-    if: ${{ needs.plan.outputs.bootstrap != 'true' && needs.plan.outputs.blocked != 'true' && needs.plan.outputs.lanes != '[]' }}
+    if: ${{ !inputs.report_only && needs.plan.outputs.bootstrap == 'false' && needs.plan.outputs.blocked == 'false' && needs.plan.outputs.lanes != '[]' }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     strategy:
@@ -278,8 +339,28 @@ jobs:
           SHADOW: ${{ inputs.shadow }}
           BOOTSTRAP: ${{ needs.plan.outputs.bootstrap }}
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          REPORT_ONLY: ${{ inputs.report_only }}
+          COMPONENT_MAP: ${{ needs.plan.outputs.component_map }}
         shell: bash -euo pipefail {0}
         run: |
+          if [ "$REPORT_ONLY" = "true" ]; then
+            # An observer that could not finish says so. It never looks like a pass.
+            if [ "$PLAN_RESULT" != "success" ] || [ "$EXECUTE_RESULT" != "skipped" ] ||
+              { [ "$COMPONENT_MAP" != "valid" ] && [ "$COMPONENT_MAP" != "absent" ]; } ||
+              { [ "$BLOCKED" != "true" ] && [ "$BLOCKED" != "false" ]; }; then
+              echo "verdict=report_only_unknown" >> "$GITHUB_OUTPUT"
+              echo "::error::The report is unknown. Keep running the existing checks."
+              exit 1
+            fi
+            if [ "$BLOCKED" = "true" ]; then
+              echo "verdict=report_only_blocked" >> "$GITHUB_OUTPUT"
+              echo "::warning::Unmapped files block this report. Keep running the existing checks."
+              exit 0
+            fi
+            echo "verdict=report_only_plan" >> "$GITHUB_OUTPUT"
+            echo "::notice::Report only: no command ran. Keep running the existing checks."
+            exit 0
+          fi
           if [ "$PLAN_RESULT" != "success" ]; then
             echo "verdict=blocked_infrastructure" >> "$GITHUB_OUTPUT"
             echo "::error::Admission planner did not complete successfully."
@@ -310,6 +391,10 @@ jobs:
           fi
           if [ "$(printf '%s' "$PLAN_JSON" | jq '.lanes | length')" -eq 0 ]; then
             echo "verdict=reused_or_not_applicable" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$EXECUTE_RESULT" = "success" ]; then
             echo "verdict=executed_pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "verdict=blocked_infrastructure" >> "$GITHUB_OUTPUT"
+            echo "::error::The plan needed checks, but none ran."
+            exit 1
           fi

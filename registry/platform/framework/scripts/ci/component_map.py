@@ -22,8 +22,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
-ENGINE_VERSION = "component-map/v1"
+SCHEMA_VERSION = 1  # The component map a project owns.
+REPORT_SCHEMA_VERSION = 2
+ENGINE_VERSION = "component-map/v2"
 MAX_CONTRACT_SNAPSHOT_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_CONTRACT_SNAPSHOT_BYTES = 50 * 1024 * 1024
 MAX_EXTERNAL_CONTRACTS = 256
@@ -665,38 +666,23 @@ def _direct_matches(
     return result
 
 
-def _unknown_files(
-    component_map: dict[str, Any], executable: set[str], changed: list[str]
-) -> list[str]:
-    integration = _integration_module()
-    owners = internal_contract_owners(component_map)
-    owned = {
-        name: owned_paths(component_map, component_map["components"][name], owners)
-        for name in executable
-    }
-    patterns = [pattern for name in executable for pattern in owned[name]]
-    return sorted(
-        path for path in changed
-        if not any(integration.matches(path, pattern) for pattern in patterns)
-    )
+def _changed_path(value: Any) -> str:
+    """Accept any path Git can track inside the repository.
+
+    These are data from a diff, not patterns somebody declared, so spaces at the ends of a
+    name or a backslash are legal. An unmapped name still blocks.
+    """
+    if not isinstance(value, str) or not value or len(value) > MAX_PATH_CHARS:
+        raise ComponentMapError(f"changed files must be non-empty strings within {MAX_PATH_CHARS} characters")
+    if any(part in {"", ".", ".."} for part in value.split("/")):
+        raise ComponentMapError("changed files must be canonical and stay inside the repository")
+    return value
 
 
-def _topological_order(component_map: dict[str, Any], names: set[str]) -> list[str]:
-    visited: set[str] = set()
-    order: list[str] = []
-
-    def visit(name: str) -> None:
-        if name in visited:
-            return
-        visited.add(name)
-        component = component_map["components"][name]
-        for dependency in sorted(set(component["depends_on"]) & names):
-            visit(dependency)
-        order.append(name)
-
-    for name in sorted(names):
-        visit(name)
-    return order
+def _changed_paths(changed: list[str]) -> list[str]:
+    if len(set(changed)) > MAX_CHANGED_FILES:
+        raise ComponentMapError(f"changed files exceed {MAX_CHANGED_FILES} entries")
+    return sorted({_changed_path(path) for path in changed})
 
 
 def _component_report(component: dict[str, Any], reasons: set[str], matched: list[str]) -> dict[str, Any]:
@@ -720,133 +706,190 @@ def _component_report(component: dict[str, Any], reasons: set[str], matched: lis
     return report
 
 
+def _executable(component_map: dict[str, Any]) -> set[str]:
+    return {
+        name for name, component in component_map["components"].items()
+        if component["lifecycle"] != "retired"
+    }
+
+
+def _dependency_reasons(component_map: dict[str, Any], selection: Any, followed: set[str]) -> Any:
+    """Yield (component, reason) for each dependency edge inside the selection."""
+    for name in selection.test | selection.build:
+        for dependency in component_map["components"][name]["depends_on"]:
+            if dependency in selection.build:
+                yield dependency, f"build_prerequisite_of:{name}"
+            elif name in followed:
+                yield name, f"depends_on:{dependency}"
+
+
+def _consumer_reasons(component_map: dict[str, Any], selection: Any, followed: set[str]) -> Any:
+    """Yield (component, reason) for each changed producer that reached a consumer."""
+    for source, targets in invalidation_reasons(component_map).items():
+        if source in selection.test:
+            for target in followed & set(targets):
+                yield from ((target, reason) for reason in targets[target])
+
+
+def _selection_reasons(
+    component_map: dict[str, Any], selection: Any, direct: dict[str, list[str]], explicit: list[str]
+) -> dict[str, set[str]]:
+    """Why each component is there. One that did not itself change lists every edge that reached it."""
+    found = [(name, "direct_path_match") for name in direct]
+    found += [(name, "explicit_selection") for name in explicit]
+    selected = selection.test | selection.build
+    if selection.scope != "mapped":
+        found += [(name, selection.scope) for name in selected]
+    else:
+        followed = selection.test - set(direct) - set(explicit)
+        found += _consumer_reasons(component_map, selection, followed)
+        found += _dependency_reasons(component_map, selection, followed)
+    reasons: dict[str, set[str]] = {name: set() for name in selected}
+    for name, reason in found:
+        reasons[name].add(reason)
+    return reasons
+
+
+def _file_owners(
+    component_map: dict[str, Any], base_map: dict[str, Any] | None, changed: list[str]
+) -> list[dict[str, Any]]:
+    """Label each changed file from both sides, so a move shows its source and destination."""
+    def owners(source: dict[str, Any]) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {path: [] for path in changed}
+        for name, matches in sorted(_direct_matches(source, _executable(source), changed).items()):
+            for path in matches:
+                result[path].append(name)
+        return result
+
+    candidate = owners(component_map)
+    base = owners(base_map) if base_map is not None else None
+    return [
+        {"path": path, "candidate": candidate[path], "base": base[path] if base is not None else None}
+        for path in changed
+    ]
+
+
+def _plan_step(component_map: dict[str, Any], name: str, purpose: str) -> dict[str, Any]:
+    component = component_map["components"][name]
+    return {
+        "component": name,
+        "purpose": purpose,
+        "lane": component["lane"],
+        "working_directory": component["working_directory"],
+        "commands": list(component["checks"]),
+    }
+
+
+def _release_candidate(component_map: dict[str, Any], name: str, reasons: set[str]) -> dict[str, Any]:
+    component = component_map["components"][name]
+    return {
+        "component": name,
+        "application": component["application"],
+        "owner": component["owner"],
+        "deployment_targets": component["deployment_targets"],
+        "selection": "initial" if reasons & {"direct_path_match", "explicit_selection"} else "dependent_evidence",
+        "reasons": sorted(reasons),
+        **({"recovery_reference": component["recovery_reference"]} if "recovery_reference" in component else {}),
+    }
+
+
 def build_impact(
     component_map: dict[str, Any], changed: list[str], selected: list[str] | None = None,
     *, map_path: str = "config/component-map.json",
     generated_path: str = "config/integration-admission.json",
+    base_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Report what a change affects. The report never authorises a release.
+
+    `base_map` is the map from the trusted base. When it differs from the candidate map,
+    ownership itself changed, so every component is selected.
+    """
     selected = selected or []
-    if any(not isinstance(path, str) or not path for path in changed):
-        raise ComponentMapError("changed files must be non-empty strings")
-    if len(set(changed)) > MAX_CHANGED_FILES:
-        raise ComponentMapError(f"changed files exceed {MAX_CHANGED_FILES} entries")
-    for path in changed:
-        _safe_relative(path, "changed files")
+    changed = _changed_paths(changed)
     if any(not isinstance(name, str) or not name for name in selected):
         raise ComponentMapError("selected components must be non-empty strings")
-    changed = sorted(set(changed))
-    executable = {
-        name for name, component in component_map["components"].items()
-        if component["lifecycle"] != "retired"
-    }
-    selected_names = sorted({resolve_component(component_map, item) for item in selected})
-    integration_config = compile_integration_config(
-        component_map, map_path=map_path, generated_path=generated_path
-    )
+    explicit = sorted({resolve_component(component_map, item) for item in selected})
+    config = compile_integration_config(component_map, map_path=map_path, generated_path=generated_path)
     integration = _integration_module()
-
-    reasons: dict[str, set[str]] = {}
-    closure: set[str] = set()
-    global_hit = any(
-        integration.matches(path, pattern)
-        for path in changed
-        for pattern in integration_config["global_invalidators"]
-    )
-    unknown: list[str] = []
+    executable = _executable(component_map)
+    map_changed = base_map is not None and canonical_digest(base_map) != canonical_digest(component_map)
+    known = integration.select_surfaces(config, changed + [map_path] * map_changed, explicit)
     direct = _direct_matches(component_map, executable, changed)
-    if global_hit:
-        for name in executable:
-            closure.add(name)
-            reasons.setdefault(name, set()).add("global_invalidator")
-    else:
-        unknown = _unknown_files(component_map, executable, changed)
-        if unknown and component_map["unknown_paths"] == "all":
-            for name in executable:
-                closure.add(name)
-                reasons.setdefault(name, set()).add("unknown_path_selects_all")
-            unknown = []
-    for name in direct:
-        closure.add(name)
-        reasons.setdefault(name, set()).add("direct_path_match")
-    for name in selected_names:
-        closure.add(name)
-        reasons.setdefault(name, set()).add("explicit_selection")
-
-    edges = invalidation_reasons(component_map)
-    progressed = True
-    while progressed:
-        progressed = False
-        snapshot = sorted(closure)
-        for name in snapshot:
-            component = component_map["components"][name]
-            for dependency in sorted(component["depends_on"]):
-                if dependency not in closure:
-                    closure.add(dependency)
-                    reasons.setdefault(dependency, set()).add(f"build_prerequisite_of:{name}")
-                    progressed = True
-            for target, edge_reasons in sorted(edges.get(name, {}).items()):
-                if target not in closure:
-                    closure.add(target)
-                    reasons.setdefault(target, set()).update(edge_reasons)
-                    progressed = True
-        for candidate in sorted(executable):
-            if candidate in closure:
-                continue
-            dependencies = sorted(component_map["components"][candidate]["depends_on"])
-            hit = next((dependency for dependency in dependencies if dependency in closure), None)
-            if hit is not None:
-                closure.add(candidate)
-                reasons.setdefault(candidate, set()).add(f"depends_on:{hit}")
-                progressed = True
-
-    order = _topological_order(component_map, closure)
-    components_report = {
-        name: _component_report(
-            component_map["components"][name], reasons.get(name, set()), direct.get(name, [])
-        )
-        for name in order
-    }
-    validation_plan = [
-        {
-            "component": name,
-            "lane": component_map["components"][name]["lane"],
-            "working_directory": component_map["components"][name]["working_directory"],
-            "commands": list(component_map["components"][name]["checks"]),
-        }
-        for name in order
-    ]
-    release_candidates = [
-        {
-            "component": name,
-            "application": component_map["components"][name]["application"],
-            "owner": component_map["components"][name]["owner"],
-            "deployment_targets": component_map["components"][name]["deployment_targets"],
-            "selection": "initial" if reasons.get(name, set()) & {"direct_path_match", "explicit_selection"} else "dependent_evidence",
-            "reasons": sorted(reasons.get(name, set())),
-            **({"recovery_reference": component_map["components"][name]["recovery_reference"]}
-               if "recovery_reference" in component_map["components"][name] else {}),
-        }
-        for name in order
-        if component_map["components"][name]["deployment_targets"]
+    reasons = _selection_reasons(component_map, known, direct, explicit)
+    blocked = bool(known.unknown)
+    selection = known
+    if blocked:
+        # Nobody has said what the unmapped files affect. A partial list would read as
+        # permission to skip the rest, so the plan is the full one and nothing is nominated.
+        selection = integration.Selection(frozenset(executable), frozenset(), known.unknown)
+        reasons = {name: reasons.get(name, set()) | {"unmapped_files_require_full_validation"} for name in executable}
+    surfaces = config["surfaces"]
+    order = integration.execution_order(surfaces, selection.test | selection.build)
+    candidates = [] if blocked else [
+        name for name in order
+        if name in selection.test and component_map["components"][name]["deployment_targets"]
     ]
     report = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": REPORT_SCHEMA_VERSION,
         "engine_version": ENGINE_VERSION,
         "organisation": component_map["organisation"],
         "repository": component_map["repository"],
-        "input": {"changed_files": changed, "selected_components": selected},
+        "input": {
+            "changed_files": changed,
+            "selected_components": selected,
+            "base_component_map_digest": canonical_digest(base_map) if base_map is not None else None,
+        },
         "component_map_digest": canonical_digest(component_map),
-        "integration_contract_digest": integration.contract_digest(integration_config),
-        "blocked": bool(unknown),
-        "unknown_files": unknown,
+        "integration_contract_digest": integration.contract_digest(config),
+        "blocked": blocked,
+        "full_validation_required": blocked,
+        "unknown_files": list(known.unknown),
+        "file_owners": _file_owners(component_map, base_map, changed),
+        "removed_components": sorted(_executable(base_map) - executable) if base_map is not None else [],
+        "selection": {
+            "test": [name for name in order if name in selection.test],
+            "build": [name for name in order if name in selection.build],
+            "candidates": candidates,
+        },
+        "known_impact": {
+            "authority": "none" if blocked else "report_only",
+            "components": integration.execution_order(surfaces, known.test | known.build),
+        },
         "affected_components": order,
-        "unaffected_components": sorted(executable - closure),
-        "components": components_report,
-        "validation_plan": validation_plan,
-        "release_candidates": release_candidates,
+        "unaffected_components": sorted(executable - set(order)),
+        "components": {
+            name: _component_report(component_map["components"][name], reasons[name], direct.get(name, []))
+            for name in order
+        },
+        "validation_plan": [
+            _plan_step(component_map, name, "validate" if name in selection.test else "build_prerequisite")
+            for name in order
+        ],
+        "release_candidates": [_release_candidate(component_map, name, reasons[name]) for name in candidates],
     }
     report["agent_context"] = agent_context(report)
     return report
+
+
+def _inert(value: Any, limit: int = 240) -> str:
+    """Candidate-controlled text that cannot break out of a code span, a table or a line."""
+    text = str(value)
+    if not text.isprintable():
+        text = text.encode("unicode_escape").decode("ascii")
+    text = text.replace("`", "\\x60")
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _code(value: Any, limit: int = 240) -> str:
+    return f"`{_inert(value, limit)}`"
+
+
+def _fenced(text: str) -> str:
+    return text.replace("`", "\\x60")
+
+
+def _cell(values: list[str]) -> str:
+    return "<br>".join(_code(value).replace("|", "\\|") for value in values) or "—"
 
 
 def _bounded(values: list[str], limit: int = 4) -> str:
@@ -859,72 +902,102 @@ def _bounded(values: list[str], limit: int = 4) -> str:
 
 def agent_context(report: dict[str, Any]) -> str:
     """Small deterministic context block suitable for a coding agent prompt."""
-    affected = report["affected_components"]
     lines = [
         f"Component impact for {report['repository']}:",
-        f"- Changed files: {_bounded(report['input']['changed_files'])}",
-        f"- Affected components: {_bounded(affected)}",
+        f"- Changed files: {_bounded([_inert(path) for path in report['input']['changed_files']])}",
     ]
-    if report["release_candidates"]:
-        lines.append(
-            "- Release evidence required for: "
-            + _bounded([item["component"] for item in report["release_candidates"]])
-        )
-    if report["unknown_files"]:
-        lines.append(f"- Unmapped files block admission: {_bounded(report['unknown_files'])}")
-    lines.append("- Run only the validation plan commands for affected components unless Integration Admission reuses provenance-bound evidence.")
+    if report["blocked"]:
+        return "\n".join([
+            *lines,
+            f"- Unmapped files block admission: {_bounded([_inert(path) for path in report['unknown_files']])}",
+            "- Run the repository's full validation. This report selects nothing and nominates no release.",
+        ])
+    selection = report["selection"]
+    lines.append(f"- Validate: {_bounded(selection['test'])}")
+    if selection["build"]:
+        lines.append(f"- Build first, not under test: {_bounded(selection['build'])}")
+    if selection["candidates"]:
+        lines.append(f"- Release evidence required for: {_bounded(selection['candidates'])}")
+    lines.append(
+        "- Report only. The repository's required checks still apply, and nothing here approves a release."
+    )
     return "\n".join(lines)
 
 
+def _explain_components(report: dict[str, Any]) -> list[str]:
+    if not report["affected_components"]:
+        return ["No active component is affected by the supplied inputs."]
+    lines = ["| Component | Owner | Lifecycle | Why affected | Matched files |", "|---|---|---|---|---|"]
+    for name in report["affected_components"]:
+        component = report["components"][name]
+        cells = [
+            _cell([name]), _cell([component["owner"]]), _cell([component["lifecycle"]]),
+            _cell(component["reasons"]), _cell(component["matched_files"]),
+        ]
+        lines.append(f"| {' | '.join(cells)} |")
+    return lines
+
+
+def _explain_plan(report: dict[str, Any]) -> list[str]:
+    if not report["validation_plan"]:
+        return ["No validation commands are required by this impact plan."]
+    lines = []
+    for index, item in enumerate(report["validation_plan"], 1):
+        purpose = ", build prerequisite" if item.get("purpose") == "build_prerequisite" else ""
+        lines.append(
+            f"{index}. {_code(item['component'])} in {_code(item['working_directory'])} "
+            f"(lane {_code(item['lane'])}{purpose})"
+        )
+        lines.extend(f"   - {_code(command, 1000)}" for command in item["commands"])
+    return lines
+
+
+def _explain_candidates(report: dict[str, Any]) -> list[str]:
+    if report["blocked"]:
+        return ["None. Unmapped files block every release candidate."]
+    if not report["release_candidates"]:
+        return ["No affected component declares a deployment target."]
+    lines = []
+    for item in report["release_candidates"]:
+        lines.append(f"- {_code(item['component'])} (owner: {_code(item['owner'])}; selection: {_inert(item['selection'])})")
+        for target in item["deployment_targets"]:
+            evidence = _code(", ".join(target["required_evidence"]) or "declared verification only")
+            verification = _code(", ".join(target["verification"]) or "no named verification")
+            lines.append(
+                f"  - {_code(target['target'])} in {_code(target['environment'])}: "
+                f"verify {verification}; evidence: {evidence}"
+            )
+    return lines
+
+
 def explain_report(report: dict[str, Any]) -> str:
-    status = "blocked by unmapped files" if report["blocked"] else "admission-ready impact plan"
+    """Render a current report, or an earlier one as history."""
+    version = report.get("schema_version")
+    if type(version) is not int or not 1 <= version <= REPORT_SCHEMA_VERSION:
+        raise ComponentMapError("impact report schema is not supported; run full validation")
+    try:
+        return _render_report(report, version)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ComponentMapError("impact report is malformed; run full validation") from exc
+
+
+def _render_report(report: dict[str, Any], version: int) -> str:
+    status = "blocked by unmapped files; run full validation" if report["blocked"] else "report-only impact plan"
     lines = [
         "# Component impact report",
         "",
-        f"Repository: `{report['repository']}`",
+        f"Repository: {_code(report['repository'])}",
         f"Status: **{status}**",
-        f"Integration contract digest: `{report['integration_contract_digest']}`",
-        "",
-        "## Affected components",
-        "",
+        f"Integration contract digest: {_code(report['integration_contract_digest'])}",
     ]
-    if not report["affected_components"]:
-        lines.append("No active component is affected by the supplied inputs.")
-    else:
-        lines.extend(["| Component | Owner | Lifecycle | Why affected | Matched files |", "|---|---|---|---|---|"])
-        for name in report["affected_components"]:
-            component = report["components"][name]
-            lines.append(
-                "| `{}` | {} | {} | {} | {} |".format(
-                    name,
-                    component["owner"],
-                    component["lifecycle"],
-                    "<br>".join(component["reasons"]),
-                    "<br>".join(component["matched_files"]) or "—",
-                )
-            )
-    lines.extend(["", "## Validation plan", ""])
-    if not report["validation_plan"]:
-        lines.append("No validation commands are required by this impact plan.")
-    for index, item in enumerate(report["validation_plan"], 1):
-        lines.append(f"{index}. `{item['component']}` in `{item['working_directory']}` (lane `{item['lane']}`)")
-        for command in item["commands"]:
-            lines.append(f"   - `{command}`")
-    lines.extend(["", "## Release candidates and evidence", ""])
-    if not report["release_candidates"]:
-        lines.append("No affected component declares a deployment target.")
-    for item in report["release_candidates"]:
-        lines.append(f"- `{item['component']}` (owner: {item['owner']}; selection: {item['selection']})")
-        for target in item["deployment_targets"]:
-            evidence = ", ".join(target["required_evidence"]) or "declared verification only"
-            verification = ", ".join(target["verification"]) or "no named verification"
-            lines.append(
-                f"  - `{target['target']}`/{target['environment']}: verify {verification}; evidence: {evidence}"
-            )
+    if version < REPORT_SCHEMA_VERSION:
+        lines.extend(["", f"Report schema {version} is history. It can list unrelated components. Do not select work from it."])
+    lines.extend(["", "## Affected components", "", *_explain_components(report)])
+    lines.extend(["", "## Validation plan", "", *_explain_plan(report)])
+    lines.extend(["", "## Release candidates and evidence", "", *_explain_candidates(report)])
     if report["unknown_files"]:
-        lines.extend(["", "## Unmapped files", ""])
-        lines.extend(f"- `{path}`" for path in report["unknown_files"])
-    lines.extend(["", "## Agent context", "", "```text", report["agent_context"], "```", ""])
+        lines.extend(["", "## Unmapped files", "", *(f"- {_code(path)}" for path in report["unknown_files"])])
+    lines.extend(["", "## Agent context", "", "```text", _fenced(report["agent_context"]), "```", ""])
     return "\n".join(lines)
 
 
@@ -955,6 +1028,16 @@ def _load_changed(args: argparse.Namespace) -> list[str]:
 
 def _load_map(args: argparse.Namespace) -> dict[str, Any]:
     return load_component_map(args.map, root=args.root.resolve(), verify_pins=not args.no_verify_pins)
+
+
+def _load_base_map(args: argparse.Namespace) -> dict[str, Any] | None:
+    # Snapshots on disk belong to the candidate, so the base map's pins are not re-read.
+    return load_component_map(args.base_map, root=args.root, verify_pins=False) if args.base_map else None
+
+
+def _require_replay_base(prior_input: dict[str, Any], base_map: Path | None) -> None:
+    if prior_input.get("base_component_map_digest") is not None and base_map is None:
+        raise ComponentMapError("this report compared two maps; pass the base one with --base-map")
 
 
 def _project_relative(path: Path, root: Path, where: str) -> str:
@@ -1007,6 +1090,7 @@ def main(argv: list[str] | None = None) -> int:
     impact.add_argument("--changed-file", action="append", default=[])
     impact.add_argument("--changed-files-json", type=Path)
     impact.add_argument("--component", action="append", default=[])
+    impact.add_argument("--base-map", type=Path, help="component map from the trusted base, to label both sides of a move")
     impact.add_argument("--generated-path", default="config/integration-admission.json")
     impact.add_argument("--output", type=Path)
     impact.add_argument("--summary", type=Path)
@@ -1018,6 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
     replay = sub.add_parser("replay", help="replay a report offline against the current map")
     _add_map_arguments(replay)
     replay.add_argument("--report", type=Path, required=True)
+    replay.add_argument("--base-map", type=Path)
     replay.add_argument("--generated-path", default="config/integration-admission.json")
     replay.add_argument("--output", type=Path)
 
@@ -1037,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if hasattr(args, "root"):
         args.root = args.root.resolve()
-        for key in ("map", "generated", "changed_files_json", "output", "summary", "report"):
+        for key in ("map", "base_map", "generated", "changed_files_json", "output", "summary", "report"):
             value = getattr(args, key, None)
             if isinstance(value, Path) and not value.is_absolute():
                 setattr(args, key, args.root / value)
@@ -1088,6 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
                 component_map, _load_changed(args), list(args.component or []),
                 map_path=_project_relative(args.map, args.root, "component map"),
                 generated_path=args.generated_path,
+                base_map=_load_base_map(args),
             )
             payload = formatted(report)
             if args.output:
@@ -1118,16 +1204,19 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(changed, list) or not isinstance(selected, list):
                 raise ComponentMapError("impact report input must contain changed_files and selected_components")
             component_map = _load_map(args)
+            _require_replay_base(prior["input"], args.base_map)
             current = build_impact(
                 component_map, changed, selected,
                 map_path=_project_relative(args.map, args.root, "component map"),
                 generated_path=args.generated_path,
+                base_map=_load_base_map(args),
             )
             differing = sorted(key for key in set(prior) | set(current) if prior.get(key) != current.get(key))
             result = {
                 "schema_version": SCHEMA_VERSION,
                 "engine_version": ENGINE_VERSION,
                 "replay": "matched" if not differing else "mismatch",
+                "blocked": current["blocked"],
                 "differing_keys": differing,
                 "component_map_digest": canonical_digest(component_map),
             }

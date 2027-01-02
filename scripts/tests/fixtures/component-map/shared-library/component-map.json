@@ -1,0 +1,196 @@
+{
+  "components": {
+    "apple": {
+      "aliases": [],
+      "application": "apple",
+      "checks": [
+        "python3 -m pytest apps/apple"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [
+        "trellis"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "service",
+          "recovery_reference": "docs/recovery.md",
+          "required_evidence": [
+            "deploy-receipt",
+            "smoke-pass"
+          ],
+          "target": "apple-staging",
+          "verification": [
+            "smoke"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "apple-team",
+      "paths": [
+        "apps/apple/**"
+      ],
+      "source": {
+        "path": "apps/apple",
+        "repository": "example/orchard"
+      },
+      "type": "application",
+      "working_directory": "."
+    },
+    "cherry": {
+      "aliases": [],
+      "application": "cherry",
+      "checks": [
+        "python3 -m pytest apps/cherry"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [
+        "trellis"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "service",
+          "recovery_reference": "docs/recovery.md",
+          "required_evidence": [
+            "deploy-receipt",
+            "smoke-pass"
+          ],
+          "target": "cherry-staging",
+          "verification": [
+            "smoke"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "cherry-team",
+      "paths": [
+        "apps/cherry/**"
+      ],
+      "source": {
+        "path": "apps/cherry",
+        "repository": "example/orchard"
+      },
+      "type": "application",
+      "working_directory": "."
+    },
+    "plum": {
+      "aliases": [],
+      "application": "plum",
+      "checks": [
+        "python3 -m pytest apps/plum"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [
+        "trellis"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "service",
+          "recovery_reference": "docs/recovery.md",
+          "required_evidence": [
+            "deploy-receipt",
+            "smoke-pass"
+          ],
+          "target": "plum-staging",
+          "verification": [
+            "smoke"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "plum-team",
+      "paths": [
+        "apps/plum/**"
+      ],
+      "source": {
+        "path": "apps/plum",
+        "repository": "example/orchard"
+      },
+      "type": "application",
+      "working_directory": "."
+    },
+    "quince": {
+      "aliases": [],
+      "application": "quince",
+      "checks": [
+        "python3 -m pytest apps/quince"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [
+        "trellis"
+      ],
+      "deployment_targets": [
+        {
+          "environment": "staging",
+          "kind": "service",
+          "recovery_reference": "docs/recovery.md",
+          "required_evidence": [
+            "deploy-receipt",
+            "smoke-pass"
+          ],
+          "target": "quince-staging",
+          "verification": [
+            "smoke"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "quince-team",
+      "paths": [
+        "apps/quince/**"
+      ],
+      "source": {
+        "path": "apps/quince",
+        "repository": "example/orchard"
+      },
+      "type": "application",
+      "working_directory": "."
+    },
+    "trellis": {
+      "aliases": [],
+      "application": "shared-library",
+      "checks": [
+        "python3 -m pytest packages/trellis"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [],
+      "deployment_targets": [],
+      "exports_contracts": [],
+      "inputs": [],
+      "invalidates": [],
+      "lane": "python",
+      "lifecycle": "active",
+      "owner": "trellis-team",
+      "paths": [
+        "packages/trellis/**"
+      ],
+      "source": {
+        "path": "packages/trellis",
+        "repository": "example/orchard"
+      },
+      "type": "library",
+      "working_directory": "."
+    }
+  },
+  "organisation": "example-org",
+  "repository": "example/orchard",
+  "schema_version": 1
+}

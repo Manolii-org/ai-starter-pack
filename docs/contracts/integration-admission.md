@@ -7,10 +7,59 @@ ancestor as proof.
 ## Assurance identity
 
 Exact reuse requires the same repository installation, source-tree OID, test-contract
-digest, dependency/input closure, accepted producer version, surface, and an original
-`executed_pass`. Composed reuse permits a different whole-tree OID only when the surface's
-complete `input_closure_digest` is unchanged. Reused evidence can never cite other reused
-evidence as its producer.
+digest, dependency/input closure, accepted producer version, surface, execution environment,
+and an original `executed_pass`. Composed reuse permits a different whole-tree OID only when
+the surface's complete `input_closure_digest` is unchanged. Reused evidence can never cite
+other reused evidence as its producer.
+
+The input closure covers the surface, everything that can affect it, the global
+invalidators, and every tracked file that no surface declares. Nobody has said what an
+undeclared file affects, so a change to one ends composed reuse.
+
+## Evidence
+
+Evidence uses its own schema, version 2. Every field is required and no other field is
+allowed:
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | `2` |
+| `repository`, `installation_id` | Where the run happened |
+| `surface`, `test_contract_digest`, `input_closure_digest` | What was checked, by which contract, over which inputs |
+| `tree_oid` | The tree the run checked out |
+| `producer_version` | Immutable producer identity: a full commit SHA or a SHA-256 digest |
+| `execution_environment` | Runner image and toolchain identity |
+| `verdict` | `executed_pass` |
+| `issued_at`, `expires_at` | UTC, `YYYY-MM-DDTHH:MM:SSZ`, at most 7 days apart |
+| `run_id`, `run_attempt` | The original run, never a run that reused an earlier result |
+
+The planner checks validity against its own clock. It refuses evidence that is expired,
+issued in the future, malformed, revoked, cancelled, second-hand, from another environment,
+or from a producer the caller did not accept. Each refusal is listed in the plan's
+`rejected_evidence`, and the surface gets a fresh run. Evidence without an expiry (schema 1)
+stays readable as history and is never reused.
+
+The reusable workflow also needs proof of origin. The caller verifies who produced each item
+and lists its digest in `authenticated_evidence_json`. The default is an empty list, so
+nothing is reused until a caller does that work. `revoked_runs_json` names runs to refuse.
+An unreadable list stops the plan.
+
+## Plan
+
+The plan uses schema 2. `selection.test` holds the surfaces whose result the change can
+affect: the changed ones and everything downstream of them. `selection.build` holds the
+prerequisites those surfaces need. A prerequisite never selects its other consumers, so
+editing one application does not select its siblings.
+
+Lanes run as separate jobs on clean checkouts. Each lane therefore starts with the
+prerequisites its own surfaces need, in dependency order, even when another lane also builds
+them or a previous pass was reused. A reused pass proves the prerequisite works. It does not
+put its output on the runner.
+
+An unmapped file blocks the plan. A blocked plan has no lanes and no selection, and
+`full_validation_required` is true. Readers must check `schema_version` and `blocked` before
+using anything else. An unknown schema, a blocked plan or a missing field means full
+validation.
 
 ## Consumer contract
 
@@ -37,16 +86,32 @@ permissions:
 
 jobs:
   admission:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/integration-admission-reusable.yml@321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
+    uses: Manolii-org/ai-starter-pack/.github/workflows/integration-admission-reusable.yml@<full release commit SHA>
     with:
       config_path: config/integration-admission.json
       base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
       head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
       installation_id: ${{ github.event.installation.id || 'github-actions' }}
-      accepted_producer: v1.25.1
-      pack_ref: 321810f558463b2363d3372d669efcd3ea8283ec # v1.25.1
-      shadow: true
+      accepted_producer: <the same full release commit SHA>
+      pack_ref: <the same full release commit SHA>
+      report_only: true
 ```
+
+`report_only: true` plans and reports but runs no command, whether or not the base already has
+a config. It is the only no-execution switch. `shadow: true` turns configuration problems into
+warnings, but commands still run once the base has a config, and a failing command fails the
+check.
+
+A report-only run ends in one of three verdicts:
+
+| Verdict | Check | Meaning |
+|---|---|---|
+| `report_only_plan` | passes | The report is complete. |
+| `report_only_blocked` | passes with a warning | Unmapped files block the report. |
+| `report_only_unknown` | fails | The report could not be completed: for example a missing base commit, a stale generated config, or an invalid or removed map. |
+
+None of them replaces an existing check. Releases before this switch do not have it: use the
+offline planner or the `component-impact` action there.
 
 The reusable reads command authority from `base_sha`, not from candidate-edited config. It
 runs no deployment, staging, browser, LLM, or production checks. Its lane runner receives no
@@ -62,11 +127,12 @@ that validation failure as a warning rather than a merge gate.
 ## Adoption order
 
 1. Establish hosted and self-hosted compute baselines.
-2. Add the caller in `shadow: true` without changing required checks.
+2. Add the caller with `report_only: true` without changing required checks.
 3. Map every product path, dependency edge, generated contract, and global invalidator;
    use `config/component-map.json` when the repository wants owned dependency, alias,
    evidence and recovery metadata with deterministic local replay.
-4. Compare assurance and minutes with existing validation.
+4. Compare the reported selection with what existing validation runs, then set
+   `report_only: false` with `shadow: true` and compare assurance and minutes.
 5. Make `Integration Admission` required while legacy contexts remain required.
 6. Verify a controlled PR and phase-appropriate publisher integration ID.
 7. Retire redundant legacy contexts only after replacement enforcement is proven.

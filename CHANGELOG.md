@@ -4,6 +4,15 @@
 
 - One unreadable file no longer hides every finding in a PR Assessment review. The Judge checks each finding against its source, but a file can be withheld from it: the credential screen refused it, or the review's text budget ran out. If the Judge's answer referred to such a file, the whole answer was thrown away. Now only the findings in that file stay unresolved, and the others are published. That review is still incomplete, so it cannot approve, and the subscription review's comment now labels it "Partial review". When an answer is refused, the comment gives the reason instead of "remote outcome may be unknown".
 
+- **Integration Admission and Component Map select only what a change affects.** Before, editing one application also selected every other application that shared a library with it, and nominated them all as release candidates. Impact now follows dependants first and adds build prerequisites second. Reports and plans keep what to test, what to build and what could be released as separate sets.
+  - Each lane starts with the prerequisites it needs, in dependency order. Before, work ran in name order, and a lane could not use files built in another lane.
+  - A blocked plan or report offers no lanes and no release candidates. Before, a mapped change next to an unmapped file still listed both.
+  - A moved file counts for both its old and its new path, and a candidate `.gitmodules` cannot hide a moved submodule.
+  - Evidence has a new schema with an expiry of at most 7 days, an immutable producer, the original run and the execution environment. The workflow reuses only items whose producer the caller lists as verified, and none by default. Older evidence stays readable and is never reused.
+  - New input `report_only: true` plans without running any command. `shadow: true` never prevented commands from running once the base had a config.
+  - The required check no longer reports `executed_pass` when the plan needed checks and none ran.
+  - **Action needed if you read these files yourself:** plans, evidence and impact reports are now schema 2. Your `component-map.json` and `integration-admission.json` stay on schema 1 and need no change. Pin `pack_ref` and the `uses:` line to the same release. See `docs/contracts/integration-admission.md`.
+
 - `secret-scan-reusable.yml` can report secrets it could not check. With `engine: trufflehog`, the default drops a result when the provider cannot be asked (timeout, DNS, refused connection), so a pass looks the same whether a credential was refused or never checked. Set `trufflehog_report_unchecked: true` to list those results by file and line, warn, and add both totals to the run summary. A verified secret or an incomplete scan still fails. Off by default; consumers opt in when they move the pin.
 
 - **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.

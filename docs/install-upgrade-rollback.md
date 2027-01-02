@@ -111,6 +111,9 @@ python3 scripts/ci/component_map.py compile --output config/integration-admissio
 python3 scripts/ci/component_map.py validate --check-generated
 ```
 
+Start with `report_only: true` in the caller workflow. It runs no command, and existing checks
+stay required.
+
 Edit the generated starter map to match real owners, dependencies, contracts, checks,
 targets and recovery references before committing. See
 [contracts/component-map.md](contracts/component-map.md).
