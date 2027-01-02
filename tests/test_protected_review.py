@@ -70,6 +70,14 @@ def verdict(findings=None, **overrides):
     }
 
 
+def skipped_verdict():
+    response = verdict()
+    payload = json.loads(response["content"][0]["text"])
+    payload["skipped"] = "missing_context"
+    response["content"][0]["text"] = json.dumps(payload)
+    return response
+
+
 def finding():
     return {
         "file": "src/auth.py",
@@ -133,6 +141,30 @@ def test_full_input_two_blind_legs_and_union(monkeypatch):
     pr.validate(
         result["protected_review"], "security-boundary-test", HEAD, pr.digest(DIFF)
     )
+
+
+def test_parse_rejects_skipped_security_result():
+    payload = json.dumps({
+        "source": "security-boundary-test",
+        "findings": [],
+        "skipped": "missing_context",
+    })
+    with pytest.raises(ValueError, match="incomplete"):
+        pr._parse(payload, "security-boundary-test")
+
+
+def test_missing_context_protected_leg_is_incomplete(monkeypatch):
+    install(monkeypatch, [skipped_verdict(), verdict()])
+    with pytest.raises(ValueError, match="missing or malformed"):
+        run()
+
+
+def test_receipt_with_skipped_leg_fails_validation(monkeypatch):
+    install(monkeypatch)
+    receipt = run()["protected_review"]
+    receipt["legs"][0]["skipped"] = "missing_context"
+    with pytest.raises(ValueError, match="incomplete"):
+        pr.validate(receipt, "security-boundary-test", HEAD, pr.digest(DIFF))
 
 
 @pytest.mark.parametrize(
