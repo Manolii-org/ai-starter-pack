@@ -115,6 +115,44 @@ RETRIABLE_STATUS = {429, 500, 502, 503, 504}
 # reason in-band and `thinking` shares max_tokens (budget_tokens is ignored —
 # see the budgets comment in _invoke_agent). Sized at ~2x observed reasoning.
 _PROXY_THINKING_HEADROOM = 2048
+# The review proxy's own fixed labels for a refused review. Nothing else from
+# an error body is logged, because it can quote the model or the change.
+_REFUSAL_FIELDS = (
+    ("reason_class", r"HARMFUL_ACTION|FABRICATED_CLAIM|SAFETY_BOUNDARY|OUTPUT_CONTRACT|UNSPECIFIED"),
+    ("empty_findings_check",
+     r"match|not_declared|too_long|tool_call|not_json|not_empty|unknown_lens|lens_mismatch|unchecked"),
+    ("verdict_status", r"unrecognized|empty|truncated"),
+    ("diagnostic_id", r"[0-9a-f]{32}"),
+)
+
+
+def _refusal_detail(body: str) -> str:
+    """Describe a refused review from fixed labels, never from response text."""
+    found = []
+    for name, value in _REFUSAL_FIELDS:
+        match = re.search(rf"\b{name}=({value})(?![\w-])", body)
+        if match:
+            found.append(f"{name}={match[1]}")
+    return f" ({' '.join(found)})" if found else ""
+
+
+def _proxy_reply_contract(name: str, proxied: bool) -> tuple[str, dict]:
+    """Closing instruction and request field that declare the empty reply.
+
+    The review proxy checks a declared ``{"source": <role>, "findings": []}``
+    by its exact shape instead of asking its content reviewer, which refused
+    that bare answer. It reads the role from this instruction, after the last
+    untrusted tag. Any finding, extra key or text is still content-reviewed.
+    A direct request is unchanged.
+    """
+    if not proxied:
+        return "", {}
+    return (
+        f'\n\nReturn findings as JSON: {{"source": "{name}", "findings": [...]}}. '
+        "Reply with that JSON object alone: no analysis, headings or other text before or after it. "
+        'If evidence needed for the assigned checks is unavailable, still include "skipped": "missing_context". '
+        f'If the checks are complete and found nothing, reply exactly {{"source": "{name}", "findings": []}}.'
+    ), {"metadata": {"advisor_final_reply_contract": "broad-empty-findings.v1"}}
 
 
 @dataclass
@@ -1144,6 +1182,7 @@ def invoke_agent(
     content = ""
     parsed_findings = None
     resp_data = None
+    reply_rule, reply_fields = _proxy_reply_contract(agent_config.name, bool(proxy))
     for budget in budgets:
         payload = {
             "model": model,
@@ -1170,9 +1209,10 @@ def invoke_agent(
                 {
                     "role": "user",
                     "content": _deep_screen_helpers()._join_review_text(
-                        _api_instructions(agent_config.instructions), "\n\n", user_message),
+                        _api_instructions(agent_config.instructions), "\n\n", user_message, reply_rule),
                 }
             ],
+            **reply_fields,
         }
         request_bytes = json.dumps(payload).encode("utf-8")
         if len(request_bytes) > _MAX_REQUEST_BYTES:
@@ -1208,10 +1248,11 @@ def invoke_agent(
                     logger.warning(
                         f"Agent {agent_config.name} HTTP {e.code} on attempt "
                         f"{attempt + 1}/{MAX_RETRIES}; retrying in {sleep_secs}s"
+                        f"{_refusal_detail(err_body)}"
                     )
                     time.sleep(sleep_secs)
                     continue
-                logger.error(f"Agent {agent_config.name} API error: {e}")
+                logger.error(f"Agent {agent_config.name} API error: {e}{_refusal_detail(err_body)}")
                 break
             # OSError covers URLError plus the response-phase failures urlopen
             # does not convert (RemoteDisconnected, ConnectionResetError,
@@ -1293,6 +1334,89 @@ def invoke_agent(
             **parsed_findings}
 
 
+def _diff_shown_lines(guard, diff: str) -> dict[str, set[int]]:
+    """New-side line numbers each file's hunks show; an unknown shape raises."""
+    lines = diff.split("\n")
+    end = len(lines) - (lines[-1] == "")
+    lines.append("")  # Reading one line past the end finds no diff marker.
+    shown: dict[str, set[int]] = {}
+    at = 0
+    while at < end:
+        try:
+            entry, at = guard._diff_file(lines, at, end)
+        except LookupError:
+            raise ValueError("unsupported review diff") from None
+        numbers = {new for _index, marker, _old, new in entry["rows"] if marker != "-"}
+        if numbers and not entry["new"]:
+            raise ValueError("unsupported review diff path")
+        # Git ends a path that contains a space with a tab.
+        shown.setdefault(entry["new"].removesuffix("\t"), set()).update(numbers)
+    return shown
+
+
+def _scan_sources(guard, head: str, locations: list) -> tuple[dict, list]:
+    """Source windows for the given scan rows, and the rows past the budget.
+
+    Any other unavailable source refuses the review.
+    """
+    evidence = guard._judge_evidence(locations, head)
+    windows = evidence["locations"].values()
+    if not evidence.get("tree") or any(
+        row.get("status") not in {"available", "evidence_budget"} for row in windows
+    ):
+        raise ValueError("SAST source context unavailable at candidate head")
+    return evidence, [row for row in windows if row["status"] == "evidence_budget"]
+
+
+def _rows_shown_in_diff(guard, diff: str, rows: list, locations: list) -> list[tuple]:
+    """Scan rows on a line the diff shows, or about a changed file as a whole."""
+    shown = _diff_shown_lines(guard, diff)
+    return [(row, location) for row, location in zip(rows, locations)
+            if location.file in shown and (location.line is None or location.line in shown[location.file])]
+
+
+def _scan_evidence_in_diff(guard, head: str, raw: bytes, rows: list, locations: list, diff: str) -> dict:
+    """Only the results on lines the diff shows, and how many others exist.
+
+    The scanners read the whole repository, so the complete artifact can be
+    far larger than a review request. The diff already shows the code of a kept
+    row with a line, so a source window past the budget is not missing evidence.
+    """
+    kept = _rows_shown_in_diff(guard, diff, rows, locations)
+    logger.info("security-deep-dive: %d of %d scan results are on lines in this diff", len(kept), len(rows))
+    evidence, unquoted = _scan_sources(guard, head, [location for _, location in kept])
+    if any(row["line"] is None for row in unquoted):
+        raise ValueError("SAST file-level source exceeds the evidence budget")
+    text = json.dumps([row for row, _ in kept], ensure_ascii=False)
+    return {
+        "scope": "SAST results on lines this diff shows, with bounded candidate-head source windows. "
+                 "Results elsewhere are counted, not supplied or reviewed; not execution proof",
+        "head": head,
+        "sast_complete_sha256": hashlib.sha256(raw).hexdigest(),
+        "sast_results_total": len(rows),
+        "sast_results_outside_diff": len(rows) - len(kept),
+        "sast_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "sast_utf8": text,
+        "source_evidence": evidence,
+    }
+
+
+def _complete_scan_evidence(guard, head: str, raw: bytes, text: str, locations: list) -> Optional[dict]:
+    """The unchanged artifact with every source window, or None when too large."""
+    if len(text) > guard._EVIDENCE_CHAR_BUDGET:
+        return None
+    evidence, unquoted = _scan_sources(guard, head, locations)
+    if unquoted:
+        return None
+    return {
+        "scope": "Complete SAST artifact and bounded candidate-head source windows; not execution proof",
+        "head": head,
+        "sast_sha256": hashlib.sha256(raw).hexdigest(),
+        "sast_utf8": text,
+        "source_evidence": evidence,
+    }
+
+
 def _governed_security_message(diff: str, changed_files: list[str]) -> str:
     """Supply the actual SAST input and immutable source to a tool-less role.
 
@@ -1326,20 +1450,8 @@ def _governed_security_message(diff: str, changed_files: list[str]) -> str:
     if not head:
         head = _deep_git(Path.cwd(), "rev-parse", "HEAD", limit=64).decode().strip()
     guard = _deep_screen_helpers()
-    evidence = guard._judge_evidence(
-        locations, head
-    )
-    if not evidence.get("tree") or any(
-        row.get("status") != "available" for row in evidence["locations"].values()
-    ):
-        raise ValueError("SAST source context unavailable at candidate head")
-    packet = {
-        "scope": "Complete SAST artifact and bounded candidate-head source windows; not execution proof",
-        "head": head,
-        "sast_sha256": hashlib.sha256(raw).hexdigest(),
-        "sast_utf8": text,
-        "source_evidence": evidence,
-    }
+    packet = (_complete_scan_evidence(guard, head, raw, text, locations)
+              or _scan_evidence_in_diff(guard, head, raw, rows, locations, diff))
     guard._require_safe_packet(packet)
     # JSON escaping preserves the exact evidence values/hashes while keeping
     # author-controlled delimiters out of the surrounding untrusted fence.

@@ -5,6 +5,7 @@ first line of an expression that ends in a literal, so it refuses both and the
 whole review is withheld. These tests pin what the complete Git blobs may
 prove, and that a literal stays refused in every shape.
 """
+import hashlib
 import importlib.util
 import io
 import json
@@ -345,3 +346,72 @@ def test_message_is_plain_text_when_the_guard_cannot_load(monkeypatch):
     monkeypatch.setattr(policy, "REVIEW_ROUTING_ROOT", Path("/nonexistent"))
     message = policy.review_message("a", "b", "c")
     assert type(message) is str and message == "abc"
+
+
+def scan_packet(repo, monkeypatch, rows, diff, budget=None):
+    """The security reviewer's scan evidence for ``rows`` on the current commit."""
+    (repo / ".ai").mkdir(exist_ok=True)
+    (repo / ".ai/sast-findings.json").write_text(json.dumps(rows))
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("PR_HEAD_SHA", git(repo, "rev-parse", "HEAD").strip())
+    if budget is not None:
+        guard = broad._deep_screen_helpers()
+        guard._EVIDENCE_CHAR_BUDGET = budget
+        monkeypatch.setattr(broad, "_deep_screen_helpers", lambda: guard)
+    message = broad._governed_security_message(diff, [])
+    return json.loads(message.split("<review_source_context>\n", 1)[1].split("\n</review_source_context>", 1)[0])
+
+
+def scan_row(name, line, text="ROW"):
+    return {"file": name, "line": line, "rule": "fixture", "message": text}
+
+
+LONG = "".join(f"VALUE_{number} = {number}\n" for number in range(1, 61))
+EDITED = LONG.replace("VALUE_30 = 30\n", "VALUE_30 = compute()\n")
+
+
+def test_large_scan_is_limited_to_lines_the_diff_shows(repo, monkeypatch):
+    """A whole-repository scan must not stop the review of a small change."""
+    diff = change(repo, {"a.py": LONG, "with space.py": LONG, "other.py": LONG},
+                  {"a.py": EDITED, "with space.py": EDITED})
+    kept = [scan_row("./a.py", 30, "CHANGED"), scan_row("a.py", 27, "CONTEXT"), scan_row("with space.py", 30, "SPACE")]
+    rows = [scan_row("a.py", 5, "SAME_FILE"), *kept, *[scan_row("other.py", 30, "ELSEWHERE")] * 400]
+    packet = scan_packet(repo, monkeypatch, rows, diff)
+    assert json.loads(packet["sast_utf8"]) == kept
+    assert (packet["sast_results_total"], packet["sast_results_outside_diff"]) == (404, 401)
+    assert "counted, not supplied or reviewed" in packet["scope"]
+    raw = (repo / ".ai/sast-findings.json").read_bytes()
+    assert packet["sast_complete_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert packet["sast_sha256"] == hashlib.sha256(packet["sast_utf8"].encode()).hexdigest()
+    windows = packet["source_evidence"]["locations"].values()
+    assert {(row["file"], row["line"], row["status"]) for row in windows} == {
+        ("a.py", 30, "available"), ("a.py", 27, "available"), ("with space.py", 30, "available")}
+
+
+def test_scan_that_fits_is_still_sent_complete(repo, monkeypatch):
+    diff = change(repo, {"a.py": LONG, "other.py": LONG}, {"a.py": EDITED})
+    rows = [scan_row("a.py", 30), scan_row("other.py", 30, "ELSEWHERE")]
+    packet = scan_packet(repo, monkeypatch, rows, diff)
+    assert json.loads(packet["sast_utf8"]) == rows and "sast_results_outside_diff" not in packet
+
+
+def test_changed_line_past_the_source_budget_is_marked_not_dropped(repo, monkeypatch):
+    diff = change(repo, {"a.py": LONG}, {"a.py": EDITED})
+    rows = [scan_row("a.py", 30), scan_row("a.py", 31), scan_row("a.py", 5, "SAME_FILE")]
+    packet = scan_packet(repo, monkeypatch, rows, diff, budget=900)
+    assert json.loads(packet["sast_utf8"]) == rows[:2]
+    windows = packet["source_evidence"]["locations"].values()
+    assert [row["status"] for row in windows] == ["available", "evidence_budget"]
+
+
+@pytest.mark.parametrize("case", ["file_level_past_budget", "unreadable_source", "cut_off_diff", "quoted_path"])
+def test_limited_scan_refuses_missing_evidence(repo, monkeypatch, case):
+    name = "caf\u00e9.py" if case == "quoted_path" else "a.py"
+    secret = 'password @= "offline-fixture-value"\n' if case == "unreadable_source" else ""
+    diff = change(repo, {name: LONG + secret}, {name: EDITED + secret})
+    rows = [scan_row(name, None if case == "file_level_past_budget" else 30)]
+    if case == "cut_off_diff":
+        diff = diff[:diff.index("+VALUE_30")]
+    with pytest.raises(ValueError, match="SAST|unsupported review diff"):
+        scan_packet(repo, monkeypatch, rows * 200, diff, budget=600)
