@@ -90,6 +90,7 @@ def policy():
     value = _policy_document()
     _demand_policy(value)
     review_exclusions(value)
+    security_roles(value)
     return value
 
 
@@ -251,7 +252,7 @@ def pr_metadata(github, target):
             "body": _bounded(pr.get("body") or "", MAX_PR_BODY_BYTES)}
 
 
-def context_document(target, config, role, run_id, run_attempt, roles=None):
+def context_document(target, config, role, run_id, run_attempt, roles=None, security=()):
     """`selected_roles` is the roster for assessment; for the judge it is exactly
     the roles the assessment pass dispatched, which the Judge requires to be
     present (an undispatched roster role would count as missing evidence)."""
@@ -266,8 +267,9 @@ def context_document(target, config, role, run_id, run_attempt, roles=None):
         "reasoning_effort": config["reasoning_effort"],
         "controller_run_id": run_id,
         "controller_run_attempt": run_attempt,
-        "selected_roles": sorted(config["roster"] if roles is None else roles),
+        "selected_roles": sorted({*(config["roster"] if roles is None else roles), *security}),
         "review_exclude_paths": list(review_exclusions(config)),
+        "subscription_security_roles": sorted(security),
     }
 
 
@@ -426,6 +428,34 @@ def authoring_texts(github, target, body):
     except (Incomplete, OSError, ValueError):
         return None
     return independence.history_texts(body, commits, target["head_sha"])
+
+
+def security_roles(value):
+    """Validated opt-in ``subscription_security_roles`` (pure; called from ``policy()``).
+
+    The required security roles the owner moved to this lane; absent or empty is off."""
+    roles = value.get("subscription_security_roles", [])
+    if not automation_context.valid_security_roles(roles):
+        raise Incomplete("controller_policy_invalid")
+    return tuple(roles)
+
+
+def admitted_security_roles(github, target, config, pr_meta):
+    """The owner's ``subscription_security_roles`` when Codex wrote no part of the change.
+
+    None are admitted when the description or the commit list cannot be read
+    completely, or when an author cannot be named. A published repair names no
+    author, and Codex writes some of them. The roles then stay held as missing
+    coverage, as for an owner who did not choose this lane."""
+    roles = security_roles(config)
+    body = (pr_meta or {}).get("body")
+    if not roles or not isinstance(body, str):
+        return ()
+    texts = authoring_texts(github, target, body)
+    if (independence.may_have_written(independence.REVIEWER, texts)
+            or any(text.startswith("[autofix]") for text in texts)):
+        return ()
+    return roles
 
 
 def independence_hold(github, target, config, pr_meta):
@@ -623,8 +653,10 @@ def _passes(github, target, directory, config, rows, unmeasured, assignments, *,
         image = image_builder(directory)
         candidates = None
         dispatched = None
+        security = {"assessment": admitted_security_roles(github, target, config, pr_meta)}
         for role in ("assessment", "judge"):
-            document = context_document(target, config, role, run_id, run_attempt, roles=dispatched)
+            document = context_document(target, config, role, run_id, run_attempt, roles=dispatched,
+                                        security=security.get(role, ()))
             context_file = write_context(directory, document)
             broker_dir = directory / f"broker-{role}"
             broker_dir.mkdir(mode=0o700)

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 import codex_automation_patch as patch
 import codex_automation_worker as worker
+import review_independence as independence
 
 
 def git(cwd, *args):
@@ -107,6 +108,15 @@ def test_candidate_is_a_single_autofix_commit_on_the_exact_head(repo, tmp_path):
     assert result["paths"] == ["policy.py"]
     heads = git(work, "bundle", "list-heads", str(result["bundle"]))
     assert heads == f"{result['candidate_sha']} refs/heads/implementation"
+
+
+def test_codex_does_not_review_its_own_repair(repo, tmp_path):
+    bare, head = repo
+    result = patch.build_candidate(bare, tmp_path, head, {"summary": "Reject wildcard origins", "patch": FIX})
+    message = git(tmp_path / "edit", "log", "-1", "--format=%B", result["candidate_sha"])
+    assert independence.hold(("codex", "muse_code"), "X-Originating-Agent: claude-web", message) == {
+        "state": "held", "reason": independence.REASON, "authoring_provider": "codex", "next_provider": "muse_code"}
+    assert independence.contributors(message) == {"codex"}
 
 
 def test_patch_that_does_not_apply_is_refused_not_repaired(repo, tmp_path):
