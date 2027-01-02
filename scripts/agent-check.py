@@ -744,7 +744,10 @@ def git(root: Path, *args: str) -> bytes:
 def execution_environment(item: dict, inherited: dict | None = None, *, extra_env: dict | None = None) -> dict:
     """Use the same effective environment for execution, probes and identity."""
     item_env = {**(extra_env or {}), **item.get("env", {})}  # check configuration wins
-    return {**git_environment(inherited), "CI": "true", "PYTHONDONTWRITEBYTECODE": "1", **item_env}
+    # uv hard-links packages from one shared cache, so setup in another checkout
+    # moves the change time of files installed here and fails dependency-stability.
+    return {**git_environment(inherited), "CI": "true", "PYTHONDONTWRITEBYTECODE": "1",
+            "UV_LINK_MODE": "copy", **item_env}
 
 
 def check_base_environment(plan: dict, explicit_base: str | None, inherited: dict) -> dict | None:
