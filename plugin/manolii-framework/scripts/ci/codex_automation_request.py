@@ -239,4 +239,5 @@ def admit(
         "request_workflow_id": workflow["id"],
         "request_artifact_id": artifact["id"],
         "head_ref": head_ref,
+        "base_ref": pr["base"]["ref"],
     }

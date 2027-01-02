@@ -124,6 +124,7 @@ def test_exact_api_run_workflow_artifact_and_current_revision_bind_request():
         "request_workflow_id": 3,
         "request_artifact_id": 25,
         "head_ref": "codex/fixture",
+        "base_ref": "main",
     }
     assert github.archives_read == [25]
     assert all(not route.startswith("http") for route in github.routes)

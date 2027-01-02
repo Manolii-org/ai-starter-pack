@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Codex worker no longer publishes a repair to a pull request that was pointed at another branch while its review ran. The policy admits repairs by target branch, but the publisher did not check the target again before it pushed. It now holds such a repair and keeps the work for recovery. Only repositories that turned `autofix` on are affected. No caller change.
+
 - Codex can run two required security reviews on the subscription. Until now `security-boundary-test` and `shell-security` were always skipped there, so a review that needed them never finished as complete. An owner can list them under `subscription_security_roles` in `.github/codex-automation.json`. They are skipped as before when the authoring trailers in the PR body or any commit show that Codex may have written part of the change, or when that history cannot be read completely. Off by default. `sast-scan` and `security-deep-dive` cannot be listed, because they need scanner results that this route does not have. See `docs/codex-automation-runtime.md`.
 
 - A repair that the Codex worker publishes now names Codex as its author. Before, the `[autofix]` commit carried no author trailer, so it read as a person's change, and Codex could review its own repair even with `review_independence` on. Only repositories that turned `autofix` on are affected.

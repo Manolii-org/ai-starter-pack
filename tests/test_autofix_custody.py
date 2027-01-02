@@ -176,6 +176,19 @@ def test_late_publication_hold_retains_committed_recovery(candidate,monkeypatch,
     assert result['published_sha']=='' and git('rev-parse','HEAD')==head
 
 
+@pytest.mark.parametrize('admitted,outcome',[
+    ('main','publication_credential_unavailable'),  # Same target: reaches the next gate.
+    (None,'publication_credential_unavailable'),    # The older loop passes no target.
+    ('staging','native_state_held'),('','native_state_held')])
+def test_repair_is_held_when_the_target_branch_is_not_the_admitted_one(candidate,monkeypatch,admitted,outcome):
+    work,base,head,git=candidate;m=load_publisher()
+    if admitted is not None:monkeypatch.setenv('EXPECTED_BASE_REF',admitted)
+    monkeypatch.setattr(m,'api',lambda path,**kw:native_pr(head=base) if '/pulls/' in path else native_branch(base))
+    result=m.publish()
+    assert result['outcome']==outcome and result['published_sha']==''
+    git('bundle','verify',str(Path(result['recovery_path'])/'implementation.bundle'))
+
+
 def test_guarded_publisher_uses_fresh_config_and_remote_readback(candidate,monkeypatch,tmp_path):
     work,base,head,git=candidate;m=load_publisher();calls=[];real_git=m.git
     git('config','url.https://outside.invalid/.insteadOf','https://github.com/')

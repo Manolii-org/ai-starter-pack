@@ -44,6 +44,20 @@ def api(path, *, method="GET", body=None):
         return json.load(response)
 
 
+def native_state_changed(pr, repo, expected, branch):
+    """Whether the live PR is no longer the one this repair was admitted for."""
+    # Policy admits a repair by target branch, and a PR can be retargeted while
+    # its review runs. A caller that passes the admitted target is held to it;
+    # an empty value never matches, so a lost one holds too.
+    admitted_base = os.environ.get('EXPECTED_BASE_REF', pr['base']['ref'])
+    return bool(pr['state'] != 'open' or pr['head']['sha'] != expected or pr['head']['ref'] != branch
+        or pr['base']['ref'] != admitted_base
+        or pr['head']['repo']['full_name'].casefold() != repo.casefold()
+        or branch in {pr['base']['ref'], pr['base']['repo'].get('default_branch')}
+        or any(x['name'] in {'skip-ai-review','human-merge','security-remediation'} for x in pr['labels'])
+        or re.search(r'^X-Follow-Through-Owner:', re.sub(r'```.*?```', '', pr.get('body') or '', flags=re.S), re.M))
+
+
 def publish(result=None):
     workspace = Path(os.environ["GITHUB_WORKSPACE"])
     expected, branch = os.environ["EXPECTED_HEAD"], os.environ["HEAD_REF"]
@@ -110,11 +124,7 @@ def publish(result=None):
             return result
         result['outcome'] = 'native_state_unverified'
         pr = api(f"repos/{repo}/pulls/{os.environ['PR_NUMBER']}")
-        if (pr['state'] != 'open' or pr['head']['sha'] != expected or pr['head']['ref'] != branch
-                or pr['head']['repo']['full_name'].casefold() != repo.casefold()
-                or branch in {pr['base']['ref'], pr['base']['repo'].get('default_branch')}
-                or any(x['name'] in {'skip-ai-review','human-merge','security-remediation'} for x in pr['labels'])
-                or re.search(r'^X-Follow-Through-Owner:', re.sub(r'```.*?```', '', pr.get('body') or '', flags=re.S), re.M)):
+        if native_state_changed(pr, repo, expected, branch):
             result['outcome'] = 'native_state_held'
             return result
         # Native branch metadata reports classic protection and rulesets. Read
