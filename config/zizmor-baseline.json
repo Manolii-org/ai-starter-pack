@@ -62,18 +62,6 @@
       "severity": "Low"
     },
     {
-      "fingerprint": "d45e6042ef02f11f",
-      "ident": "artipacked",
-      "path": ".github/workflows/email-capture-conformance.yml",
-      "severity": "Medium"
-    },
-    {
-      "fingerprint": "e4bf12565125c914",
-      "ident": "artipacked",
-      "path": ".github/workflows/email-capture-live-conformance.yml",
-      "severity": "Medium"
-    },
-    {
       "fingerprint": "4647c7a3e3a860fd",
       "ident": "unpinned-images",
       "path": ".github/workflows/migration-run-gate-reusable.yml",
