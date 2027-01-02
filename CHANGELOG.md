@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Codex can run two required security reviews on the subscription. Until now `security-boundary-test` and `shell-security` were always skipped there, so a review that needed them never finished as complete. An owner can list them under `subscription_security_roles` in `.github/codex-automation.json`. They are skipped as before when the authoring trailers in the PR body or any commit show that Codex may have written part of the change, or when that history cannot be read completely. Off by default. `sast-scan` and `security-deep-dive` cannot be listed, because they need scanner results that this route does not have. See `docs/codex-automation-runtime.md`.
+
+- A repair that the Codex worker publishes now names Codex as its author. Before, the `[autofix]` commit carried no author trailer, so it read as a person's change, and Codex could review its own repair even with `review_independence` on. Only repositories that turned `autofix` on are affected.
+
 - One unreadable file no longer hides every finding in a PR Assessment review. The Judge checks each finding against its source, but a file can be withheld from it: the credential screen refused it, or the review's text budget ran out. If the Judge's answer referred to such a file, the whole answer was thrown away. Now only the findings in that file stay unresolved, and the others are published. That review is still incomplete, so it cannot approve, and the subscription review's comment now labels it "Partial review". When an answer is refused, the comment gives the reason instead of "remote outcome may be unknown".
 
 - **Integration Admission and Component Map select only what a change affects.** Before, editing one application also selected every other application that shared a library with it, and nominated them all as release candidates. Impact now follows dependants first and adds build prerequisites second. Reports and plans keep what to test, what to build and what could be released as separate sets. `affected_components` leaves out prerequisites that are only built.
