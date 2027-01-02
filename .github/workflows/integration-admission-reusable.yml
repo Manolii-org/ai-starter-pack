@@ -95,6 +95,9 @@ jobs:
             echo "::error::base_sha and head_sha must be full 40-character Git object IDs."
             exit 1
           fi
+          # The candidate checkout can carry this path as files or a symlink. Start
+          # from nothing so only caller-supplied inputs reach the planner.
+          rm -rf .integration-admission
           mkdir -p .integration-admission/evidence
           if git cat-file -e "${BASE_SHA}:${CONFIG_PATH}" 2>/dev/null; then
             git show "${BASE_SHA}:${CONFIG_PATH}" > .integration-admission/trusted-config.json
@@ -107,7 +110,8 @@ jobs:
             echo "::error::Base ref has no trusted admission config at ${CONFIG_PATH}. Bootstrap in shadow mode first."
             exit 1
           fi
-          printf '%s' "$EVIDENCE_BUNDLE_JSON" | python3 -c '
+          # -I keeps candidate files such as json.py off the import path.
+          printf '%s' "$EVIDENCE_BUNDLE_JSON" | python3 -I -c '
           import json, pathlib, sys
           value = json.load(sys.stdin)
           if not isinstance(value, list):
@@ -119,7 +123,7 @@ jobs:
               (out / f"{index:04d}.json").write_text(json.dumps(item, sort_keys=True))
           '
           git diff --name-only -z "$BASE_SHA" "${HEAD_SHA}" |
-            python3 -c 'import json,sys,pathlib; pathlib.Path(".integration-admission/changed.json").write_text(json.dumps([p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]))'
+            python3 -I -c 'import json,sys,pathlib; pathlib.Path(".integration-admission/changed.json").write_text(json.dumps([p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]))'
 
       - name: Validate candidate component map and generated config
         id: component-map
