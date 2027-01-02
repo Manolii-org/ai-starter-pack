@@ -56,7 +56,8 @@ Both rulesets target tags matching `refs/tags/v*`.
 - `release-tags-v-creation` restricts **creation**. The release App is the only bypass actor.
 - `release-tags-v-immutable` restricts **updates** and **deletion** and has no bypass actors.
 - A maintainer cuts a release by dispatching `release-tag.yml` on `main`. The workflow verifies
-  that the chosen source is reachable from `main` before creating a pack tag.
+  that the chosen source is reachable from `main`, and that its `pack.manifest.yml` names the same
+  version as the tag, before creating a pack tag. Merge the version bump first.
 
 **Floating major tags.** The WS0 inventory found no parsed consumer pin using `@v1` or `@v2`.
 Before retiring `v1`, the operator verifies references that the inventory could not parse. If
