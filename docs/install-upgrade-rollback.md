@@ -141,9 +141,9 @@ git -C ../pack-src fetch --quiet && git -C ../pack-src checkout --quiet "<new re
 ```
 
 Copier can preserve the repository's `ai-manifest.yaml`. In `requires`, update
-the `platform/framework` entry's `ref` to the version listed in the target
-checkout's `registry/plugins.json`. Keep any other capability pins aligned with
-the registry versions they require.
+the `platform/framework` entry's `ref` to the version in the target checkout's
+`registry/platform/framework/.claude-plugin/plugin.json`. Keep any other
+capability pins aligned with the versions in that registry.
 
 If the resolver reports a conflict with files already in the checkout, review
 their diffs. Move each conflicted file you intend to replace to a backup outside

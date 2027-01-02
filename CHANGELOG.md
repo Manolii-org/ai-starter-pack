@@ -13,6 +13,8 @@
   - The required check no longer reports `executed_pass` when the plan needed checks and none ran.
   - **Action needed if you read these files yourself:** plans, evidence and impact reports are now schema 2. Your `component-map.json` and `integration-admission.json` stay on schema 1 and need no change. Pin `pack_ref` and the `uses:` line to the same release. See `docs/contracts/integration-admission.md`.
 
+- New projects resolve their capabilities again. The template still asked for framework 2.1.0 after the registry moved to 2.14.0, so `ai-resolve.py --apply` stopped with a conflict in every project created from `main`. A test now fails when the template, the pack's own manifest or the documented example falls behind the registry. No release is affected: v2.14.0 ships framework 2.1.0 and asks for it.
+
 - `secret-scan-reusable.yml` can report secrets it could not check. With `engine: trufflehog`, the default drops a result when the provider cannot be asked (timeout, DNS, refused connection), so a pass looks the same whether a credential was refused or never checked. Set `trufflehog_report_unchecked: true` to list those results by file and line, warn, and add both totals to the run summary. A verified secret or an incomplete scan still fails. Off by default; consumers opt in when they move the pin.
 
 - **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.
