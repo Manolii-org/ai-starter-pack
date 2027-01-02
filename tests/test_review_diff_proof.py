@@ -213,6 +213,11 @@ def test_complete_shell_reference_words_are_admitted(repo, line, name):
     'GH_TOKEN@=$LOOP_READ_TOKEN',
     'GH_TOKEN@="$loop_read_token"',
     'GH_TOKEN@="$(print-read-token)"',
+    # Non-ASCII whitespace must not count as the closing-word delimiter that
+    # Bash would use; otherwise the suffix on the same "word" joins the value
+    # at expansion.
+    'GH_TOKEN@="$LOOP_READ_TOKEN" fixture-read-value',
+    'GH_TOKEN@="$LOOP_READ_TOKEN"fixture-read-value',
 ])
 def test_shell_literals_and_other_values_stay_refused(repo, line):
     refused(change(repo, {"run.sh": "true\n"}, {"run.sh": f"true\n{line}\n"}))

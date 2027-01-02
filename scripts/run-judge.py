@@ -543,7 +543,7 @@ _SHELL_REF_0 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-)?\}})"
 _SHELL_REF_1 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-(?:{_SHELL_REF_0})?)?\}})"
 _SHELL_REF_2 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-(?:{_SHELL_REF_1})?)?\}})"
 _SHELL_REFERENCE_ASSIGNMENT = re.compile(
-    rf'(?<![^\s;(])[A-Za-z_][A-Za-z0-9_]*="{_SHELL_REF_2}"(?=[\s;]|$)')
+    rf'(?<![^ \t;(])[A-Za-z_][A-Za-z0-9_]*="{_SHELL_REF_2}"(?=[ \t;]|$)')
 _SHELL_REFERENCE_SUFFIXES = {".sh", ".bash", ".yml", ".yaml"}
 _SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DIFF_HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
@@ -653,7 +653,7 @@ def _diff_file_spans(entry: dict, lines: list[str], read_blob) -> dict[int, set]
         return _shell_diff_spans(entry, lines)
     try:
         return _python_diff_spans(entry, lines, read_blob)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, MemoryError, subprocess.SubprocessError):
         return {}
 
 

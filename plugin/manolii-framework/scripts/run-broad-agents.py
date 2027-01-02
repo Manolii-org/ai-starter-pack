@@ -983,7 +983,8 @@ def invoke_agent(
                 '\"skipped\": \"missing_context\" rather than claiming a clean review.'
             )
             text = _subscription_runtime().complete(system,
-                f"{_api_instructions(agent_config.instructions)}\n\n{user_message}",
+                _deep_screen_helpers()._join_review_text(
+                    _api_instructions(agent_config.instructions), "\n\n", user_message),
                 role="assessment", data_sensitivity=agent_config.data_sensitivity,
                 max_tokens=2400, first_party=agent_config.first_party,
                 required_model=agent_config.client_policy_model)
@@ -1340,11 +1341,27 @@ def _governed_security_message(diff: str, changed_files: list[str]) -> str:
     # JSON escaping preserves the exact evidence values/hashes while keeping
     # author-controlled delimiters out of the surrounding untrusted fence.
     encoded = guard._review_json(packet, escape_angles=True)
-    base = build_user_message(diff, changed_files)
-    closing = "\n</untrusted_diff>"
-    return guard._join_review_text(
-        base[:-len(closing)], "\n<review_source_context>\n", encoded,
-        "\n</review_source_context>", closing)
+    # Build the inner proof-bearing section via ``review_message`` so the diff
+    # hunks keep their reference spans. Join it with the Sast evidence (which
+    # carries its own proved identifier spans from ``_review_json``) and the
+    # neutralised path blocks via ``_join_review_text``; it preserves spans
+    # from any part that is a ``_VerifiedSourceText`` and adds only the offsets
+    # needed to keep them valid across the assembly, so neither the diff nor
+    # the encoded evidence loses its proof the way a plain ``str[:-len(..)]``
+    # slice would.
+    sast = "\n<review_source_context>\n"
+    closing = "\n</review_source_context>\n</untrusted_diff>"
+    inner = _policy_module.review_message(
+        "<untrusted_diff>\n", _neutralize(diff), f"{sast}")
+    paths = ""
+    if changed_files:
+        # File paths are PR-author-controlled — keep them inside the
+        # untrusted boundary (changed_paths convention, same as
+        # run-specialists.py) rather than as plain trailing text, and
+        # neutralize them so a crafted path can't close the boundary.
+        files_str = "\n".join(f"  - {_neutralize(f)}" for f in changed_files)
+        paths = f"\n<changed_paths>\n{files_str}\n</changed_paths>"
+    return guard._join_review_text(inner, paths, encoded, closing)
 
 
 def run_broad_agents(
