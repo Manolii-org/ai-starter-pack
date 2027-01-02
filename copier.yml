@@ -253,6 +253,9 @@ _exclude:
   - scripts/ci/complexity_advisory.py
   - config/complexity-advisory-requirements.txt
   - tests/test_complexity_advisory.py
+  # Pack-only: an instance can omit the monitor this test runs (cost_profile,
+  # isolation_profile).
+  - tests/test_monitor_litellm_incident.py
   # The pack's own leaf context manifest (master context governance) is paired
   # with .ai/repo-context.yaml.jinja. Copier's deterministic templated-sibling
   # rule renders the consumer-owned manifest instead of copying this identity.

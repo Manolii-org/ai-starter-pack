@@ -239,7 +239,12 @@ repository's own Codex review hands over. The Muse worker reads the authoring
 trailers in the pull request body and in every commit message. It posts nothing and
 leaves `reviewed` at `false` if one of them names Muse, if an author cannot be
 named, or if that history cannot be read completely (for example, 250 commits or
-more). The hosted automation makes the same check before it hands over a held change. An unrecognized origin such as `X-Originating-Agent: managed-cli` cannot be
+more). The hosted automation also checks authoring trailers before handing over
+a held change. Muse requires distinct commits matching the PR count and head.
+Before posting, it checks the current body and count again. An unrelated edit
+to the description does not prevent publication.
+
+An unrecognized origin such as `X-Originating-Agent: managed-cli` cannot be
 named on its own, but an `X-Authoring-Provider` trailer in the same body or commit
 message names it: with `X-Authoring-Provider: codex`, the change can go to Muse.
 

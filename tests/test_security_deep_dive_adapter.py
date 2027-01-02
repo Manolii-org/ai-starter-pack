@@ -2,8 +2,10 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import urllib.request
 
@@ -54,6 +56,35 @@ def observed(request, packet, scores=(0.95, 0.3), *, stop='end_turn'):
 def dispatch_offline(requests, dispatcher):
     """Injection exists ONLY in tests, never a production dispatch bypass."""
     return [dispatcher(row) for row in requests]
+
+
+def test_evidence_reads_never_download_a_missing_object(interface, tmp_path):
+    """A partial clone must fail closed, on git versions with and without --no-lazy-fetch."""
+    module, _, _ = interface
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+
+    def git(where, *args):
+        return subprocess.run(['git', '-C', str(where), *args], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    source, partial = tmp_path / 'source', tmp_path / 'partial'
+    source.mkdir()
+    git(source, 'init', '-q')
+    for key, value in (('user.name', 'test'), ('user.email', 'test@example.invalid'), ('commit.gpgsign', 'false'),
+                       ('uploadpack.allowFilter', 'true'), ('uploadpack.allowAnySHA1InWant', 'true')):
+        git(source, 'config', key, value)
+    (source / 'evidence.txt').write_text('evidence\n')
+    git(source, 'add', '.')
+    git(source, 'commit', '-qm', 'evidence')
+    blob = git(source, 'rev-parse', 'HEAD:evidence.txt')
+    git(tmp_path, 'clone', '-q', '--no-checkout', '--filter=blob:none', source.as_uri(), str(partial))
+
+    assert module._deep_git(partial, 'rev-parse', 'HEAD', limit=100).strip()
+    with pytest.raises(ValueError, match='immutable evidence unavailable'):
+        module._deep_git(partial, 'cat-file', 'blob', blob, limit=1024)
+    assert f'?{blob}' in git(partial, 'rev-list', '--objects', '--missing=print', 'HEAD')
+    # An unguarded read does download it, so this fixture would catch a lost guard.
+    assert git(partial, 'cat-file', 'blob', blob) == 'evidence'
 
 
 def test_real_seam_delivers_identical_complete_packet_and_preserves_each_leg(interface, deep_repo, monkeypatch):

@@ -97,7 +97,7 @@ def test_stale_blocking_lists_only_own_superseded_request_changes():
 
 
 def history(*messages, head=HEAD):
-    shas = ["f" * 40] * (len(messages) - 1) + [head]
+    shas = [f"{i + 1:040x}" for i in range(len(messages) - 1)] + [head]
     return [{"sha": sha, "commit": {"message": message}} for sha, message in zip(shas, messages, strict=True)]
 
 
@@ -147,6 +147,7 @@ class FakeGitHub:
         if method == "GET":
             sha = self.heads.pop(0) if self.heads else "c" * 40
             return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": REPO}},
+                    "commits": len(self.commits) if isinstance(self.commits, list) else 1,
                     "body": self.body, "base": {"ref": self._next(self.base_refs), "sha": self._next(self.bases)},
                     "labels": [{"name": name} for name in self._next(self.labels)]}
         return {}
@@ -204,6 +205,50 @@ def test_muse_never_reviews_a_change_it_may_have_written(monkeypatch, tmp_path, 
 def test_muse_reviews_other_authors_changes(monkeypatch, body, commits):
     fake = FakeGitHub([HEAD, HEAD], body=body, commits=commits)
     assert run_review(monkeypatch, fake) == 0 and len(_posts(fake)) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"body": MUSE}, {"body": "X-Originating-Agent: managed-cli"}, {"body": []},
+    {"commits": 2}, {"commits": True}, {"commits": None}, {"body": "unrelated edit"},
+])
+def test_final_pr_read_rechecks_author_and_count(monkeypatch, change):
+    fake = FakeGitHub([HEAD, HEAD])
+
+    def api(*args, **kwargs):
+        response = fake(*args, **kwargs)
+        if args[1].endswith("/pulls/5") and not fake.heads:
+            response.update(change)
+        return response
+
+    assert run_review(monkeypatch, api) == 0
+    assert len(_posts(fake)) == int(change == {"body": "unrelated edit"})
+    assert sum("/commits?" in path for _, path, _ in fake.calls) == 1
+
+
+@pytest.mark.parametrize("case", ["short", "duplicate", "invalid", "malformed", "missing body", "missing count"])
+def test_incomplete_history_with_matching_tip_stops_before_diff(monkeypatch, case):
+    commits = history("first", "last")
+    if case == "duplicate":
+        commits[0]["sha"] = HEAD
+    if case == "invalid":
+        commits[0]["sha"] = "bad"
+    if case == "malformed":
+        commits[0]["commit"] = "bad"
+    fake = FakeGitHub([HEAD, HEAD], commits=commits)
+
+    def api(*args, **kwargs):
+        response = fake(*args, **kwargs)
+        if args[1].endswith("/pulls/5"):
+            if case == "short":
+                response["commits"] += 1
+            if case == "missing body":
+                del response["body"]
+            if case == "missing count":
+                del response["commits"]
+        return response
+
+    assert run_review(monkeypatch, api) == 0
+    assert not _diff_paths(fake) and not _posts(fake)
 
 
 def test_an_unreadable_history_stops_the_review(monkeypatch):

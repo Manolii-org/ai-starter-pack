@@ -67,6 +67,12 @@ def is_listing(command):
     return "ls-tree" in command and "-r" not in command
 
 
+# A managed host can inject Git settings through the environment. The installer
+# refuses them by design, so a test that expects an install must not inherit them.
+CLEAN_GIT_CONFIG = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""}
+
+
 class SourceScopeBoundary(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -458,7 +464,7 @@ raise SystemExit(module.main(['--repo-root',str(root),*sys.argv[3:]]))
             self.assertTrue(self.finalise.source_scope_declared(self.root))
 
     def test_actual_installed_shim_does_not_bootstrap_with_native_git_before_hold(self):
-        with patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}):
+        with patch.dict(os.environ, CLEAN_GIT_CONFIG):
             self.assertEqual(self.finalise.install_git_hook(self.root), 0)
         trap = self.root / "synthetic-tools"
         trap.mkdir()
@@ -939,7 +945,7 @@ class ScopeControlCompatibility(unittest.TestCase):
         self.assertEqual(self.finalise.git_toplevel(unborn), unborn)
         with patch.object(sys, "stdout", io.StringIO()):
             self.assertEqual(self.finalise.main(["--query", "replace-legacy-pre-push", "--repo-root", str(unborn)]), 1)
-            with patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}):
+            with patch.dict(os.environ, CLEAN_GIT_CONFIG):
                 self.assertEqual(self.finalise.main(["--install-git-hook", "--repo-root", str(unborn)]), 0)
         self.assertTrue((unborn / ".git/hooks/pre-push").is_file())
         # A broken or detached missing HEAD is not an unborn branch grant.
@@ -1259,6 +1265,18 @@ class ScopeControlCompatibility(unittest.TestCase):
         self.assertEqual(trace.read_bytes(), b"synthetic unchanged trace\n")
         self.assertEqual((foreign / ".git/config").read_text(), "SYNTHETIC_PRIVATE_INVALID_CONFIG\n")
 
+    def test_hook_install_holds_on_host_injected_git_settings_until_they_are_cleared(self):
+        injected = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.proxyAuthMethod",
+                    "GIT_CONFIG_VALUE_0": "basic"}
+        hook = self.root / ".git/hooks/pre-push"
+        with patch.dict(os.environ, {**CLEAN_GIT_CONFIG, **injected}), \
+             patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(self.finalise.install_git_hook(self.root), self.finalise.UNAVAILABLE_EXIT)
+            self.assertFalse(hook.exists())
+            with patch.dict(os.environ, CLEAN_GIT_CONFIG):
+                self.assertEqual(self.finalise.install_git_hook(self.root), 0)
+        self.assertTrue(hook.is_file())
+
     def test_hook_install_queries_cannot_route_a_write_to_an_inherited_foreign_owner(self):
         foreign = self.other_root()
         self.init_source(foreign)
@@ -1269,7 +1287,7 @@ class ScopeControlCompatibility(unittest.TestCase):
         trace.write_bytes(b"synthetic unchanged trace\n")
         with patch.dict(os.environ, {"GIT_DIR": str(foreign / ".git"), "GIT_WORK_TREE": str(foreign),
                                      "GIT_TRACE2_EVENT": str(trace), "GH_TOKEN": "synthetic-credential-canary",
-                                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}), \
+                                     **CLEAN_GIT_CONFIG}), \
              patch.object(sys, "stdout", io.StringIO()):
             self.assertEqual(self.finalise.install_git_hook(self.root), 0)
         self.assertTrue((self.root / ".git/hooks/pre-push").is_file())
