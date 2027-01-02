@@ -51,8 +51,8 @@
   },
   "plugin": "platform/framework",
   "policy_version": "1.0.3",
-  "ref": "2.1.0",
-  "resolved_version": "2.1.0",
+  "ref": "2.14.0",
+  "resolved_version": "2.14.0",
   "schema": "native-guidance/v1",
   "source_sha256": "f48398988f0db87dcb90b9b2a586cea11e13b941748ca83541e0fc903f28e7c1",
   "surfaces": [

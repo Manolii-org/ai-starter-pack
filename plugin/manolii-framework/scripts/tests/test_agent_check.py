@@ -938,6 +938,22 @@ class AgentCheckTests(unittest.TestCase):
         self.assertIn("ready", result["reason"])
         self.assertFalse((self.root / ".ai/agent-checks/environments").exists())
 
+    def test_setup_copies_uv_packages_so_checkouts_share_no_files(self):
+        self.config["environments"] = [{"id": "dependencies", "ready_paths": ["node_modules/mode"],
+            "commands": [[sys.executable, "-c", "import os; from pathlib import Path; "
+                          "p=Path('node_modules'); p.mkdir(exist_ok=True); "
+                          "(p/'mode').write_text(os.environ['UV_LINK_MODE'])"]]}]
+        self.config["checks"][0]["environment"] = "dependencies"
+        self.save_config()
+        env = {**load("agent-check").git_environment(), "UV_LINK_MODE": "hardlink"}
+        self.run_check("--provision", env=env)
+        self.assertEqual((self.root / "node_modules/mode").read_text(), "copy")
+        # A recipe that needs another mode can still say so.
+        self.config["environments"][0]["env"] = {"UV_LINK_MODE": "symlink"}
+        self.save_config()
+        self.run_check("--provision", env=env)
+        self.assertEqual((self.root / "node_modules/mode").read_text(), "symlink")
+
     def test_setup_cache_tracks_its_effective_inherited_environment(self):
         self.config["environments"] = [{"id": "dependencies", "ready_paths": ["node_modules/setting"],
             "commands": [[sys.executable, "-c", "import os; from pathlib import Path; "
