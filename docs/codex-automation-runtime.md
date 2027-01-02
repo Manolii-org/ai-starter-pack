@@ -179,7 +179,9 @@ existing symlink), traversal, any dot-path segment, `conftest.py`, `Makefile`,
 the publisher's `INSTRUCTIONS` rule, test-enforced). The summary is plain text
 without issue-closing keywords, `#` or mentions.
 It is applied with `git apply` to a hook-free clone of the exact head and
-committed once with an `[autofix]` subject; the result is bundled.
+committed once with an `[autofix]` subject; the result is bundled. The commit
+carries an `X-Authoring-Provider: codex` trailer, so with `review_independence`
+on, Codex does not review a head that is its own repair.
 
 The editor job holds no publication credential. It writes exactly the accepted
 publisher's packet (`receipt.json` plus `implementation.bundle`; a test imports
