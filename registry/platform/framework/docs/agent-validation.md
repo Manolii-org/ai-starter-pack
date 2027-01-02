@@ -83,6 +83,8 @@ Execution and explicit-layout installation take an advisory lock for the local
 checkout (the checkout directory on POSIX; a state lock file byte-lock on
 Windows). An overlapping invocation holds before it can replace or
 remove another run's receipt. Separate worktrees continue independently.
+Setup runs with `UV_LINK_MODE=copy`, so Python environments in two checkouts
+never share files through uv's cache. A recipe's own `env` can override it.
 Planning remains read-only. Cached and fresh passes both require any local
 recovery journal to be complete when the receipt is published.
 

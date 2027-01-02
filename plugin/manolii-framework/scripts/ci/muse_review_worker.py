@@ -55,8 +55,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import muse_review_leg as leg
 import review_independence as independence
 
@@ -173,7 +172,7 @@ schema describes.
 
 def _muse_runtime():
     """Shared Muse helpers (`terminal_output`, `safe_text`, `execute`, env filter)."""
-    spec = importlib.util.spec_from_file_location("muse_subscription", HERE.parent / "muse-subscription.py")
+    spec = importlib.util.spec_from_file_location("muse_subscription", Path(__file__).resolve().parents[1] / "muse-subscription.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -213,15 +212,34 @@ def _reviews(repo: str, number: int, token: str) -> list:
         page += 1
 
 
-def own_change(repo: str, number: int, head: str, body: object, token: str) -> bool:
+def independent_body(pr: dict, count: int) -> bool:
+    """The body can change without moving the head. Check it on both existing PR reads."""
+    body = pr.get("body")
+    return (type(pr.get("commits")) is int and pr["commits"] == count and 0 < count < 250
+            and "body" in pr and (body is None or isinstance(body, str))
+            and not independence.may_have_written(PROVIDER, [body]))
+
+
+def own_change(repo: str, number: int, head: str, pr: dict, token: str) -> bool:
     """True when Muse may have written part of this change, so it must not review it."""
+    count = pr.get("commits")
+    if not independent_body(pr, count):
+        return True
     commits = []
-    for page in (1, 2, 3):  # GitHub lists at most 250 commits.
+    seen = set()
+    for page in range(1, (count + 99) // 100 + 1):
         batch = _api("GET", f"/repos/{repo}/pulls/{number}/commits?per_page=100&page={page}", token)
+        if not isinstance(batch, list) or len(batch) != min(100, count - len(commits)):
+            return True
+        for entry in batch:
+            if not isinstance(entry, dict) or not isinstance(entry.get("commit"), dict):
+                return True
+            sha = entry.get("sha")
+            if not isinstance(sha, str) or not leg._SHA.fullmatch(sha) or sha in seen:
+                return True
+            seen.add(sha)
         commits.extend(batch)
-        if len(batch) < 100:
-            break
-    return independence.may_have_written(PROVIDER, independence.history_texts(body, commits, head))
+    return independence.may_have_written(PROVIDER, independence.history_texts(pr["body"], commits, head))
 
 
 def handoff(pr: str, head: str) -> tuple[int, str]:
@@ -859,7 +877,7 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
     if (skip := _live_refusal(pr, repo, head, base, holds, bases, forward)):
         print(f"Skipped: {skip}.")
         return 0
-    if own_change(repo, number, head, pr.get("body"), token):
+    if own_change(repo, number, head, pr, token):
         print("::warning::Muse may have written part of this change, so it did not review it. "
               "Another reviewer is needed.")
         return 0
@@ -886,9 +904,12 @@ def review(args, repo: str, number: int, head: str, token: str, key: str, model:
         # Fail closed: publish nothing, so this head stays without Muse coverage.
         print("::warning::Muse review withheld: its text may contain credential material.")
         return 0
-    if (skip := _live_refusal(_api("GET", f"/repos/{repo}/pulls/{number}", token),
-                              repo, head, base, holds, bases, forward)):
+    live = _api("GET", f"/repos/{repo}/pulls/{number}", token)
+    if (skip := _live_refusal(live, repo, head, base, holds, bases, forward)):
         print(f"Skipped publish: {skip}.")
+        return 0
+    if not independent_body(live, pr["commits"]):
+        print("Skipped publish: author independence can no longer be verified.")
         return 0
     _api("POST", f"/repos/{repo}/pulls/{number}/reviews", token,
          {"commit_id": head, "event": event, "body": body})

@@ -179,6 +179,34 @@ and release/production authority deadlines retain their owning policies. Apply
 this migration only through reviewed source and actual new-head owning gates;
 there is no routine operator task or manual enable switch.
 
+## 7. Monitors, gates and generated PRs
+
+False alarms cost more than minutes: once people expect red, they miss the real
+fault. A scheduled monitor, a merge gate or a workflow that opens PRs follows
+these rules.
+
+- **Waiting is not failing.** A check whose only gap is something still to come,
+  such as a review, ends green and says what it waits for. It still grants
+  nothing. A late event for a replaced commit is a quiet no-op. Any second
+  problem, or a state that cannot be read, stays red.
+- **Switched off is not broken.** A schedule that is turned off by a named
+  repository variable is listed as switched off, not counted as an outage. A
+  retired repository's overdue work is a warning, because nobody can clear it.
+- **One outage, one issue.** Find the open issue by its label, update it, and
+  close it on recovery. Do not open an issue per day or add a comment per run.
+  If the open issues cannot be read, stop. Do not assume there are none.
+- **Name the fault, not its contents.** Report the failing part, the HTTP status
+  and the *name* of the credential behind it. Never copy a provider's response
+  into an issue, a comment or a summary.
+- **Test the copy production uses.** When one credential is stored twice, say
+  which copy a check read. A pass on one copy proves nothing about the other.
+- **A generated PR must be able to finish.** If the merge gate needs a review,
+  the generator asks for it, bound to the exact commit. When a new run replaces
+  older PRs, it first carries over any data only they hold, then closes them. If
+  the data cannot be carried over, the older PRs stay open.
+
+`monitor-litellm.yml` is the worked example for issues.
+
 ## What this pack will not absorb
 
 - Product staging hostnames or Vercel project IDs

@@ -200,6 +200,18 @@ def mirror(tmp_path, universe):
     return root, slug
 
 
+def use_clean_git_settings(monkeypatch):
+    """Drop Git settings that belong to the host running the tests.
+
+    A managed host can route Git through a proxy with its own certificate file.
+    The refresh refuses a custom trust store by design, so it must not leak in.
+    """
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    for name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def run_component_main(monkeypatch, public, root, slug, universe, component=C):
     source = component.pack_source(public, component_only=True)
     monkeypatch.setattr(B, "PACK", public)
@@ -207,8 +219,7 @@ def run_component_main(monkeypatch, public, root, slug, universe, component=C):
     monkeypatch.setattr(B, "_component_source", lambda _: (component, source, shutil.which("git")))
     for name in ("seed_scope", "merge_index", "regen_allowlists"):
         monkeypatch.setattr(B, name, lambda *a, **k: pytest.fail("opaque owner surface accessed"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    use_clean_git_settings(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["bootstrap", "--root", str(root), "--slug", slug,
                                      "--universe", universe, "--refresh-delivery-component"])
     return B.main(), source
@@ -216,6 +227,7 @@ def run_component_main(monkeypatch, public, root, slug, universe, component=C):
 
 @pytest.mark.parametrize("universe", B.UNIVERSES)
 def test_component_only_refresh_preserves_all_opaque_universe_index_and_workflows(tmp_path, monkeypatch, universe):
+    monkeypatch.setenv("GIT_SSL_CAINFO", "/managed-host/ca.pem")  # must not reach the refresh
     public = public_pack(tmp_path)
     root, slug = mirror(tmp_path, universe)
     opaque = root / "registry" / universe / "opaque.bin"
@@ -380,8 +392,7 @@ def run_full_main(monkeypatch, public, root, slug, universe, *, refresh=True, re
     # Full-refresh tests focus on public output/provenance and mixed index
     # preservation. Existing registry tests run the actual lint/ratchet gate.
     monkeypatch.setattr(B, "regen_allowlists", regen if regen is not None else lambda *args: True)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    use_clean_git_settings(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["bootstrap", "--root", str(root), "--slug", slug,
                                      "--universe", universe] + (["--refresh-platform"] if refresh else []))
     return B.main(), source

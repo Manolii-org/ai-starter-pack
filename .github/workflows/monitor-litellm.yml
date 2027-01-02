@@ -14,6 +14,10 @@ name: Monitor LiteLLM Proxy
 #   litellm-liveness-down    — owned by the Layer 1 probe
 #   litellm-correctness-down — owned by the Layer 2 probe
 #
+# One outage is one issue. Repeat failures rewrite its text instead of adding a
+# comment every three hours. The text holds HTTP statuses and fixed reasons
+# only: the repository may be public, so response text never reaches it.
+#
 # Config (no code edits needed per instance):
 #   vars.LITELLM_PROXY_URL      — proxy base URL. Workflow no-ops when unset.
 #   secrets.LITELLM_MASTER_KEY  — auth for the Layer 2 probe (skipped without;
@@ -65,7 +69,6 @@ jobs:
             RC=$?
             HTTP_CODE=$(printf '%s' "$RAW" | grep -oE '__HTTP_CODE__:[0-9]+' | tail -n1 | cut -d: -f2)
             BODY=$(printf '%s' "$RAW" | sed 's/__HTTP_CODE__:[0-9]*$//')
-            SNIPPET=$(printf '%s' "$BODY" | tr '\r\n\t' '   ' | head -c 200)
             if [ "$RC" -eq 0 ] && [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]] && echo "$BODY" | grep -q "alive"; then
               echo "HEALTH_OK=true" >> "$GITHUB_ENV"
               echo "health: OK (http=$HTTP_CODE, attempt=$ATTEMPT)"
@@ -76,7 +79,7 @@ jobs:
               sleep 45
             else
               echo "HEALTH_OK=false" >> "$GITHUB_ENV"
-              echo "HEALTH_DETAIL=curl_rc=$RC http=$HTTP_CODE body=$SNIPPET (after 2 attempts 45s apart)" >> "$GITHUB_ENV"
+              echo "HEALTH_DETAIL=curl_rc=$RC http=$HTTP_CODE (after 2 attempts 45s apart)" >> "$GITHUB_ENV"
               echo "health: FAIL (rc=$RC http=$HTTP_CODE)"
             fi
           done
@@ -112,7 +115,6 @@ jobs:
             RC=$?
             HTTP_CODE=$(printf '%s' "$RAW" | grep -oE '__HTTP_CODE__:[0-9]+' | tail -n1 | cut -d: -f2)
             BODY=$(printf '%s' "$RAW" | sed 's/__HTTP_CODE__:[0-9]*$//')
-            SNIPPET=$(printf '%s' "$BODY" | tr '\r\n\t' '   ' | head -c 200)
             TEXT_OK=$(printf '%s' "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d if isinstance(d,dict) else {}; t="".join(b.get("text") or "" for b in (d.get("content") or []) if isinstance(b,dict) and b.get("type")=="text"); print("yes" if t.strip() else "no")' 2>/dev/null)
             if [ "$RC" -eq 0 ] && [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]] && [ "$TEXT_OK" = "yes" ]; then
               SONNET_OK=true
@@ -125,8 +127,21 @@ jobs:
           if [ "$SONNET_OK" = "true" ]; then
             echo "SONNET_OK=true" >> "$GITHUB_ENV"
           else
+            # Our own wording, chosen from the response. Never the response text.
+            case "$RC:$HTTP_CODE" in
+              0:401|0:403) REASON="a key was rejected: the proxy key, or the provider key behind the route" ;;
+              0:402|0:429) REASON="a spend or rate limit was reached" ;;
+              0:2??) REASON="the answer held no text" ;;
+              0:5??)
+                REASON="the proxy or its provider is unavailable"
+                case "$BODY" in
+                  *"advisor unavailable"*) REASON="the advisor model that checks each answer is unavailable, so the proxy refuses to answer" ;;
+                esac ;;
+              0:*) REASON="unexpected status" ;;
+              *) REASON="no complete HTTP response" ;;
+            esac
             echo "SONNET_OK=false" >> "$GITHUB_ENV"
-            echo "SONNET_DETAIL=curl_rc=$RC http=$HTTP_CODE body=$SNIPPET (2 attempts)" >> "$GITHUB_ENV"
+            echo "SONNET_DETAIL=curl_rc=$RC http=$HTTP_CODE - $REASON (2 attempts)" >> "$GITHUB_ENV"
             echo "sonnet: FAIL after 2 attempts (rc=$RC http=$HTTP_CODE)"
           fi
 
@@ -148,12 +163,12 @@ jobs:
             gh label create "$LABEL" --color B60205 \
               --description "Auto-managed: LiteLLM proxy /health/liveliness probe failure (Layer 1)" \
               -R "$REPO" 2>/dev/null || true
-            COMMENT_BODY=$(printf 'Health probe failure at %s\n\n- /health/liveliness: FAIL\n- Run: %s\n- detail: %s\n' \
+            STATUS=$(printf 'Latest health probe failure: %s\n\n- /health/liveliness: FAIL\n- Run: %s\n- detail: %s\n' \
               "$NOW" "$RUN_URL" "${HEALTH_DETAIL:-(none)}")
+            ISSUE_BODY=$(printf '%s\n\n## Triage\n1. `flyctl machines list` for the proxy app\n2. `flyctl logs --no-tail` for the proxy app\n3. Redeploy: dispatch the deploy-litellm workflow\n\nThis issue is auto-managed. Each failing check replaces this text, and recovery closes the issue. Put notes in a comment.\n' "$STATUS")
             if [ -n "$OPEN" ]; then
-              gh issue comment "$OPEN" -R "$REPO" --body "$COMMENT_BODY"
+              gh api --method PATCH "repos/$REPO/issues/$OPEN" -f body="$ISSUE_BODY" --silent
             else
-              ISSUE_BODY=$(printf '%s\n\n## Triage\n1. `flyctl machines list` for the proxy app\n2. `flyctl logs --no-tail` for the proxy app\n3. Redeploy: dispatch the deploy-litellm workflow\n\nThis issue is auto-managed and will close on recovery.\n' "$COMMENT_BODY")
               gh issue create -R "$REPO" \
                 --title "LiteLLM proxy unhealthy (liveness) - $PROXY_BASE" \
                 --label "$LABEL" --body "$ISSUE_BODY"
@@ -183,12 +198,12 @@ jobs:
             gh label create "$LABEL" --color B60205 \
               --description "Auto-managed: LiteLLM sonnet advisor-path correctness failure (Layer 2)" \
               -R "$REPO" 2>/dev/null || true
-            COMMENT_BODY=$(printf 'Monitor failure at %s\n\n- sonnet advisor path: FAIL\n- Run: %s\n- detail: %s\n' \
+            STATUS=$(printf 'Latest monitor failure: %s\n\n- sonnet advisor path: FAIL\n- Run: %s\n- detail: %s\n' \
               "$NOW" "$RUN_URL" "${SONNET_DETAIL:-(none)}")
+            ISSUE_BODY=$(printf '%s\n\n## Triage\n1. Probe providers directly (keys in the litellm Doppler project) to isolate proxy vs provider\n2. `flyctl logs --no-tail` for the proxy app (guardrail logs advisor failures)\n3. Redeploy: dispatch the deploy-litellm workflow\n\nThis issue is auto-managed. Each failing check replaces this text, and recovery closes the issue. Put notes in a comment.\n' "$STATUS")
             if [ -n "$OPEN" ]; then
-              gh issue comment "$OPEN" -R "$REPO" --body "$COMMENT_BODY"
+              gh api --method PATCH "repos/$REPO/issues/$OPEN" -f body="$ISSUE_BODY" --silent
             else
-              ISSUE_BODY=$(printf '%s\n\n## Triage\n1. Probe providers directly (keys in the litellm Doppler project) to isolate proxy vs provider\n2. `flyctl logs --no-tail` for the proxy app (guardrail logs advisor failures)\n3. Redeploy: dispatch the deploy-litellm workflow\n\nThis issue is auto-managed and will close on recovery.\n' "$COMMENT_BODY")
               gh issue create -R "$REPO" \
                 --title "LiteLLM proxy unhealthy (correctness) - $PROXY_BASE" \
                 --label "$LABEL" --body "$ISSUE_BODY"
