@@ -154,6 +154,45 @@ def test_blocked_state_and_p2_without_acknowledgement_are_refused():
     assert any("Check the staff marker first" in n for n in notes)
 
 
+NOTICE = (
+    "_[P0]/[P1] findings fail the `codex-findings` check (accept with the "
+    "`codex-findings-ok` label, then re-run that job); other findings are advisory."
+)
+TRAILER = NOTICE + " Review text is model output: verify before acting._"
+
+
+@pytest.mark.parametrize("footer", [NOTICE + "_", TRAILER])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_severity_notice_before_head_is_not_a_finding(footer, newline):
+    comment = codex("No actionable defects.\n\n" + footer + "\n")
+    comment["body"] = comment["body"].replace("\n", newline)
+    assert am.codex_findings(comment["body"]) == []
+    gh = FakeGitHub(routes(pr(), comments=[comment]))
+    _, refusals, _ = am.evaluate(gh, "o/r", 7, HEAD, "", False)
+    assert not refusals
+
+
+@pytest.mark.parametrize("line", ["- [P0] exposed data", "[P1] bad default", "1. [P1] stale grant",
+                                  "- " + TRAILER, TRAILER + " [P1] issue", TRAILER.replace("advisory", "blocking")])
+def test_real_or_unfamiliar_findings_still_block_next_to_notice(line):
+    gh = FakeGitHub(routes(pr(), comments=[codex(line + "\n\n" + TRAILER + "\n")]))
+    _, refusals, _ = am.evaluate(gh, "o/r", 7, HEAD, "reviewed", False)
+    assert "Codex advisory review has P0/P1 findings at this head" in refusals
+
+
+def test_footer_rule_does_not_discard_other_severity_markers():
+    assert am.codex_findings(TRAILER) == [TRAILER]
+    for changed in (TRAILER.replace("advisory", "blocking"), TRAILER + " [P0] real defect"):
+        assert am.codex_findings(codex(changed)["body"]) == [changed]
+    assert am.codex_findings(codex(TRAILER + "\nMore text")["body"]) == [TRAILER]
+    assert am.codex_findings(codex("- " + TRAILER)["body"]) == [TRAILER]
+    comment = codex("- [P2] check input\n\n" + TRAILER + "\n")
+    assert am.codex_findings(comment["body"]) == ["[P2] check input"]
+    gh = FakeGitHub(routes(pr(), comments=[comment]))
+    _, refusals, _ = am.evaluate(gh, "o/r", 7, HEAD, "", False)
+    assert any("--accept-findings" in refusal for refusal in refusals)
+
+
 def test_p1_is_refused_even_when_findings_are_accepted():
     gh = FakeGitHub(routes(pr(), comments=[codex("- [P1] Avoid cancelling a release")]))
     _, refusals, _ = am.evaluate(gh, "o/r", 7, None, "looked at it", False)
