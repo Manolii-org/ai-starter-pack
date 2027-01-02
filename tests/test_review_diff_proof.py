@@ -6,6 +6,7 @@ whole review is withheld. These tests pin what the complete Git blobs may
 prove, and that a literal stays refused in every shape.
 """
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -31,6 +32,8 @@ def load(name):
 
 judge = load("run-judge.py")
 policy = load("lib/agent_capabilities.py")
+broad = load("run-broad-agents.py")
+protected = load("lib/protected_review.py")
 
 
 def git(root, *args):
@@ -216,8 +219,8 @@ def test_complete_shell_reference_words_are_admitted(repo, line, name):
     # Non-ASCII whitespace must not count as the closing-word delimiter that
     # Bash would use; otherwise the suffix on the same "word" joins the value
     # at expansion.
-    'GH_TOKEN@="$LOOP_READ_TOKEN" fixture-read-value',
-    'GH_TOKEN@="$LOOP_READ_TOKEN"fixture-read-value',
+    'GH_TOKEN@="$LOOP_READ_TOKEN"\u00a0fixture-read-value',
+    'GH_TOKEN@="$LOOP_READ_TOKEN"\x0bfixture-read-value',
 ])
 def test_shell_literals_and_other_values_stay_refused(repo, line):
     refused(change(repo, {"run.sh": "true\n"}, {"run.sh": f"true\n{line}\n"}))
@@ -253,6 +256,69 @@ def test_message_proof_reaches_the_wire_check_and_only_there(repo):
     request = {"messages": [{"role": "user", "content": unsafe}]}
     with pytest.raises(policy.ReviewInputError):
         policy.admit_review_wire(json.dumps(request).encode(), proved_value=request)
+
+
+def scanned_message(repo, monkeypatch, line):
+    """The security reviewer's request content for a diff that adds ``line``."""
+    diff = change(repo, {"a.py": "import os\n", "scan.py": "VALUE = 1\n"}, {"a.py": f"import os\n{line}\n"})
+    (repo / ".ai").mkdir()
+    (repo / ".ai/sast-findings.json").write_text('[{"file": "scan.py", "line": 1, "message": "SCAN_ROW"}]')
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PR_HEAD_SHA", git(repo, "rev-parse", "HEAD").strip())
+    return diff, broad._governed_security_message(diff, ["a.py", "b.py"])
+
+
+def test_scan_evidence_keeps_the_diff_proof_and_the_message_layout(repo, monkeypatch):
+    diff, message = scanned_message(repo, monkeypatch, 'token @= os.environ.get("GH_TOKEN")')
+    request = {"messages": [{"role": "user", "content": message}]}
+    payload = json.dumps(request).encode()
+    assert policy.admit_review_wire(payload, proved_value=request) == payload
+    start, end = "\n<review_source_context>\n", "\n</review_source_context>\n</untrusted_diff>"
+    opened, evidence = message.split(start)
+    # Everything before the evidence is the ordinary message without its closing tag.
+    assert opened + "\n</untrusted_diff>" == broad.build_user_message(diff, ["a.py", "b.py"])
+    assert opened.endswith("  - a.py\n  - b.py\n</changed_paths>")
+    assert "SCAN_ROW" in json.loads(evidence.removesuffix(end))["sast_utf8"]
+
+
+def test_scan_evidence_never_admits_a_literal(repo, monkeypatch):
+    _, message = scanned_message(repo, monkeypatch, 'password @= "offline-fixture-value"')
+    request = {"messages": [{"role": "user", "content": message}]}
+    with pytest.raises(policy.ReviewInputError):
+        policy.admit_review_wire(json.dumps(request).encode(), proved_value=request)
+
+
+def test_protected_review_sends_a_proved_diff_and_refuses_a_literal(repo, monkeypatch):
+    class Answer(io.BytesIO):
+        headers = {"x-litellm-model-id": "offline", "x-litellm-call-id": "offline"}
+        status = 200
+
+    sent = []
+    opener = type("Opener", (), {"open": lambda _self, request, timeout: sent.append(request.data) or Answer(b"{}")})
+    monkeypatch.setattr(protected.urllib.request, "build_opener", lambda *_: opener())
+
+    def post(line):
+        diff = change(repo, {"a.py": "import os\n"}, {"a.py": f"import os\n{line}\n"})
+        message = policy.review_message("<untrusted_diff>\n", diff, "\n</untrusted_diff>")
+        request = {"messages": [{"role": "user", "content": message}]}
+        protected._request("https://proxy.example", "offline", "/v1/messages", request)
+        return json.dumps(request).encode()
+
+    assert sent == [post('token @= os.environ.get("GH_TOKEN")')]
+    with pytest.raises(ValueError):
+        post('password @= "offline-fixture-value"')
+    assert len(sent) == 1
+
+
+def test_source_too_deep_to_parse_stays_refused(repo, monkeypatch):
+    diff = change(repo, {"a.py": "import os\n"}, {"a.py": 'import os\ntoken @= os.environ.get("GH_TOKEN")\n'})
+    admitted(diff)
+
+    def exhausted(*_args, **_kwargs):
+        raise MemoryError("parser stack overflow")
+
+    monkeypatch.setattr(judge.ast, "parse", exhausted)
+    refused(diff)
 
 
 def test_message_is_plain_text_when_the_guard_cannot_load(monkeypatch):

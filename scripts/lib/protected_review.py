@@ -63,11 +63,7 @@ def _request(base, key, path, payload=None):
     if raw is not None:
         # The optional estate producer uses the same exact-wire privacy screen
         # as ordinary reviewers; qualifying two lanes never waives disclosure.
-        # The caller may pass a proof-bearing ``user`` content whose
-        # ``_VerifiedSourceText`` spans carry reference proofs through JSON
-        # serialization so the screen can keep them. Parsed JSON alone cannot
-        # supply proof objects; pass the original payload as ``proved_value``
-        # so credential-reference diffs keep their source spans.
+        # The payload object carries the diff's proof. Its JSON bytes cannot.
         helper = Path(__file__).with_name("agent_capabilities.py")
         spec = importlib.util.spec_from_file_location("_protected_wire_policy", helper)
         if spec is None or spec.loader is None:
