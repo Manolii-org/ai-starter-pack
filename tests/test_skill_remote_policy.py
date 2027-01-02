@@ -1,9 +1,16 @@
 """Installed hooks must never choose a credential destination from a project."""
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import ssl
+import subprocess
 import sys
+from threading import Thread
 from types import SimpleNamespace
+import urllib.request
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +23,8 @@ ENDPOINT = "https://mesh.example.test/base"
 def load(name, root, monkeypatch):
     path = ROOT / root / (name + ".py")
     assert path.read_bytes() == (ROOT / "scripts" / path.name).read_bytes()
+    # urllib keeps the first connection settings it builds. Each hook run is a new process.
+    monkeypatch.setattr(urllib.request, "_opener", None)
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, module)
@@ -114,7 +123,7 @@ def test_approved_request_uses_exact_endpoint_without_redirect_credentials(root,
     monkeypatch.setenv("MESH_TELEMETRY_DIR", str(tmp_path / "events"))
     mesh = load("mesh_telemetry", root, monkeypatch)
     send = Mock(side_effect=OSError("unavailable"))
-    monkeypatch.setattr(mesh.urllib.request, "urlopen", send)
+    monkeypatch.setattr(mesh.urllib.request.OpenerDirector, "open", send)
     event = mesh.emit_event("tool_call", session_id="test", scope_id="project:test", agent_name="skill:test")
     assert mesh.read_events("test") == [event]
     send.assert_called_once()
@@ -123,3 +132,79 @@ def test_approved_request_uses_exact_endpoint_without_redirect_credentials(root,
     assert request.unredirected_hdrs["Authorization"] == "Bearer fixture"
     assert "Authorization" not in request.headers
     assert b"fixture" not in request.data
+
+
+class Recorder(BaseHTTPRequestHandler):
+    """Record what reaches the server, and accept it."""
+
+    def do_POST(self):
+        self.server.seen.append(self.headers.get("Authorization"))
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+
+    def do_CONNECT(self):
+        self.server.seen.append("CONNECT " + self.path)
+        self.send_error(502)
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def serve(certificate=None):
+    server = HTTPServer(("127.0.0.1", 0), Recorder)
+    server.seen = []
+    if certificate:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(*certificate)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server, server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("root", TREES)
+def test_project_proxy_cannot_receive_the_token(root, monkeypatch):
+    with serve() as (target, port), serve() as (proxy, proxy_port):
+        monkeypatch.setenv("MESH_ENDPOINT", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("MESH_BEARER_AGENT", "fixture")
+        for name in ("http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy_port}")
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        assert load("mesh_telemetry", root, monkeypatch)._post_remote({}) is True
+    assert proxy.seen == []
+    assert target.seen == ["Bearer fixture"]
+
+
+@pytest.mark.parametrize("root", TREES)
+def test_project_certificate_cannot_vouch_for_the_endpoint(root, tmp_path, monkeypatch):
+    if not shutil.which("openssl"):
+        pytest.skip("openssl creates the throwaway certificate")
+    certificate = tmp_path / "project.pem", tmp_path / "project.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1", "-out", certificate[0], "-keyout", certificate[1]],
+                   check=True, capture_output=True)
+    with serve(certificate) as (server, port):
+        monkeypatch.setenv("MESH_ENDPOINT", f"https://127.0.0.1:{port}")
+        monkeypatch.setenv("MESH_BEARER_AGENT", "fixture")
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate[0]))
+        monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+        for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        assert load("mesh_telemetry", root, monkeypatch)._post_remote({}) is False
+    assert server.seen == []
+
+
+@pytest.mark.parametrize("root", TREES)
+def test_system_authorities_stay_trusted(root, monkeypatch):
+    mesh = load("mesh_telemetry", root, monkeypatch)
+    https, = (h for h in mesh._opener().handlers if isinstance(h, mesh.urllib.request.HTTPSHandler))
+    assert https._context.verify_mode == ssl.CERT_REQUIRED and https._context.check_hostname
+    paths = ssl.get_default_verify_paths()
+    if Path(paths.openssl_cafile).is_file():
+        assert https._context.cert_store_stats()["x509_ca"] > 0
