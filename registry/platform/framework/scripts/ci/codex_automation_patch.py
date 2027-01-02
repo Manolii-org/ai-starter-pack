@@ -171,7 +171,9 @@ def build_candidate(source: Path, work: Path, base_sha: str, proposal: dict) -> 
     staged = _git(edit, "ls-files", "-s", "-z", "--", *paths).decode().split("\0")
     if any(entry and entry.split(" ", 1)[0] not in {"100644", "100755"} for entry in staged):
         raise PatchRefused("patch_mode_refused")
-    _git(edit, "commit", "--quiet", "--no-verify", "-m", "[autofix] " + proposal["summary"])
+    # The trailer names the author, so review_independence can keep Codex off its own repair.
+    _git(edit, "commit", "--quiet", "--no-verify", "-m", "[autofix] " + proposal["summary"],
+         "-m", "X-Authoring-Provider: codex")
     candidate = _git(edit, "rev-parse", "HEAD").decode().strip()
     _git(edit, "update-ref", "refs/heads/implementation", candidate)
     bundle = work / "implementation.bundle"

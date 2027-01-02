@@ -415,6 +415,14 @@ def _write_skip_marker(skill_name: str, output_dir: pathlib.Path, reason: str) -
     )
 
 
+def _held_security_role(skill_name: str) -> bool:
+    """True unless the controller admitted this security role for this change."""
+    try:
+        return skill_name not in _policy_module.subscription_security_roles()
+    except ValueError:
+        return True
+
+
 def _invoke_skill(skill_name: str, diff: str, output_dir: pathlib.Path) -> tuple[str, Optional[str]]:
     """
     Invoke a single specialist skill.
@@ -459,15 +467,19 @@ def _invoke_skill(skill_name: str, diff: str, output_dir: pathlib.Path) -> tuple
         writer = _write_skip_marker if (security_role or first_party) else _write_skipped_marker
         writer(skill_name, output_dir, "subscription_guest_unavailable")
         return skill_name, "required subscription guest unavailable"
-    if subscription_required and security_role:
-        # Governed mode clears first_party, but the fixed subscription route
-        # cannot satisfy a required security/independent-family contract.
+    subscription_security = subscription_required and security_role
+    if subscription_security and _held_security_role(skill_name):
+        # Governed mode clears first_party, but a required security role runs
+        # here only when the owner chose this route and the controller found
+        # that this provider wrote no part of the change.
         _write_skip_marker(skill_name, output_dir, "subscription_explicit_provider_policy_held")
         return skill_name, "required security role held on subscription transport"
     if subscription_required and skill_name not in _policy_module.selected_review_roles():
         writer = _write_skip_marker if (security_role or first_party) else _write_skipped_marker
         writer(skill_name, output_dir, "subscription_role_not_selected")
         return skill_name, "required subscription role not selected"
+    # A security role that starts and fails is missing required coverage.
+    write_incomplete = _write_skip_marker if first_party or subscription_security else _write_skipped_marker
 
     estate_requested = (first_party and not os.environ.get("CLIENT_AI_POLICY")
                         and os.environ.get("SECURITY_REVIEW_MODE", "direct") != "direct")
@@ -576,29 +588,20 @@ def _invoke_skill(skill_name: str, diff: str, output_dir: pathlib.Path) -> tuple
         # payload still owes the judge a skip marker — returning silently would
         # let the batch look cleanly reviewed while the direct check never ran.
         if not isinstance(data, dict):
-            if first_party:
-                _write_skip_marker(skill_name, output_dir, "api_error")
-            else:
-                _write_skipped_marker(skill_name, output_dir, "api_error")
+            write_incomplete(skill_name, output_dir, "api_error")
             return skill_name, f"Response is not a JSON object: {type(data)}"
         if data.get("source") != skill_name or "findings" not in data:
-            if first_party:
-                _write_skip_marker(skill_name, output_dir, "api_error")
-            else:
-                _write_skipped_marker(skill_name, output_dir, "api_error")
+            write_incomplete(skill_name, output_dir, "api_error")
             return skill_name, "Response missing 'source' or 'findings' fields"
         if not isinstance(data["findings"], list) or not all(
             isinstance(f, dict) for f in data["findings"]
         ):
-            if first_party:
-                _write_skip_marker(skill_name, output_dir, "api_error")
-            else:
-                _write_skipped_marker(skill_name, output_dir, "api_error")
+            write_incomplete(skill_name, output_dir, "api_error")
             return skill_name, f"'findings' is not a list of objects: {type(data['findings'])}"
 
         if subscription_required:
-            # The fixed subscription route is never first-party provenance;
-            # security roles were held before transport.
+            # The fixed subscription route is never first-party provenance,
+            # also for a security role the owner moved here.
             data["first_party"] = False
         elif mode != "estate-ci-v1" or not estate_requested:
             data["first_party"] = not proxied_preview
@@ -621,19 +624,13 @@ def _invoke_skill(skill_name: str, diff: str, output_dir: pathlib.Path) -> tuple
         if estate_requested:
             _write_skip_marker(skill_name, output_dir, "protected_review_incomplete")
             return skill_name, f"protected review incomplete ({type(exc).__name__})"
-        if first_party:
-            _write_skip_marker(skill_name, output_dir, "api_error")
-        else:
-            _write_skipped_marker(skill_name, output_dir, "api_error")
+        write_incomplete(skill_name, output_dir, "api_error")
         return skill_name, f"Failed to parse response as JSON: {exc}"
     except Exception as exc:
         if estate_requested:
             _write_skip_marker(skill_name, output_dir, "protected_review_incomplete")
             return skill_name, f"protected review incomplete ({type(exc).__name__})"
-        if first_party:
-            _write_skip_marker(skill_name, output_dir, "api_error")
-        else:
-            _write_skipped_marker(skill_name, output_dir, "api_error")
+        write_incomplete(skill_name, output_dir, "api_error")
         return skill_name, f"API call failed: {exc}"
 
 
