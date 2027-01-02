@@ -127,6 +127,8 @@ def _parse(text, source):
         or not isinstance(data.get("findings"), list)
     ):
         raise ValueError("invalid security reviewer result")
+    if "skipped" in data:
+        raise ValueError("security reviewer incomplete")
     for f in data["findings"]:
         if (
             not isinstance(f, dict)
@@ -272,6 +274,7 @@ def validate(evidence, source, head, diff_hash):
         or evidence.get("source") != source
         or evidence.get("head_sha") != head
         or evidence.get("diff_sha256") != diff_hash
+        or "skipped" in evidence
     ):
         raise ValueError("invalid or stale protected review evidence")
     legs = evidence.get("legs", [])
@@ -282,6 +285,8 @@ def validate(evidence, source, head, diff_hash):
         or len({leg.get("input_sha256") for leg in legs}) != 1
     ):
         raise ValueError("independent complete security coverage missing")
+    if any("skipped" in leg for leg in legs):
+        raise ValueError("security coverage incomplete")
     for leg in legs:
         if (
             not re.fullmatch(r"[0-9a-f]{64}", leg.get("input_sha256", ""))

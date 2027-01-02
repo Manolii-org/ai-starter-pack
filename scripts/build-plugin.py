@@ -392,6 +392,19 @@ def assemble_delivery_component(rendered: Path, out: Path) -> dict:
     return {"delivery_component": len(delivery_component.FILES)}
 
 
+def assemble_component_impact_action(rendered: Path, out: Path) -> dict:
+    """Bundle the pinned report-only component-impact composite action."""
+    source = rendered / ".github/actions/component-impact"
+    if not source.is_dir():
+        sys.stderr.write("FAIL: component-impact action missing from render\n")
+        sys.exit(1)
+    destination = out / ".github/actions/component-impact"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, destination)
+    count = sum(1 for path in destination.rglob("*") if path.is_file())
+    return {"component_impact_action": count}
+
+
 def assemble_data(rendered: Path, out: Path) -> dict:
     """Bundle framework data (routing policy + secret-shape patterns) so a pure
     plugin install (no Copier render in the consumer) still has routing
@@ -740,6 +753,7 @@ def main() -> None:
             counts = assemble_plugin(rendered, out)
             counts.update(assemble_hooks_and_scripts(rendered, out))
             counts.update(assemble_delivery_component(rendered, out))
+            counts.update(assemble_component_impact_action(rendered, out))
             counts.update(assemble_data(rendered, out))
             counts.update(assemble_telemetry(out))
             verify(out, counts, rendered)

@@ -153,8 +153,18 @@ skips in 219.068 seconds wall time after an earlier 180-second attempt timed
 out. Existing apply/idempotence, execute-only and mode/provenance fixtures
 accounted for the slowest cases; no assertions or matrix rows were removed.
 The 600-second diagnostic ceiling was measurement only, not the automatic
-policy. Existing seven check definitions and budgets remain unchanged. These
-local measurements do not establish native CI timing or invoice savings.
+policy. These local measurements do not establish native CI timing or invoice
+savings.
+
+2026-12-25 scaling correction: the automatic budget remains 360 seconds. The
+suite had grown to 229 tests, and serial local validation measured 331.81 to
+373.37 seconds, leaving no reliable headroom and sometimes exceeding the
+ceiling under validation load. The declared release environment therefore uses
+pinned `pytest-xdist==3.8.0` and the same complete suite runs with `-n 4`; a
+pre-validation measurement completed all 229 tests, zero skips, in 105.44
+seconds. No test, assertion, matrix row, check definition or budget was
+removed. Parallel distribution is an execution mechanism only; it does not
+replace the native eval-gate run.
 
 ## Packaging and reader handoff
 

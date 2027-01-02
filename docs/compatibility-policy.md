@@ -45,6 +45,13 @@ connection on; any other value means off. See
 - **Major**: removed or renamed inputs, changed defaults, removed files,
   or a manifest major.
 
+Every immutable pack release publishes machine-readable metadata. For a
+release in major line `X`, `supported_reader_range` is `>=X.0.0 <(X+1).0.0`
+and `minimum_compatible_consumer.pack_release` is `vX.0.0`: those consumers
+can use the documented in-line upgrade path without crossing a breaking pack
+boundary. This is separate from the security-support window below and from
+manifest schema compatibility, which the metadata states independently.
+
 ## Deprecation
 
 1. Announce in `CHANGELOG.md` and the release notes, naming the replacement

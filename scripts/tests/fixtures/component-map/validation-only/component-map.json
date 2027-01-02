@@ -1,0 +1,47 @@
+{
+  "components": {
+    "mobile": {
+      "aliases": [],
+      "application": "mobile-client",
+      "checks": [
+        "npm --prefix mobile test"
+      ],
+      "consumes_contracts": [],
+      "depends_on": [],
+      "deployment_targets": [
+        {
+          "environment": "validation",
+          "kind": "mobile-validation",
+          "required_evidence": [
+            "validation-pass"
+          ],
+          "target": "device-validation",
+          "verification": [
+            "synthetic-device-suite"
+          ]
+        }
+      ],
+      "exports_contracts": [],
+      "inputs": [
+        "mobile/package.json"
+      ],
+      "invalidates": [],
+      "lane": "mobile-validation",
+      "lifecycle": "active",
+      "owner": "client-team",
+      "paths": [
+        "mobile/**"
+      ],
+      "source": {
+        "path": "mobile",
+        "repository": "example/validation-only"
+      },
+      "type": "mobile",
+      "working_directory": "."
+    }
+  },
+  "organisation": "example-org",
+  "repository": "example/validation-only",
+  "schema_version": 1,
+  "unknown_paths": "all"
+}

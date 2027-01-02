@@ -135,7 +135,8 @@ class ManifestTests(unittest.TestCase):
             for target in ["schemas", "plugin/manolii-framework/schemas", "registry/platform/framework/schemas"]:
                 (root / target).mkdir(parents=True)
                 for name in ["release-adoption.v1.schema.json", "release-manifest.v1.schema.json",
-                             "release-manifest.v2.schema.json", "release-source-policy.v1.schema.json"]:
+                             "release-manifest.v2.schema.json", "release-source-policy.v1.schema.json",
+                             "component-map.v1.schema.json"]:
                     (root / target / name).write_text("fixture")
             comparisons = [command for command in recipe["commands"]
                            if len(command) == 3 and command[1] == "-c"
