@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native guidance can be installed again from a registry that was unpacked, without its own git history, inside another repository. Since v2.14.0 a version range such as `^2.1` stopped there with "differs from the resolved commit object", because the parent repository's commit was read by mistake.
+
 - **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.
 
 - `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.

@@ -591,6 +591,20 @@ def test_range_ref_dirty_registry_policy_fails_closed(consumer):
     assert files(root) == before
 
 
+def test_range_ref_ignores_the_commit_of_an_enclosing_repository(consumer):
+    root, source = consumer
+    # An unpacked registry has no history of its own. Git run inside it answers for the parent.
+    (source.parent / "unrelated.txt").write_text("parent repository\n")
+    subprocess.run(["git", "init", "-q", str(source.parent)], check=True)
+    subprocess.run(["git", "-C", str(source.parent), "add", "unrelated.txt"], check=True)
+    subprocess.run(["git", "-C", str(source.parent), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "-qm", "Parent"], check=True)
+    result = run(consumer, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "resolved_commit" not in json.loads((root / native.LOCK).read_text())
+    assert run(consumer, "--check").returncode == 0
+
+
 def test_io_failure_rolls_back_local_files(consumer, monkeypatch):
     root, source = consumer
     local = b"# Existing product rules\n"

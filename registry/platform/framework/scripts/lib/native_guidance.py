@@ -260,6 +260,22 @@ def resolve(args, root: Path, resolver, manifest: dict, registry: Path, index: d
         return 1
 
 
+def _checkout_commit(resolver, registry):
+    """Return the registry's own HEAD commit, or None when it is not its own checkout.
+
+    Git run in a registry unpacked beneath another repository answers for that
+    repository. plan_requirement applies the same rule to pinned refs.
+    """
+    top = subprocess.run(["git", "-C", str(registry), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True, timeout=10)
+    if top.returncode:
+        return None
+    checkout = Path(top.stdout.strip()).resolve()
+    if registry.resolve() not in (checkout, checkout / "registry"):
+        return None
+    return resolver.git_rev(registry, "HEAD")
+
+
 def _resolve(args, root, resolver, manifest, registry, index):
     selected = manifest.get("surfaces", ["claude-code"])
     surfaces = [surface for surface in selected if surface in SURFACES]
@@ -284,8 +300,9 @@ def _resolve(args, root, resolver, manifest, registry, index):
     # Range refs (e.g. ^2.1) resolve no pin, so the lock previously recorded
     # only the resolved version — no exact commit the bytes came from. In a
     # registry git checkout, verify the policy blobs against HEAD and record
-    # that commit; a non-git registry keeps the legacy no-commit lock.
-    resolved_commit = pinned_commit or resolver.git_rev(registry, "HEAD")
+    # that commit; a registry that is not its own checkout keeps the legacy
+    # no-commit lock.
+    resolved_commit = pinned_commit or _checkout_commit(resolver, registry)
     flags = manifest.get("feature_flags", {})
     if not isinstance(flags, dict):
         raise ValueError("feature_flags must be a mapping")
