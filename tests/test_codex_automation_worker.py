@@ -217,6 +217,16 @@ def test_advisory_comment_is_marked_and_bounded():
     assert body.startswith(worker.MARKER) and body.count("\n- p.py:1 ") == 20 and "x" * 301 not in body
 
 
+@pytest.mark.parametrize("coverage,partial", [({"adjudicated": True}, False), ({"adjudicated": False}, True),
+                                              ({}, True), (None, True)])
+def test_partial_review_is_not_shown_as_the_whole_review(coverage, partial):
+    body = worker.comment_body(TARGET, {
+        "state": "completed", "reason": "adjudicated", "passes": {"judge": {"coverage": coverage}},
+        "publication": [{"action": "review", "event": "COMMENT",
+                         "surviving": [{"file": "p.py", "line": 1, "message": "m"}]}]})
+    assert ("**Partial review:**" in body) is partial and "\n- p.py:1 m" in body
+
+
 def test_workflow_is_default_off_trusted_checkout_and_secret_free():
     text = (ROOT / ".github/workflows/codex-automation-worker.yml").read_text()
     flow = yaml.safe_load(text)

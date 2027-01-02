@@ -63,13 +63,14 @@ def _request(base, key, path, payload=None):
     if raw is not None:
         # The optional estate producer uses the same exact-wire privacy screen
         # as ordinary reviewers; qualifying two lanes never waives disclosure.
+        # The payload object carries the diff's proof. Its JSON bytes cannot.
         helper = Path(__file__).with_name("agent_capabilities.py")
         spec = importlib.util.spec_from_file_location("_protected_wire_policy", helper)
         if spec is None or spec.loader is None:
             raise ValueError("review privacy runtime unavailable")
         policy = importlib.util.module_from_spec(spec)
         exec(compile(helper.read_bytes(), str(helper), "exec"), policy.__dict__)
-        policy.admit_review_wire(raw)
+        policy.admit_review_wire(raw, proved_value=payload)
     req = urllib.request.Request(
         base.rstrip("/") + path,
         data=raw,

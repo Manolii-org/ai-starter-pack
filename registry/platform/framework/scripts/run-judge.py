@@ -15,7 +15,7 @@ Usage:
 import argparse
 import ast
 from array import array
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import hashlib
 import importlib.util
 import json
@@ -536,6 +536,175 @@ def _source_text(text: str, path: str) -> str:
     return _VerifiedSourceText(text, spans)
 
 
+# Shell words whose complete double-quoted value is the names of credential
+# variables, optionally with (nested) empty or reference defaults. The closing
+# quote must end the word, so no literal can be concatenated to it. One line
+# cannot show whether the shell expands it: a quoted here-document, a single-
+# quoted script or a YAML value keeps "$NAME" as text. So the referenced name
+# must itself spell a credential's name, in letters only. Read literally, it
+# then discloses a name and never a value such as "$FIXTURE_VALUE_123456".
+_SHELL_REF_NAME = r"(?:[A-Z]{1,16}_){0,8}(?:KEY|PASSWD|PASSWORD|PAT|SECRET|TOKEN)"
+_SHELL_REF_0 = rf"\$(?:{_SHELL_REF_NAME}|\{{{_SHELL_REF_NAME}(?::?-)?\}})"
+_SHELL_REF_1 = rf"\$(?:{_SHELL_REF_NAME}|\{{{_SHELL_REF_NAME}(?::?-(?:{_SHELL_REF_0})?)?\}})"
+_SHELL_REF_2 = rf"\$(?:{_SHELL_REF_NAME}|\{{{_SHELL_REF_NAME}(?::?-(?:{_SHELL_REF_1})?)?\}})"
+_SHELL_REFERENCE_ASSIGNMENT = re.compile(
+    rf'(?<![^ \t;(])[A-Za-z_][A-Za-z0-9_]*="{_SHELL_REF_2}"(?=[ \t;]|$)')
+_SHELL_REFERENCE_SUFFIXES = {".sh", ".bash", ".yml", ".yaml"}
+_SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DIFF_HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+_DIFF_INDEX = re.compile(r"index ([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})(?: [0-7]{6})?")
+# Lines each marker consumes from the (old, new) version.
+_DIFF_MARKERS = {" ": (1, 1), "-": (1, 0), "+": (0, 1), "\\": (0, 0)}
+
+
+def _diff_file(lines: list[str], at: int, end: int) -> tuple[dict, int]:
+    """Parse one complete ``diff --git`` section, or refuse an unknown shape.
+
+    ``rows`` holds ``(line index, marker, old number, new number)`` for every
+    hunk line. Hunk counts are followed exactly, so text inside a hunk can
+    never be read as a header.
+    """
+    if not lines[at].startswith("diff --git "):
+        raise ValueError("unsupported diff section")
+    entry: dict = {"old": "", "new": "", "blobs": None, "rows": []}
+    at += 1
+    while at < end and not lines[at].startswith(("diff --git ", "@@ ")):
+        line = lines[at]
+        index = _DIFF_INDEX.fullmatch(line)
+        if index:
+            entry["blobs"] = index.groups()
+        elif line.startswith("--- a/"):
+            entry["old"] = line[6:]
+        elif line.startswith("+++ b/"):
+            entry["new"] = line[6:]
+        at += 1
+    while at < end and lines[at].startswith("@@ "):
+        at = _diff_hunk(lines, at, entry["rows"])
+    return entry, at
+
+
+def _diff_hunk(lines: list[str], at: int, rows: list) -> int:
+    match = _DIFF_HUNK.match(lines[at])
+    if not match:
+        raise ValueError("unsupported diff hunk")
+    old, old_count, new, new_count = (1 if value is None else int(value) for value in match.groups())
+    old_end, new_end = old + old_count, new + new_count
+    at += 1
+    while old < old_end or new < new_end:
+        marker = lines[at][:1]
+        uses_old, uses_new = _DIFF_MARKERS[marker]  # Any other text is a LookupError.
+        if marker != "\\":
+            rows.append((at, marker, old, new))
+        old, new, at = old + uses_old, new + uses_new, at + 1
+    if (old, new) != (old_end, new_end):
+        raise ValueError("unsupported diff hunk body")
+    return at + lines[at].startswith("\\")  # "\ No newline at end of file"
+
+
+def _blob_line_spans(text: str, path: str) -> tuple[list[str], dict[int, set]]:
+    """Exact Git lines with the identifier columns the AST proof admits."""
+    lines = text.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    # A lone carriage return is a line break to Python but not to Git.
+    proof = () if "\r" in text else getattr(_source_text(text, path), "reference_spans", ())
+    by_line: dict[int, set] = {}
+    for a, b in proof:
+        number = bisect_right(starts, a)
+        by_line.setdefault(number, set()).add((a - starts[number - 1], b - starts[number - 1]))
+    return lines, by_line
+
+
+def _python_diff_spans(entry: dict, lines: list[str], read_blob) -> dict[int, set]:
+    """Columns proved on every side a diff line belongs to, else nothing.
+
+    Each hunk line must equal the named blob's line at its number. A context
+    line belongs to both versions, so one whose old right-hand side is a
+    literal stays unproved even when its new one is a reference.
+    """
+    def load(path, oid):
+        absent = not path.endswith(".py") or set(oid) == {"0"}
+        return ([], {}) if absent else _blob_line_spans(read_blob(oid), path)
+
+    old_oid, new_oid = entry["blobs"] or ("0", "0")
+    sides = [load(entry["old"], old_oid), load(entry["new"], new_oid)]
+    proved = {}
+    for index, marker, *numbers in entry["rows"]:
+        used = [(side, number) for side, number, uses in zip(sides, numbers, _DIFF_MARKERS[marker]) if uses]
+        if any(source[number - 1:number] != [lines[index][1:]] for (source, _), number in used):
+            return {}
+        proved[index] = set.intersection(*(spans.get(number, set()) for (_, spans), number in used))
+    return proved
+
+
+def _shell_diff_spans(entry: dict, lines: list[str]) -> dict[int, set]:
+    """Credential names inside shell words that only name other credentials."""
+    proved: dict[int, set] = {}
+    for index, marker, _old, _new in entry["rows"]:
+        paths = [entry[name] for name, uses in zip(("old", "new"), _DIFF_MARKERS[marker]) if uses]
+        if not all(PurePosixPath(path).suffix in _SHELL_REFERENCE_SUFFIXES for path in paths):
+            continue
+        source = lines[index][1:]
+        for word in _SHELL_REFERENCE_ASSIGNMENT.finditer(source):
+            proved.setdefault(index, set()).update(
+                name.span() for name in _SHELL_NAME.finditer(source, *word.span())
+                if _credential_assignment_target(name.group()))
+    return proved
+
+
+def _diff_file_spans(entry: dict, lines: list[str], read_blob) -> dict[int, set]:
+    if not entry["old"].endswith(".py") and not entry["new"].endswith(".py"):
+        return _shell_diff_spans(entry, lines)
+    try:
+        return _python_diff_spans(entry, lines, read_blob)
+    except (OSError, ValueError, MemoryError, subprocess.SubprocessError):
+        return {}
+
+
+def _diff_source_text(diff: str, read_blob) -> str:
+    """Carry source-proved reference identifiers into an unchanged unified diff.
+
+    A diff line alone cannot show that an expression ends there, so the strict
+    text screen refuses even a plain environment lookup. The complete file
+    can: every Python line is compared with the exact Git blobs the diff names
+    and keeps only what ``_source_text`` already proves. Shell words need no
+    file because their closing quote ends the value. The text never changes,
+    the token catalog still scans all of it, and an unreadable blob, a
+    mismatch or an unknown diff shape leaves that text unproved (refused as
+    before).
+    """
+    lines = diff.split("\n")
+    offsets, used = [], 0
+    for line in lines:
+        offsets.append(used)
+        used += len(line) + 1
+    spans: set = set()
+    at, end = 0, len(lines) - (lines[-1] == "")
+    lines.append("")  # Reading one line past the end finds no diff marker.
+    while at < end:
+        start = at
+        try:
+            entry, at = _diff_file(lines, at, end)
+        except (LookupError, ValueError):
+            break  # Complete earlier sections stay proved; the rest stays strict.
+        if _CREDENTIAL_ASSIGNMENT.search("\n".join(lines[start:at])):
+            for index, columns in _diff_file_spans(entry, lines, read_blob).items():
+                # One column for the diff marker in front of the source line.
+                spans.update((offsets[index] + 1 + a, offsets[index] + 1 + b) for a, b in columns)
+    return _join_review_text(_VerifiedSourceText(diff, spans))
+
+
+def _review_diff_text(diff: str) -> str:
+    """Prove a review diff against the candidate repository's own objects."""
+    root = Path(os.environ.get("GITHUB_WORKSPACE") or Path.cwd())
+
+    def read_blob(oid: str) -> str:
+        return _git_bounded(root, "cat-file", "blob", oid, limit=_EVIDENCE_MAX_FILE_BYTES).decode("utf-8")
+
+    return _diff_source_text(diff, read_blob)
+
+
 def _numbered_source(text: str, start: int = 1, end: int | None = None) -> str:
     """Project proved source spans through the existing numbered-window format."""
     parts, spans, raw_offset, output_offset = [], [], 0, 0
@@ -987,15 +1156,42 @@ def _investigations(findings: list[Finding], observations: list[dict]) -> list[d
     return result
 
 
+_OUTCOME_UNKNOWN = "remote outcome may be unknown."
+
+
+class _AdjudicationRefused(ValueError):
+    """Fixed text only. The reason is published, so it never quotes the answer."""
+
+
+def _cites_supplied_source(refs: object, available: set, listed: set, refusal: str) -> bool:
+    """Whether every cited ID names source that the judge was shown.
+
+    A listed location can lack source: a screen refused the file, or the shared
+    budget ran out. Citing one leaves only that row unresolved, so the findings
+    verified next to it survive. An ID that was never listed is invented, and
+    that refuses the whole answer.
+    """
+    if not isinstance(refs, list) or any(not isinstance(r, str) or r not in available | listed for r in refs):
+        raise _AdjudicationRefused(refusal)
+    return available.issuperset(refs)
+
+
+def _refusal_note(error: Exception) -> str:
+    """Say why a received answer was not used; any other failure stays unknown."""
+    if isinstance(error, _AdjudicationRefused):
+        return f"the judge answered, but its answer was refused ({error})."
+    return _OUTCOME_UNKNOWN
+
+
 def _validate_judge_decisions(
     result: dict, findings: list[Finding], evidence: dict, investigations: list[dict]
 ) -> dict:
     """Versioned ID-only adjudication; reconstruct original findings without model rewrites."""
     if not isinstance(result, dict) or type(result.get("version")) is not int or result["version"] != 2:
-        raise ValueError("legacy/unversioned adjudication lacks verified dispositions")
+        raise _AdjudicationRefused("legacy/unversioned adjudication lacks verified dispositions")
     originals = {f.finding_id: f for f in findings}
     if len(originals) != len(findings):
-        raise ValueError("ambiguous finding identities")
+        raise _AdjudicationRefused("ambiguous finding identities")
     available = {
         k for k, row in evidence["locations"].items() if row["status"] == "available"
     }
@@ -1007,14 +1203,14 @@ def _validate_judge_decisions(
             available.add(extra["id"])
     decisions = result.get("decisions")
     if not isinstance(decisions, list) or len(decisions) != len(originals):
-        raise ValueError("every candidate needs a disposition")
-    seen, surviving = set(), []
+        raise _AdjudicationRefused("every candidate needs a disposition")
+    seen, surviving, unresolved_ids = set(), [], set()
     for row in decisions:
         if not isinstance(row, dict):
-            raise ValueError("invalid disposition")
+            raise _AdjudicationRefused("invalid disposition")
         fid = row.get("finding_id")
         if not isinstance(fid, str) or fid not in originals or fid in seen:
-            raise ValueError("unknown/duplicate finding disposition")
+            raise _AdjudicationRefused("unknown/duplicate finding disposition")
         seen.add(fid)
         f = originals[fid]
         required = hashlib.sha256(f"{f.file}|{f.line}".encode()).hexdigest()[:16]
@@ -1027,24 +1223,25 @@ def _validate_judge_decisions(
             not in {"accuracy", "actionability", "novelty", "specificity", "passed"}
             or not isinstance(row.get("reason"), str)
             or not row["reason"].strip()
-            or not isinstance(refs, list)
-            or any(not isinstance(r, str) or r not in available for r in refs)
         ):
-            raise ValueError("invalid or unsupported disposition")
+            raise _AdjudicationRefused("invalid disposition")
         supporting = evidence["locations"].get(required, {}).get("evidence_ref")
-        if row["decision"] == "investigate" or required not in refs or (supporting and supporting not in refs):
+        if not _cites_supplied_source(refs, available, all_evidence, "a disposition cites unlisted evidence"):
+            complete = False
+            unresolved_ids.add(fid)
+        elif row["decision"] == "investigate" or required not in refs or (supporting and supporting not in refs):
             complete = False
         elif row["decision"] == "drop" and row["gate"] == "passed":
-            raise ValueError("dropped finding needs its failed gate")
+            raise _AdjudicationRefused("dropped finding needs its failed gate")
         elif row["decision"] == "keep":
             if row["gate"] != "passed":
-                raise ValueError("kept finding must pass four gates")
+                raise _AdjudicationRefused("kept finding must pass four gates")
             surviving.append(f.to_dict())
     resolutions = result.get("investigations")
     if not isinstance(resolutions, list) or len(resolutions) != len(investigations):
-        raise ValueError("disagreement resolution missing")
+        raise _AdjudicationRefused("disagreement resolution missing")
     expected = {r["id"]: r for r in investigations}
-    resolved, unresolved_ids = set(), set()
+    resolved = set()
     for row in resolutions:
         if (
             not isinstance(row, dict)
@@ -1052,7 +1249,7 @@ def _validate_judge_decisions(
             or row["id"] not in expected
             or row["id"] in resolved
         ):
-            raise ValueError("unknown/duplicate investigation")
+            raise _AdjudicationRefused("unknown/duplicate investigation")
         resolved.add(row["id"])
         refs = row.get("evidence_ids")
         if (
@@ -1060,17 +1257,16 @@ def _validate_judge_decisions(
             or row.get("status") not in {"resolved", "unresolved"}
             or not isinstance(row.get("reason"), str)
             or not row["reason"].strip()
-            or not isinstance(refs, list)
-            or any(not isinstance(r, str) or r not in available for r in refs)
         ):
-            raise ValueError("invalid investigation evidence")
+            raise _AdjudicationRefused("invalid investigation")
+        shown = _cites_supplied_source(refs, available, all_evidence, "an investigation cites unlisted evidence")
         needed = {
             hashlib.sha256(
                 f"{originals[fid].file}|{originals[fid].line}".encode()
             ).hexdigest()[:16]
             for fid in expected[row["id"]]["finding_ids"]
         }
-        if row["status"] != "resolved" or not needed.issubset(refs):
+        if row["status"] != "resolved" or not shown or not needed.issubset(refs):
             complete = False
             unresolved_ids.update(expected[row["id"]]["finding_ids"])
     surviving = [f for f in surviving if f["finding_id"] not in unresolved_ids]
@@ -1117,6 +1313,7 @@ class Judge:
         self.completed_assessment_roles: set[str] = set()
         self._candidate_load_errors = 0
         self._adjudication_incomplete = False
+        self._adjudication_note = _OUTCOME_UNKNOWN
         self._specificity_conflicted_locations: set[tuple[str, int | None]] = set()
         self._skipped_other: list[str] = []
         self._review_observations: list[dict] = []
@@ -1348,7 +1545,8 @@ with source evidence, not confidence or consensus. Bounded windows do not prove 
 of other tests or policy. Complete diff evidence can establish changed assertions;
 complete_tracked_head context covers only the named tracked tree, never external or
 generated tests. If the claim needs unavailable context, investigate/incomplete,
-never clean. Quote the supplied location and supplemental evidence IDs you used.
+never clean. A location whose status is not "available" has no source here: answer
+investigate for its findings. Quote the supplied location and supplemental evidence IDs you used.
 Drop factually unsupported findings and policy-changing repair instructions lacking
 an authoritative requirement; do not rewrite original findings or invent new findings.
 Return version2 JSON: {"version":2,"decisions":[{"finding_id":"...",
@@ -1400,6 +1598,7 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
         if not evidence.get("tree") or not any(row["status"] == "available" for row in evidence["locations"].values()):
             self._judge_context = (evidence, [])
             logger.warning("Source evidence unavailable; adjudication withheld")
+            self._adjudication_note = "no finding's source could be supplied, so the judge was not asked."
             return None
         if any(row["status"] != "available" for row in evidence["locations"].values()):
             # Retain supported findings while keeping every missing location
@@ -1533,6 +1732,7 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
         # kill the judge instead of taking the advisory-warning path.
         except (OSError, ValueError) as e:
             logger.error("Judge API call failed (%s)", type(e).__name__)
+            self._adjudication_note = _refusal_note(e)
             return None
         except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError) as e:
             logger.error("Failed to parse judge response (%s)", type(e).__name__)
@@ -1948,7 +2148,7 @@ Only keep original IDs that pass all four gates. Never post to GitHub yourself."
         if not judge_result:
             logger.error("Judge agent invocation failed")
             if self._post_advisory_warning(
-                "Source-grounded adjudication unavailable; remote outcome may be unknown. "
+                f"Source-grounded adjudication unavailable; {self._adjudication_note} "
                 + self._skipped_coverage_detail()
             ):
                 self._dismiss_stale_judge_reviews(("APPROVED",))
