@@ -1275,9 +1275,25 @@ def test_blank_code_owner_does_not_invent_review_assignment(tmp_path):
     dst = tmp_path / "ownerless"
     dst.mkdir()
     render(dst, org_name="Manolii-org")
-    codeowners = (dst / ".github/CODEOWNERS").read_text()
-    assert "* @" not in codeowners
-    assert "No default reviewer is invented" in codeowners
+    assert not (dst / ".github/CODEOWNERS").exists()
+
+
+@pytest.mark.parametrize("owned_path", [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"])
+def test_update_keeps_consumer_codeowners_authoritative(tmp_path, owned_path):
+    """GitHub reads .github/, then root, then docs/: an update must not add a file that wins."""
+    dst = tmp_path / "owned"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org")
+    owned = dst / owned_path
+    owned.parent.mkdir(parents=True, exist_ok=True)
+    owned.write_text("* @local/reviewers\n")
+    subprocess.run([
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", "--overwrite",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org", str(ROOT), str(dst),
+    ], check=True)
+    present = [p for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS") if (dst / p).exists()]
+    assert present == [owned_path]
+    assert owned.read_text() == "* @local/reviewers\n"
 
 
 @pytest.mark.parametrize("owner", ["@valid\n*", "@", "@org/", "@/team", "@org/team/extra"])
