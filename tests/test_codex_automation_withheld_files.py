@@ -178,6 +178,16 @@ def test_the_comment_still_reports_findings_from_the_reviewed_files(event, verdi
     assert "review_exclude_paths" in body and "credential screen" in body
 
 
+def test_a_partly_judged_review_with_refused_files_says_both():
+    finding = {"file": "src/app.py", "line": 2, "message": "wrong result"}
+    item = {"action": "review", "event": "REQUEST_CHANGES", "surviving": [finding]}
+    result = completed(["tests/a.ts"], [item])
+    result["passes"]["judge"]["coverage"]["adjudicated"] = False
+    body = worker.comment_body(TARGET, result)
+    assert "1 changed file(s)" in body
+    assert body.index("REQUEST_CHANGES (1 finding(s))") < body.index("**Partial review:**") < body.index("wrong result")
+
+
 def test_a_full_review_keeps_its_verdict():
     clean = worker.comment_body(TARGET, completed([], [{"action": "no_findings"}]))
     approved = worker.comment_body(TARGET, completed([], [{"action": "review", "event": "APPROVE", "surviving": []}]))
