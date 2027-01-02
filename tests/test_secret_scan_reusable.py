@@ -90,3 +90,28 @@ def test_the_packs_own_scan_verifies_its_download():
     text = (WORKFLOW.parent / "secret-scan.yml").read_text(encoding="utf-8")
     install = text.split("Install gitleaks (OSS binary)", 1)[1].split("Run gitleaks", 1)[0]
     assert install.index("curl") < install.index("sha256sum -c -") < install.index("tar -xzf")
+
+
+@pytest.mark.parametrize("hidden_by", ["attribute", "nul"])
+def test_files_git_treats_as_binary_reach_the_scanner(tmp_path, hidden_by):
+    """gitleaks reads `git log -p`. Run the real step and check that output."""
+    steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["gitleaks"]["steps"]
+    names = [s.get("name") for s in steps]
+    step = steps[names.index("Show every file to gitleaks")]
+    assert step["if"] == "${{ inputs.engine == 'gitleaks' }}"
+    for scan in ("Run Gitleaks (licensed action)", "Run Gitleaks (OSS binary)"):
+        assert names.index("Show every file to gitleaks") < names.index(scan)
+
+    def git(*args):
+        command = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args]
+        return subprocess.run(command, cwd=tmp_path, check=True, capture_output=True).stdout
+
+    git("init", "-q")
+    (tmp_path / "planted.cfg").write_bytes((b"\0" if hidden_by == "nul" else b"") + b"harmless-marker\n")
+    if hidden_by == "attribute":
+        (tmp_path / ".gitattributes").write_text("planted.cfg binary\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "planted")
+    assert b"harmless-marker" not in git("log", "-p", "-U0", "--full-history", "--all")
+    subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path, check=True, timeout=30)
+    assert b"harmless-marker" in git("log", "-p", "-U0", "--full-history", "--all")

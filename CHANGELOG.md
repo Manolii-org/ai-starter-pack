@@ -8,6 +8,8 @@
 
 - `secret-scan-reusable.yml` checks the gitleaks download against a fixed checksum before it runs it, as it already did for TruffleHog and OSV-Scanner. Nothing to do if you use the default version. If you set `gitleaks_version`, also set the new `gitleaks_sha256` input. Without it the scan still runs and warns.
 
+- `secret-scan-reusable.yml` now scans files that git treats as binary when it uses gitleaks. Nothing to do, but a push scan covers the full history, so it may report an old secret it did not show before.
+
 - **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.
 
 - Muse withholds reviews on incomplete or duplicate commit lists and rechecks authorship on the existing final PR read.
