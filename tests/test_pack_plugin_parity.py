@@ -51,6 +51,7 @@ regressions on the `scripts/run-judge.py` they actually run).
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,3 +169,15 @@ def test_reviewed_merge_upgrade_reaches_both_marketplace_names() -> None:
     assert len(versions) == 1
     # v2.13.0 was released from code that advertises 2.1.0, so its number is taken.
     assert tuple(map(int, versions.pop().split("."))) > (2, 13, 0)
+
+
+def test_new_projects_ask_for_the_framework_version_the_registry_ships() -> None:
+    """A stale version here makes the first resolve fail closed in every new project."""
+    shipped = json.loads(
+        (ROOT / "registry/platform/framework/.claude-plugin/plugin.json").read_text()
+    )["version"]
+    for source in ("ai-manifest.yaml.jinja", "ai-manifest.yaml", "docs/registry.md"):
+        asked = re.findall(
+            r'^\s*- plugin: platform/framework\n\s*ref: "([^"]+)"', (ROOT / source).read_text(), re.M
+        )
+        assert asked == [shipped], source

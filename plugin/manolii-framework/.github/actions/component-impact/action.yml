@@ -19,6 +19,9 @@ inputs:
   component_map_script:
     description: Repository-relative trusted component-map runtime path.
     required: true
+  base_map_json:
+    description: Optional component map from the trusted base, to label both sides of a moved file. Skipped when absent.
+    default: ''
 runs:
   using: composite
   steps:
@@ -31,17 +34,23 @@ runs:
         CHANGED_FILES_JSON: ${{ inputs.changed_files_json }}
         OUTPUT_JSON: ${{ inputs.output_json }}
         OUTPUT_MARKDOWN: ${{ inputs.output_markdown }}
+        BASE_MAP_JSON: ${{ inputs.base_map_json }}
       run: |
         if [ ! -f "$COMPONENT_MAP_SCRIPT" ]; then
           echo "::error::Pinned component-map runtime is unavailable at ${COMPONENT_MAP_SCRIPT}."
           exit 1
         fi
         rm -f -- "$OUTPUT_JSON" "$OUTPUT_MARKDOWN"
+        base_map=()
+        if [ -n "${BASE_MAP_JSON:-}" ] && [ -s "$BASE_MAP_JSON" ]; then
+          base_map=(--base-map "$BASE_MAP_JSON")
+        fi
         set +e
         python3 "$COMPONENT_MAP_SCRIPT" impact \
           --root . --map "$COMPONENT_MAP_PATH" \
           --changed-files-json "$CHANGED_FILES_JSON" \
           --generated-path "$CONFIG_PATH" \
+          ${base_map[@]+"${base_map[@]}"} \
           --output "$OUTPUT_JSON" \
           --summary "$OUTPUT_MARKDOWN"
         status=$?

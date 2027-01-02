@@ -111,6 +111,9 @@ python3 scripts/ci/component_map.py compile --output config/integration-admissio
 python3 scripts/ci/component_map.py validate --check-generated
 ```
 
+Start with `report_only: true` in the caller workflow. It runs no command, and existing checks
+stay required.
+
 Edit the generated starter map to match real owners, dependencies, contracts, checks,
 targets and recovery references before committing. See
 [contracts/component-map.md](contracts/component-map.md).
@@ -170,7 +173,9 @@ git revert <upgrade commit>
 
 Then re-run the resolver with `../pack-src` at the previous release. For
 workflow callers, restore the previous SHA and `# vX.Y.Z` comment. Never point
-a caller at a mutable ref (`@main`, `@v1`) to roll back.
+a caller at a mutable ref (`@main`, `@v1`) to roll back. If the previous release
+does not have an input your caller passes, such as `report_only`, remove that
+caller job instead. Deleting only that input would start running commands.
 
 ## Verify
 
