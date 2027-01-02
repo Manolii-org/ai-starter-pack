@@ -166,4 +166,5 @@ def test_reviewed_merge_upgrade_reaches_both_marketplace_names() -> None:
         watch = (source / "commands/watch-pr.md").read_text(encoding="utf-8")
         assert "GitHub-confirmed merge or closure" in watch
     assert len(versions) == 1
-    assert tuple(map(int, versions.pop().split("."))) > (2, 1, 0)
+    # v2.13.0 was released from code that advertises 2.1.0, so its number is taken.
+    assert tuple(map(int, versions.pop().split("."))) > (2, 13, 0)
