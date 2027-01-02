@@ -136,6 +136,22 @@ def test_an_unmapped_file_blocks_beside_a_global_change_unless_the_change_maps_i
     assert module.select_surfaces({**value, "unknown_paths": "all"}, ["lock", "web/new.ts"]).unknown == ()
 
 
+def test_checks_a_change_adds_or_rewrites_are_reported_as_not_run(tmp_path: Path) -> None:
+    write_repo(tmp_path)
+    trusted = config()
+    name = min(trusted["surfaces"])
+    assert plan_for(tmp_path, trusted, [], candidate_config=config())["full_validation_required"] is False
+
+    rewritten = config()
+    rewritten["surfaces"][name]["commands"] = ["true"]
+    plan = plan_for(tmp_path, trusted, [], candidate_config=rewritten)
+    assert (plan["untested_surfaces"], plan["full_validation_required"], plan["blocked"]) == ([name], True, False)
+
+    larger = config()
+    larger["surfaces"]["pear"] = dict(larger["surfaces"][name])
+    assert plan_for(tmp_path, trusted, [], candidate_config=larger)["untested_surfaces"] == ["pear"]
+
+
 def test_unknown_path_can_conservatively_select_all() -> None:
     value = config()
     value["unknown_paths"] = "all"
@@ -226,11 +242,11 @@ def test_evidence_with_a_missing_field_is_never_reused(field: str) -> None:
     ("changes", "reason"),
     [
         ({"reused_from": "101/1"}, "unknown fields"),
-        ({"run_attempt": 0}, "malformed fields"),
-        ({"run_attempt": True}, "malformed fields"),
-        ({"run_attempt": "1"}, "malformed fields"),
-        ({"run_id": "latest"}, "malformed fields"),
-        ({"issued_at": 1}, "malformed fields"),
+        ({"run_attempt": 0}, "malformed fields: ['run_attempt']"),
+        ({"run_attempt": True}, "malformed fields: ['run_attempt']"),
+        ({"run_attempt": "1"}, "malformed fields: ['run_attempt']"),
+        ({"run_id": "latest"}, "malformed fields: ['run_id']"),
+        ({"issued_at": 1}, "malformed fields: ['issued_at']"),
         ({"schema_version": 3}, "schema version mismatch"),
         ({"schema_version": "2"}, "schema version mismatch"),
         ({"schema_version": None}, "schema version mismatch"),

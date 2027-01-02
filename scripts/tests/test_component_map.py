@@ -202,8 +202,9 @@ def test_one_app_change_does_not_nominate_its_siblings(tmp_path):
     value = load_fixture(copy_fixture(tmp_path, "shared-library"))
     report = component_map.build_impact(value, ["apps/apple/edit.py"])
     assert report["selection"] == {"test": ["apple"], "build": ["trellis"], "candidates": ["apple"]}
-    assert report["affected_components"] == ["trellis", "apple"]
-    assert report["unaffected_components"] == ["cherry", "plum", "quince"]
+    assert report["affected_components"] == ["apple"]
+    assert report["unaffected_components"] == ["cherry", "plum", "quince", "trellis"]
+    assert "## Built first, not affected\n\n- `trellis`" in component_map.explain_report(report)
     assert report["components"]["trellis"]["reasons"] == ["build_prerequisite_of:apple"]
     assert [(item["component"], item["purpose"]) for item in report["validation_plan"]] == [
         ("trellis", "build_prerequisite"), ("apple", "validate"),
@@ -355,13 +356,14 @@ def test_earlier_reports_stay_readable_as_history(tmp_path):
         "validation_plan": [{
             "component": "apple", "lane": "python", "working_directory": ".", "commands": ["python3 -m pytest"],
         }],
-        "release_candidates": [], "agent_context": "Run only the validation plan commands.",
+        "release_candidates": [], "agent_context": "Run only the validation plan commands.",  # Real schema 1 text.
     }
     path = tmp_path / "legacy.json"
     path.write_text(json.dumps(legacy))
     output = tmp_path / "legacy.md"
     assert component_map.main(["explain", "--report", str(path), "--output", str(output)]) == 0
     assert "Report schema 1 is history." in output.read_text()
+    assert "Run only" not in output.read_text()
     for broken in ({**legacy, "schema_version": 3}, {**legacy, "schema_version": None}, {"schema_version": 2}):
         with pytest.raises(component_map.ComponentMapError, match="run full validation"):
             component_map.explain_report(broken)
@@ -376,6 +378,18 @@ def test_replay_needs_the_base_map_the_report_used(tmp_path, capsys):
     ]) == 0
     assert component_map.main(["replay", *arguments, "--report", "impact.json", "--base-map", "base.json"]) == 0
     assert json.loads(capsys.readouterr().out)["replay"] == "matched"
+    # CI always names a base. When the change left the map alone, the current map is that base.
+    assert component_map.main(["replay", *arguments, "--report", "impact.json"]) == 0
+    assert json.loads(capsys.readouterr().out)["replay"] == "matched"
+
+    value = json.loads((root / "base.json").read_text())
+    value["components"]["plum"]["owner"] = "another-team"
+    (root / "base.json").write_text(json.dumps(value))
+    assert component_map.main([
+        "impact", *arguments, "--changed-file", "apps/apple/edit.py", "--base-map", "base.json", "--output", "impact.json",
+    ]) == 0
+    assert component_map.main(["replay", *arguments, "--report", "impact.json", "--base-map", "base.json"]) == 0
+    capsys.readouterr()
     assert component_map.main(["replay", *arguments, "--report", "impact.json"]) == 2
     assert "--base-map" in capsys.readouterr().err
 
@@ -753,6 +767,28 @@ def test_stale_generated_copy_is_rejected(tmp_path):
         "validate", "--root", str(root), "--map", str(root / "component-map.json"),
         "--generated", str(generated), "--check-generated"
     ]) == 2
+
+
+def test_validate_names_patterns_that_own_no_file(tmp_path, capsys):
+    root = copy_fixture(tmp_path, "simple-app")
+    map_path = root / "component-map.json"
+    value = json.loads(map_path.read_text())
+    component = value["components"][min(value["components"])]
+    route = root / "routes/[code]/page.py"
+    route.parent.mkdir(parents=True)
+    route.write_text("page\n")
+
+    def reported(*patterns):
+        component["paths"] = ["component-map.json", *patterns]
+        map_path.write_text(json.dumps(value))
+        assert component_map.main(["validate", "--root", str(root), "--map", str(map_path)]) == 0
+        return json.loads(capsys.readouterr().out)["patterns_without_files"]
+
+    assert reported("routes/[code]/**") is None  # Not a Git checkout: nothing to compare with.
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    assert reported("routes/[code]/**", "gone/**") == ["gone/**", "routes/[code]/**"]
+    assert reported("routes/[[]code]/**") == []
 
 
 def test_replay_matches_and_detects_stale_report(tmp_path, capsys):

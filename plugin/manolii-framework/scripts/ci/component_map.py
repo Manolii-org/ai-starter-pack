@@ -570,6 +570,24 @@ def owned_paths(
     )
 
 
+def patterns_without_files(root: Path, component_map: dict[str, Any]) -> list[str] | None:
+    """Owned patterns that match no tracked file, or None outside a Git checkout.
+
+    `[code]` in a pattern is a character class, so a folder with that name needs `[[]code]`.
+    Without this list such a component would silently own nothing.
+    """
+    integration = _integration_module()
+    try:
+        files = integration.git_files(root)
+    except integration.AdmissionError:
+        return None
+    owned = {
+        pattern for item in component_map["components"].values()
+        if item["lifecycle"] != "retired" for pattern in item["paths"]
+    }
+    return sorted(pattern for pattern in owned if not any(integration.matches(path, pattern) for path in files))
+
+
 def compile_integration_config(
     component_map: dict[str, Any], *,
     map_path: str = "config/component-map.json",
@@ -860,8 +878,8 @@ def build_impact(
             "authority": "none" if blocked else "report_only",
             "components": integration.execution_order(surfaces, known.test | known.build),
         },
-        "affected_components": order,
-        "unaffected_components": sorted(executable - set(order)),
+        "affected_components": [name for name in order if name in selection.test],
+        "unaffected_components": sorted(executable - selection.test),
         "components": {
             name: _component_report(component_map["components"][name], reasons[name], direct.get(name, []))
             for name in order
@@ -943,6 +961,15 @@ def _explain_components(report: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _explain_prerequisites(report: dict[str, Any]) -> list[str]:
+    names = report["selection"]["build"] if "selection" in report else []
+    if not names:
+        return []
+    return ["", "## Built first, not affected", "", *(
+        f"- {_code(name)} (owner: {_code(report['components'][name]['owner'])})" for name in names
+    )]
+
+
 def _explain_plan(report: dict[str, Any]) -> list[str]:
     if not report["validation_plan"]:
         return ["No validation commands are required by this impact plan."]
@@ -995,14 +1022,18 @@ def _render_report(report: dict[str, Any], version: int) -> str:
         f"Status: **{status}**",
         f"Integration contract digest: {_code(report['integration_contract_digest'])}",
     ]
+    # Earlier prompts told an agent to run only the listed commands, so they are not repeated.
+    context = "Historical report. Run the repository's full validation."
     if version < REPORT_SCHEMA_VERSION:
         lines.extend(["", f"Report schema {version} is history. It can list unrelated components. Do not select work from it."])
-    lines.extend(["", "## Affected components", "", *_explain_components(report)])
+    else:
+        context = report["agent_context"]
+    lines.extend(["", "## Affected components", "", *_explain_components(report), *_explain_prerequisites(report)])
     lines.extend(["", "## Validation plan", "", *_explain_plan(report)])
     lines.extend(["", "## Release candidates and evidence", "", *_explain_candidates(report)])
     if report["unknown_files"]:
         lines.extend(["", "## Unmapped files", "", *(f"- {_code(path)}" for path in report["unknown_files"])])
-    lines.extend(["", "## Agent context", "", "```text", _fenced(report["agent_context"]), "```", ""])
+    lines.extend(["", "## Agent context", "", "```text", _fenced(context), "```", ""])
     return "\n".join(lines)
 
 
@@ -1040,9 +1071,16 @@ def _load_base_map(args: argparse.Namespace) -> dict[str, Any] | None:
     return load_component_map(args.base_map, root=args.root, verify_pins=False) if args.base_map else None
 
 
-def _require_replay_base(prior_input: dict[str, Any], base_map: Path | None) -> None:
-    if prior_input.get("base_component_map_digest") is not None and base_map is None:
-        raise ComponentMapError("this report compared two maps; pass the base one with --base-map")
+def _replay_base_map(
+    prior_input: dict[str, Any], component_map: dict[str, Any], args: argparse.Namespace
+) -> dict[str, Any] | None:
+    """The base map to replay with. Most changes leave the map alone, so the current one serves."""
+    recorded = prior_input.get("base_component_map_digest")
+    if args.base_map is None and recorded is not None:
+        if recorded != canonical_digest(component_map):
+            raise ComponentMapError("this report compared two maps; pass the base one with --base-map")
+        return component_map
+    return _load_base_map(args)
 
 
 def _project_relative(path: Path, root: Path, where: str) -> str:
@@ -1149,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "component_map_digest": canonical_digest(component_map),
                 "generated_current": bool(args.check_generated),
+                "patterns_without_files": patterns_without_files(args.root, component_map),
             })
             print(payload, end="")
             return 0
@@ -1209,12 +1248,11 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(changed, list) or not isinstance(selected, list):
                 raise ComponentMapError("impact report input must contain changed_files and selected_components")
             component_map = _load_map(args)
-            _require_replay_base(prior["input"], args.base_map)
             current = build_impact(
                 component_map, changed, selected,
                 map_path=_project_relative(args.map, args.root, "component map"),
                 generated_path=args.generated_path,
-                base_map=_load_base_map(args),
+                base_map=_replay_base_map(prior["input"], component_map, args),
             )
             differing = sorted(key for key in set(prior) | set(current) if prior.get(key) != current.get(key))
             result = {

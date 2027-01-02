@@ -246,6 +246,20 @@ def select_surfaces(
     return Selection(test, build, unknown)
 
 
+def untested_surfaces(config: dict[str, Any], candidate_config: dict[str, Any] | None) -> list[str]:
+    """Surfaces whose checks this change adds or rewrites.
+
+    Commands come from the trusted config, so the new ones do not run until the next change.
+    """
+    trusted = config["surfaces"]
+    proposed = candidate_config["surfaces"] if candidate_config else {}
+    return sorted(
+        name for name, surface in proposed.items()
+        if name not in trusted
+        or any(surface[key] != trusted[name][key] for key in ("commands", "working_directory"))
+    )
+
+
 def affected_surfaces(config: dict[str, Any], changed: list[str]) -> tuple[set[str], list[str]]:
     """Every surface with work to do, and the unmapped files that block the plan."""
     selection = select_surfaces(config, changed)
@@ -364,11 +378,15 @@ def _timestamp(value: str) -> datetime | None:
         return None
 
 
-def _malformed(evidence: dict[str, Any]) -> bool:
+def _malformed(evidence: dict[str, Any]) -> list[str]:
+    """Fields with the wrong type or form. GitHub gives run IDs and attempts in both types."""
+    fields = [key for key in _EVIDENCE_TEXT_FIELDS if not isinstance(evidence[key], str) or not evidence[key]]
     attempt = evidence["run_attempt"]
-    if any(not isinstance(evidence[key], str) or not evidence[key] for key in _EVIDENCE_TEXT_FIELDS):
-        return True
-    return type(attempt) is not int or attempt < 1 or not _RUN_ID.fullmatch(evidence["run_id"])
+    if type(attempt) is not int or attempt < 1:
+        fields.append("run_attempt")
+    if "run_id" not in fields and not _RUN_ID.fullmatch(evidence["run_id"]):
+        fields.append("run_id")
+    return sorted(fields)
 
 
 def _shape_problem(evidence: dict[str, Any]) -> str | None:
@@ -383,7 +401,8 @@ def _shape_problem(evidence: dict[str, Any]) -> str | None:
         return f"missing fields: {sorted(missing)}"
     if set(evidence) - _EVIDENCE_FIELDS:
         return "unknown fields"
-    return "malformed fields" if _malformed(evidence) else None
+    malformed = _malformed(evidence)
+    return f"malformed fields: {malformed}" if malformed else None
 
 
 def _validity_problem(evidence: dict[str, Any], now: datetime) -> str | None:
@@ -587,6 +606,7 @@ def build_plan(
         now or datetime.now(UTC), **trust
     )
     blocked = bool(selection.unknown)
+    untested = untested_surfaces(config, candidate_config)
     if blocked:
         # An unmapped file can affect anything, so a partial answer is not an answer.
         selection = Selection(frozenset(), frozenset(), selection.unknown)
@@ -607,7 +627,8 @@ def build_plan(
         "changed_files": changed,
         "unknown_files": list(selection.unknown),
         "blocked": blocked,
-        "full_validation_required": blocked,
+        "untested_surfaces": untested,
+        "full_validation_required": blocked or bool(untested),
         "selection": {
             "test": execution_order(surfaces, selection.test),
             "build": execution_order(surfaces, selection.build),

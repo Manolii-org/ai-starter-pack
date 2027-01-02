@@ -35,6 +35,9 @@ allowed:
 | `issued_at`, `expires_at` | UTC, `YYYY-MM-DDTHH:MM:SSZ`, at most 7 days apart |
 | `run_id`, `run_attempt` | The original run, never a run that reused an earlier result |
 
+`run_attempt` is a JSON number. Every other field except `schema_version` is a string, including
+`run_id`. GitHub's own contexts and API mix the two, so convert them.
+
 The planner checks validity against its own clock. It refuses evidence that is expired,
 issued in the future, malformed, revoked, cancelled, second-hand, from another environment,
 or from a producer the caller did not accept. Each refusal is listed in the plan's
@@ -75,13 +78,25 @@ put its output on the runner.
 
 An unmapped file blocks the plan, unless the same change edits a global invalidator and
 either the trusted or the proposed config owns the file. That exception lets one change add or
-remove a surface with its files. Every trusted surface then runs. A new surface's own commands
-run from the next change on, once the base has them.
+remove a surface with its files. Every trusted surface then runs.
+
+Commands always come from the trusted config. Checks that a change adds or rewrites
+therefore do not run in that change. `untested_surfaces` names them,
+`full_validation_required` is true and the verdict is `executed_incomplete`. This has two
+effects on how you split work:
+
+- **Add a surface, then use it.** A change that does both fails when an existing surface needs
+  the new one built first, because the trusted config does not build it.
+- **Remove a surface in two changes.** First remove its consumers and give its files to
+  another surface, or give it a command that passes without its folder. Then delete the files
+  and the entry. Its trusted commands still run in the change that deletes it, so a change
+  cannot drop a check by deleting what it checks.
 
 A blocked plan has no lanes and no selection, and
 `full_validation_required` is true. Readers must check `schema_version` and `blocked` before
-using anything else. An unknown schema, a blocked plan or a missing field means full
-validation.
+using anything else. An unknown schema, a blocked plan, a missing field or
+`full_validation_required` means full validation. The workflow publishes that last field as an
+output. Run your full suite unless it is exactly `false`.
 
 ## Consumer contract
 
@@ -113,13 +128,13 @@ permissions:
 
 jobs:
   admission:
-    uses: Manolii-org/ai-starter-pack/.github/workflows/integration-admission-reusable.yml@<full release commit SHA>
+    uses: Manolii-org/ai-starter-pack/.github/workflows/integration-admission-reusable.yml@<full release commit SHA> # vX.Y.Z
     with:
       config_path: config/integration-admission.json
       base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
       head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
       installation_id: ${{ github.event.installation.id || 'github-actions' }}
-      accepted_producer: <the same full release commit SHA>
+      accepted_producer: <the same full release commit SHA> # Renovate does not move this line.
       report_only: true
 ```
 
@@ -138,6 +153,10 @@ A report-only run ends in one of three verdicts:
 
 None of them replaces an existing check. Releases before this switch do not have it: use the
 offline planner or the `component-impact` action there.
+
+**Before you pin an earlier release, remove the whole caller job.** GitHub does not start a
+workflow that passes an input the release does not know. Deleting only the `report_only` line
+makes it start, but then commands run, because `shadow: true` never prevented that.
 
 The reusable reads command authority from `base_sha`, not from candidate-edited config. It
 runs no deployment, staging, browser, LLM, or production checks. Its lane runner receives no

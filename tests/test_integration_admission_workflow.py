@@ -398,8 +398,9 @@ def test_fork_candidate_cannot_choose_the_commands(tmp_path: Path, orchard: Path
     run._clone = clone_with_pull_ref
     assert run(base, head, report_only=True) == ("report_only_plan", 0)
     assert run.ran == []
-    assert run(base, head) == ("executed_pass", 0)
+    assert run(base, head) == ("executed_incomplete", 0)
     assert "planted" not in run.ran and "apple" in run.ran
+    assert run.plan["untested_surfaces"] == ["apple"]
 
 
 def test_merge_group_plans_every_change_in_the_group(tmp_path: Path, orchard: Path) -> None:
@@ -585,11 +586,18 @@ def test_a_change_can_add_or_remove_a_surface_with_its_files(tmp_path: Path, orc
     unmapped = _commit(orchard, {CONFIG: json.dumps(ORCHARD, indent=1), "pear/main.py": "new"})
     assert run(base, unmapped, shadow=False) == ("blocked_configuration", 1)
     added = _commit(orchard, {CONFIG: json.dumps(larger)})
-    assert run(base, added, shadow=False) == ("executed_pass", 0)
-    # The new surface's own command waits until its config is part of the trusted base.
+    # The new surface's own command waits until its config is part of the trusted base, so
+    # the result says that something was left out.
+    assert run(base, added, shadow=False) == ("executed_incomplete", 0)
     assert sorted(run.ran) == ["apple", "plum", "trellis"]
+    assert run.plan["untested_surfaces"] == ["pear"]
+    assert run.jobs["plan"]["outputs"]["full_validation_required"] == "true"
+    after = _commit(orchard, {"pear/main.py": "edit"})
+    assert run(added, after, shadow=False) == ("executed_pass", 0)
+    assert run.ran == ["pear"]
+    assert run.jobs["plan"]["outputs"]["full_validation_required"] == "false"
     removed = _commit(orchard, {CONFIG: json.dumps(ORCHARD), "pear/main.py": None})
-    assert run(added, removed, shadow=False) == ("executed_pass", 0)
+    assert run(after, removed, shadow=False) == ("executed_pass", 0)
     assert sorted(run.ran) == ["apple", "pear", "plum", "trellis"]
     broken = _commit(orchard, {CONFIG: "{not json", "pear/main.py": "new"})
     assert run(removed, broken, shadow=False) == ("blocked_configuration", 1)
@@ -682,6 +690,10 @@ def test_plan_from_an_older_engine_is_refused(tmp_path: Path, orchard: Path) -> 
     ({"EXECUTE_RESULT": "failure"}, "executed_fail", 1),
     ({"EXECUTE_RESULT": "skipped", "LANE_COUNT": "0"}, "reused_or_not_applicable", 0),
     ({"EXECUTE_RESULT": "skipped", "LANE_COUNT": ""}, "blocked_evidence", 1),
+    ({"FULL_VALIDATION": ""}, "blocked_evidence", 1),
+    ({"FULL_VALIDATION": "true"}, "executed_incomplete", 0),
+    ({"FULL_VALIDATION": "true", "EXECUTE_RESULT": "failure"}, "executed_fail", 1),
+    ({"FULL_VALIDATION": "true", "EXECUTE_RESULT": "skipped"}, "blocked_infrastructure", 1),
     ({"EVIDENCE_EXPIRES_AT": "2999-01-01T00:00:00Z"}, "executed_pass", 0),
     ({"EVIDENCE_EXPIRES_AT": "2027-01-01T00:00:00Z"}, "blocked_evidence", 1),
     ({"EXECUTE_RESULT": "skipped", "LANE_COUNT": "0", "EVIDENCE_EXPIRES_AT": "2027-01-01T00:00:00Z"},
@@ -700,7 +712,8 @@ def test_aggregate_verdict_matches_what_actually_ran(tmp_path: Path, changes: di
     output = tmp_path / "output"
     env = {
         "PLAN_RESULT": "success", "EXECUTE_RESULT": "success", "BLOCKED": "false", "SHADOW": "false",
-        "BOOTSTRAP": "false", "LANE_COUNT": "1", "EVIDENCE_EXPIRES_AT": "", "REPORT_ONLY": "false",
+        "BOOTSTRAP": "false", "LANE_COUNT": "1", "FULL_VALIDATION": "false", "EVIDENCE_EXPIRES_AT": "",
+        "REPORT_ONLY": "false",
         "COMPONENT_MAP": "absent", **changes,
     }
     assert set(env) == set(step["env"])

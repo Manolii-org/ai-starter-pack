@@ -173,7 +173,9 @@ git revert <upgrade commit>
 
 Then re-run the resolver with `../pack-src` at the previous release. For
 workflow callers, restore the previous SHA and `# vX.Y.Z` comment. Never point
-a caller at a mutable ref (`@main`, `@v1`) to roll back.
+a caller at a mutable ref (`@main`, `@v1`) to roll back. If the previous release
+does not have an input your caller passes, such as `report_only`, remove that
+caller job instead. Deleting only that input would start running commands.
 
 ## Verify
 

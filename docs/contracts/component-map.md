@@ -58,7 +58,9 @@ symlinked, is too large, or no longer matches the pin. Declaration size, nesting
 component count, contract count and total pinned snapshot bytes are bounded because candidate
 input is untrusted. Path and input patterns are portable forward-slash repository-relative
 globs of at most 1024 characters: absolute paths, Windows separators, dot traversal, empty
-segments and surrounding whitespace fail closed before any filesystem use. Impact input is
+segments and surrounding whitespace fail closed before any filesystem use. `[` starts a
+character class, so write a folder named `[code]` as `[[]code]`. `validate` lists patterns that
+match no tracked file in `patterns_without_files`. Impact input is
 limited to 8192 distinct changed files, where a move counts as two; larger inputs fail closed rather than consuming the
 trusted planning lane.
 
@@ -109,7 +111,7 @@ The machine report identifies:
 - directly changed components and matched files;
 - three separate sets under `selection`: `test` (components whose result the change can
   affect), `build` (prerequisites they need) and `candidates` (tested components with a
-  deployment target);
+  deployment target). `affected_components` is the same set as `test`;
 - why each component is there, including explicit and contract-driven invalidation edges;
 - the owner of each changed file in the candidate map and, with `--base-map`, in the trusted
   base, so a move shows its source and destination;
@@ -136,7 +138,7 @@ No report approves a release or replaces a required check.
 
 With `--base-map`, a map that differs from the base selects every component, because ownership
 itself changed. `removed_components` names the ones that are gone. Replaying such a report
-needs the same base map.
+needs the same base map, passed with `--base-map`. The CI artifact includes it.
 
 The report contains no timestamps, absolute paths, host-specific data, credentials or random
 values. Replaying the recorded input against an unchanged map reproduces it byte-for-byte.

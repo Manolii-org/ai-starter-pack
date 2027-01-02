@@ -65,6 +65,9 @@ on:
         value: ${{ jobs.plan.outputs.plan }}
       verdict:
         value: ${{ jobs.integration-admission.outputs.verdict }}
+      full_validation_required:
+        description: Anything but `false` means run your full validation.
+        value: ${{ jobs.plan.outputs.full_validation_required }}
 
 permissions:
   contents: read
@@ -81,6 +84,7 @@ jobs:
       bootstrap: ${{ steps.trusted-config.outputs.bootstrap }}
       component_map: ${{ steps.component-map.outputs.status }}
       lane_count: ${{ steps.plan.outputs.lane_count }}
+      full_validation_required: ${{ steps.plan.outputs.full_validation_required }}
       evidence_expires_at: ${{ steps.plan.outputs.evidence_expires_at }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -226,6 +230,10 @@ jobs:
           fi
           echo "valid=true" >> "$GITHUB_OUTPUT"
           echo "status=valid" >> "$GITHUB_OUTPUT"
+          if jq -e '(.patterns_without_files // []) | length > 0' \
+            .integration-admission/component-map-validation.json > /dev/null; then
+            echo "::warning::Some path patterns in the component map match no file. See patterns_without_files above. A folder named [x] must be written [[]x]."
+          fi
           # The base map labels both sides of a move. A base map this engine cannot read
           # only costs the labels: the changed map already selects every component.
           base_map=.integration-admission/base-component-map.json
@@ -255,6 +263,7 @@ jobs:
       - name: Plan admission
         id: plan
         env:
+          COMPARED_WITH: ${{ steps.trusted-config.outputs.compared_with }}
           CONFIG_PATH: ${{ inputs.config_path }}
           REPOSITORY: ${{ github.repository }}
           INSTALLATION_ID: ${{ inputs.installation_id }}
@@ -266,8 +275,11 @@ jobs:
         shell: bash -euo pipefail {0}
         run: |
           TREE_OID=$(git rev-parse "${HEAD_SHA}^{tree}")
+          # A branch that leaves the config alone proposes nothing, even when its copy is old.
           proposed=()
-          if [ -f "$CONFIG_PATH" ]; then proposed=(--candidate-config "$CONFIG_PATH"); fi
+          if [ -f "$CONFIG_PATH" ] && ! git diff --quiet "$COMPARED_WITH" "$HEAD_SHA" -- ":(literal)$CONFIG_PATH"; then
+            proposed=(--candidate-config "$CONFIG_PATH")
+          fi
           printf '%s' "$AUTHENTICATED_EVIDENCE_JSON" > .integration-admission/authenticated.json
           printf '%s' "$REVOKED_RUNS_JSON" > .integration-admission/revoked.json
           set +e
@@ -301,6 +313,7 @@ jobs:
           {
             echo "blocked=$(jq -r .blocked .integration-admission/plan.json)"
             echo "lane_count=$(jq -r '.lanes | length' .integration-admission/plan.json)"
+            echo "full_validation_required=$(jq -r .full_validation_required .integration-admission/plan.json)"
             echo "evidence_expires_at=$(jq -r '[.surfaces[].evidence.expires_at? // empty] | min // ""' .integration-admission/plan.json)"
           } >> "$GITHUB_OUTPUT"
 
@@ -320,6 +333,7 @@ jobs:
             .integration-admission/component-impact.json
             .integration-admission/component-impact.md
             .integration-admission/component-map-validation.json
+            .integration-admission/base-component-map.json
           retention-days: 7
 
   execute:
@@ -376,6 +390,7 @@ jobs:
           SHADOW: ${{ inputs.shadow }}
           BOOTSTRAP: ${{ needs.plan.outputs.bootstrap }}
           LANE_COUNT: ${{ needs.plan.outputs.lane_count }}
+          FULL_VALIDATION: ${{ needs.plan.outputs.full_validation_required }}
           EVIDENCE_EXPIRES_AT: ${{ needs.plan.outputs.evidence_expires_at }}
           REPORT_ONLY: ${{ inputs.report_only }}
           COMPONENT_MAP: ${{ needs.plan.outputs.component_map }}
@@ -422,7 +437,7 @@ jobs:
             echo "verdict=executed_fail" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          if ! [[ "$LANE_COUNT" =~ ^[0-9]+$ ]]; then
+          if ! [[ "$LANE_COUNT" =~ ^[0-9]+$ ]] || ! [[ "$FULL_VALIDATION" =~ ^(true|false)$ ]]; then
             echo "verdict=blocked_evidence" >> "$GITHUB_OUTPUT"
             echo "::error::Admission plan output is missing."
             exit 1
@@ -433,12 +448,17 @@ jobs:
             echo "::error::Reused evidence expired at ${EVIDENCE_EXPIRES_AT}. Re-run all jobs, not only the failed ones."
             exit 1
           fi
-          if [ "$LANE_COUNT" -eq 0 ]; then
-            echo "verdict=reused_or_not_applicable" >> "$GITHUB_OUTPUT"
-          elif [ "$EXECUTE_RESULT" = "success" ]; then
-            echo "verdict=executed_pass" >> "$GITHUB_OUTPUT"
-          else
+          if [ "$LANE_COUNT" -ne 0 ] && [ "$EXECUTE_RESULT" != "success" ]; then
             echo "verdict=blocked_infrastructure" >> "$GITHUB_OUTPUT"
             echo "::error::The plan needed checks, but none ran."
             exit 1
+          fi
+          if [ "$FULL_VALIDATION" = "true" ]; then
+            # Nothing is unmapped here, so the change adds or rewrites a surface's checks.
+            echo "verdict=executed_incomplete" >> "$GITHUB_OUTPUT"
+            echo "::warning::The checks that ran passed, but this change adds or rewrites checks that have not run. See untested_surfaces in the plan and run your full validation."
+          elif [ "$LANE_COUNT" -eq 0 ]; then
+            echo "verdict=reused_or_not_applicable" >> "$GITHUB_OUTPUT"
+          else
+            echo "verdict=executed_pass" >> "$GITHUB_OUTPUT"
           fi
