@@ -45,7 +45,7 @@ def hooks(request, monkeypatch, tmp_path):
         return skills.emit_from_user_prompt(
             {"prompt": "/example private arguments", "session_id": "sample"},
             repo_root=project, **opts)
-    return mesh, emit, post, tmp_path / ".manolii-mesh-telemetry"
+    return mesh, emit, post, tmp_path / ".mesh-telemetry-endpoint"
 
 
 def test_project_settings_do_not_opt_in(hooks, monkeypatch):
@@ -104,7 +104,7 @@ def test_shared_or_oversize_settings_never_authorise_delivery(hooks, monkeypatch
 def test_approved_request_uses_exact_endpoint_without_redirect_credentials(root, tmp_path, monkeypatch):
     pwd = pytest.importorskip("pwd")
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
-    pin = tmp_path / ".manolii-mesh-telemetry"
+    pin = tmp_path / ".mesh-telemetry-endpoint"
     pin.write_text(ENDPOINT)
     pin.chmod(0o600)
     monkeypatch.setenv("MESH_ENDPOINT", ENDPOINT)

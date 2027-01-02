@@ -89,7 +89,7 @@ def _remote_allowed() -> bool:
             return False
         # Use a direct child of the OS account home. Never follow a project
         # symlink or block a hook on a pipe, and validate the opened file.
-        path = home / ".manolii-mesh-telemetry"
+        path = home / ".mesh-telemetry-endpoint"
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path, flags), "rb") as source:
             info = os.fstat(source.fileno())
