@@ -516,6 +516,64 @@ def test_governed_default_security_specialist_is_held_not_run_on_subscription(sk
     assert result["first_party"] is True and result["findings"] == []
 
 
+SECURITY = "security-boundary-test"
+
+
+def security_specialist(mounted, monkeypatch, roles, skill=SECURITY):
+    """The stage runner, with ``roles`` admitted by the controller's context."""
+    module = guest_module("run-specialists.py", mounted, monkeypatch)
+    monkeypatch.delenv("SECURITY_REVIEW_MODE", raising=False)
+    value, _, write = mounted
+    value["selected_roles"] = ["scope-adherence", skill]
+    value["subscription_security_roles"] = roles
+    write(value)
+    monkeypatch.setattr(module, "_load_skill", lambda _: (
+        {"model": "haiku", "data_sensitivity": "internal", "required_security_review": True}, "Trusted fixture"))
+    return module
+
+
+@pytest.mark.parametrize("skill", ["security-boundary-test", "shell-security"])
+def test_an_admitted_security_role_runs_on_the_subscription(skill, mounted, monkeypatch, tmp_path):
+    module = security_specialist(mounted, monkeypatch, [skill], skill)
+    sent = []
+    def invoke(system, user, **kwargs):
+        sent.append((kwargs["role"], kwargs["data_sensitivity"], "+fixture" in user))
+        return {"text": json.dumps({"source": skill, "findings": []})}
+    monkeypatch.setattr(adapter.transport, "invoke", invoke)
+    _, error = module._invoke_skill(skill, "+fixture", tmp_path)
+    result = json.loads((tmp_path / f"{skill}.json").read_text())
+    assert error is None and "skipped" not in result and result["first_party"] is False
+    assert sent == [("assessment", "internal", True)]
+
+
+@pytest.mark.parametrize("answer", ["transport", "not json", '{"source": "other", "findings": []}',
+                                    '{"source": "security-boundary-test", "findings": {}}', "[]"])
+def test_an_admitted_security_role_that_fails_is_missing_required_coverage(answer, mounted, monkeypatch, tmp_path):
+    module = security_specialist(mounted, monkeypatch, [SECURITY])
+    def invoke(*_args, **_kwargs):
+        if answer == "transport":
+            raise adapter.transport.SubscriptionTextError("subscription_text_transport_unknown")
+        return {"text": answer}
+    monkeypatch.setattr(adapter.transport, "invoke", invoke)
+    _, error = module._invoke_skill(SECURITY, "+fixture", tmp_path)
+    result = json.loads((tmp_path / f"{SECURITY}.json").read_text())
+    assert error and (result["first_party"], result["skipped"], result["findings"]) == (True, "api_error", [])
+
+
+@pytest.mark.parametrize("roles", [[], ["shell-security"], ["sast-scan"], ["security-deep-dive"],
+                                   ["scope-adherence"], [SECURITY, SECURITY], [SECURITY, "shell-security"],
+                                   SECURITY, [None], [{}], None], ids=repr)
+def test_a_security_role_the_controller_did_not_admit_is_held(roles, mounted, monkeypatch, tmp_path):
+    """Another role, a role that needs scanner evidence, a role outside the roster or an invalid list admits nothing."""
+    module = security_specialist(mounted, monkeypatch, roles)
+    monkeypatch.setattr(adapter.transport, "invoke", lambda *a, **k: pytest.fail("security role reached subscription transport"))
+    # An invalid context also stops the provenance stamp; only the hold is under test.
+    monkeypatch.setattr(module._policy_module, "bind_review_candidate", lambda data: data)
+    _, error = module._invoke_skill(SECURITY, "+fixture", tmp_path)
+    result = json.loads((tmp_path / f"{SECURITY}.json").read_text())
+    assert error and result["skipped"] == "subscription_explicit_provider_policy_held" and result["first_party"] is True
+
+
 @pytest.mark.parametrize("flag", ["first_party", "required_security_review"])
 def test_governed_default_security_broad_agent_is_held_as_missing_coverage(flag, mounted, monkeypatch):
     module = guest_module("run-broad-agents.py", mounted, monkeypatch)

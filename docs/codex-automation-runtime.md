@@ -223,7 +223,9 @@ Required security roles (`first_party`, `required_security_review`, and the
 named security specialists) are held before transport even though the governed
 default lane clears their legacy `first_party` flag: the fixed subscription
 route is not an independent-family security review. They surface as first-party
-missing coverage, so the Judge fails closed.
+missing coverage, so the Judge fails closed. An owner can move two of them to
+this route, see
+[Security reviews on the subscription](#security-reviews-on-the-subscription).
 
 Specialist and broad-agent candidates retain their existing findings parsers
 and required-role coverage. Judge retains immutable Git evidence, the existing
@@ -505,6 +507,35 @@ leaves out only the ones that are refused. There is no setting for this.
   reported or is also the parent of another changed path.
 - The size check runs before this one, so a diff that is too large is still
   held with `diff_too_large`.
+
+### Security reviews on the subscription
+
+`subscription_security_roles` in `.github/codex-automation.json` lists the
+required security roles that Codex may run. Absent or empty is off, and the
+roles stay held as missing coverage.
+
+Example: `"subscription_security_roles": ["security-boundary-test", "shell-security"]`.
+
+- **What the owner gives up.** The second model family: Codex then does both
+  the ordinary and the security review. These reviews are advisory and do not
+  replace a review that is required before merge.
+- **Codex never reviews its own change here.** The controller reads the
+  authoring trailers in the PR body and every commit. The roles stay held when
+  Codex is named, when an author cannot be named (for example
+  `X-Originating-Agent: managed-cli` alone, or an `[autofix]` commit), or when
+  that history cannot be read completely. This check needs no other setting. A
+  change without any trailer counts as written by a person, so an agent that
+  leaves its trailer out is not noticed.
+- **Only these two roles.** `sast-scan` and `security-deep-dive` judge scanner
+  evidence that this route does not carry. Listing them, or any other name,
+  makes the policy invalid. They stay held, so a PR that needs them still gets
+  an incomplete review.
+- **A role that starts and fails** is missing required coverage, never a clean
+  result.
+- **Muse Code is the backup** through the existing hand-off, which covers the
+  whole change and not one role: when the Codex subscription is low on
+  capacity, or when Codex wrote the change and `review_providers` names Muse
+  next. See [`muse-pr-review.md`](muse-pr-review.md).
 
 Not implemented, with the reason:
 
