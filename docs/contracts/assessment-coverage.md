@@ -19,10 +19,14 @@ the returned JSON parses. Existing limits stay 2,400 tokens then one 4,448-token
 slot, at most four HTTP attempts per slot, and 240 seconds per request.
 
 The ordinary security reviewer receives the complete SAST artifact when it and its
-source windows fit the evidence budget. Otherwise it receives the results on lines
-the diff shows, the hash of the complete artifact and the number of other results.
-A completed review then covers the change, not older results elsewhere in the
-repository. An unreadable or sensitive source still leaves the review incomplete.
+source windows fit the evidence budget and the proxy's review window (120,000 bytes
+for the request and its answer). Otherwise it receives the results on lines the diff
+shows, the hash of the complete artifact and the number of other results. If that is
+still too large, the source windows of results with a line are left out, because the
+diff shows those lines. A completed review then covers the change, not older results
+elsewhere in the repository. An unreadable or sensitive source still leaves the
+review incomplete. When the proxy refuses an answer because of its review window, the
+role records `input_limit` after one attempt, because the same request cannot fit.
 
 The advisor's existing inline-fallback adapter now replaces generation metadata
 alongside text. It carries observed completion/truncation, model, response ID and

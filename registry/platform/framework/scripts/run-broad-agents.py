@@ -124,11 +124,33 @@ _REFUSAL_FIELDS = (
     ("verdict_status", r"unrecognized|empty|truncated"),
     ("diagnostic_id", r"[0-9a-f]{32}"),
 )
+# The proxy reviews each answer together with the whole request, and refuses a
+# pair over this many bytes. This only sizes the scan evidence: the proxy still
+# decides, so a proxy with a larger window costs evidence, never a false pass.
+_PROXY_REVIEW_WINDOW_BYTES = 120_000
+# Room in that window for the answer and the fixed wording around the request.
+_PROXY_REVIEW_RESERVE_BYTES = 16_000
+
+
+def _over_review_window(body: str) -> bool:
+    """The proxy says the request and its answer exceed the review window."""
+    return bool(re.search(r"unsupported caller context \([^)\n]*complete review window", body))
+
+
+def _retry_refusal(code: int, body: str) -> bool:
+    """A provider blip may pass on a retry; the same oversized request cannot.
+
+    The fail-closed review proxy rejects an answer with a 400 whose body
+    instructs a retry. Every other 400 is terminal.
+    """
+    if _over_review_window(body):
+        return False
+    return code in RETRIABLE_STATUS or (code == 400 and "advisor rejected" in body.lower())
 
 
 def _refusal_detail(body: str) -> str:
     """Describe a refused review from fixed labels, never from response text."""
-    found = []
+    found = ["review_window=exceeded"] if _over_review_window(body) else []
     for name, value in _REFUSAL_FIELDS:
         match = re.search(rf"\b{name}=({value})(?![\w-])", body)
         if match:
@@ -905,6 +927,15 @@ def _incomplete(agent: AgentConfig, reason: str) -> dict[str, Any]:
             "first_party": bool(agent.first_party or os.environ.get("CLIENT_AI_POLICY"))}
 
 
+def _unanswered(agent: AgentConfig, direct_required: bool, body: str) -> Optional[dict[str, Any]]:
+    """The marker for a request that got no answer, or None for the caller's own."""
+    if _over_review_window(body):
+        return _incomplete(agent, "input_limit")
+    if direct_required:
+        return {"source": agent.name, "findings": [], "first_party": True, "skipped": "api_error"}
+    return None
+
+
 def _parse_findings(raw: str) -> dict[str, Any]:
     """Validate one complete findings payload, retaining legacy list results.
 
@@ -1223,6 +1254,7 @@ def invoke_agent(
         except _policy_module.ReviewInputError as exc:
             return _incomplete(agent_config, str(exc))
         resp_data = None
+        err_body = ""
         for attempt in range(MAX_RETRIES):
             try:
                 req = Request(
@@ -1236,14 +1268,7 @@ def invoke_agent(
                 break
             except HTTPError as e:
                 err_body = e.read().decode("utf-8", errors="replace")[:2000]
-                # The fail-closed sonnet-advisor guardrail rejects with a 400
-                # whose body instructs a retry — that one rejection is
-                # transient (a provider blip behind the advisor); every other
-                # 400 is terminal.
-                retriable = e.code in RETRIABLE_STATUS or (
-                    e.code == 400 and "advisor rejected" in err_body.lower()
-                )
-                if retriable and attempt < MAX_RETRIES - 1:
+                if _retry_refusal(e.code, err_body) and attempt < MAX_RETRIES - 1:
                     sleep_secs = 2 ** attempt
                     logger.warning(
                         f"Agent {agent_config.name} HTTP {e.code} on attempt "
@@ -1273,14 +1298,7 @@ def invoke_agent(
                 logger.error(f"Agent {agent_config.name} response JSON error: {e}")
                 break
         if resp_data is None:
-            if direct_required:
-                return {
-                    "source": agent_config.name,
-                    "findings": [],
-                    "first_party": True,
-                    "skipped": "api_error",
-                }
-            return None
+            return _unanswered(agent_config, direct_required, err_body)
 
         # Reasoning models (DeepSeek V4 via the proxy) prepend a `thinking`
         # block to the content array — select text blocks, not content[0].
@@ -1334,6 +1352,30 @@ def invoke_agent(
             **parsed_findings}
 
 
+def _scan_location(row: dict) -> SimpleNamespace:
+    """One result's validated repository-relative location."""
+    name, line = row.get("file"), row.get("line")
+    if not isinstance(name, str) or not name or (
+        line is not None and (type(line) is not int or line < 1)
+    ):
+        raise ValueError("SAST source locations unavailable")
+    source = PurePosixPath(name)
+    if source.is_absolute() or ".." in source.parts or "\\" in name:
+        raise ValueError("SAST source location is not repository-relative")
+    # Bandit emits ./path.py. Keep the raw artifact unchanged while
+    # resolving its validated location to Git's canonical relative path.
+    return SimpleNamespace(file=source.as_posix(), line=line)
+
+
+def _scan_rows(text: str) -> tuple[list, list]:
+    """The scan results and their locations; any unusable row refuses the scan."""
+    artifact = _deep_json(text)
+    rows = artifact.get("findings") if isinstance(artifact, dict) else artifact
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("SAST source locations unavailable")
+    return rows, [_scan_location(row) for row in rows]
+
+
 def _diff_shown_lines(guard, diff: str) -> dict[str, set[int]]:
     """New-side line numbers each file's hunks show; an unknown shape raises."""
     lines = diff.split("\n")
@@ -1375,26 +1417,27 @@ def _rows_shown_in_diff(guard, diff: str, rows: list, locations: list) -> list[t
             if location.file in shown and (location.line is None or location.line in shown[location.file])]
 
 
-def _scan_evidence_in_diff(guard, head: str, raw: bytes, rows: list, locations: list, diff: str) -> dict:
+def _scan_evidence_in_diff(guard, head: str, raw: bytes, total: int, kept: list[tuple], windows: bool) -> dict:
     """Only the results on lines the diff shows, and how many others exist.
 
     The scanners read the whole repository, so the complete artifact can be
     far larger than a review request. The diff already shows the code of a kept
-    row with a line, so a source window past the budget is not missing evidence.
+    row with a line, so its source window can be left out (``windows=False``),
+    and one past the budget is not missing evidence.
     """
-    kept = _rows_shown_in_diff(guard, diff, rows, locations)
-    logger.info("security-deep-dive: %d of %d scan results are on lines in this diff", len(kept), len(rows))
-    evidence, unquoted = _scan_sources(guard, head, [location for _, location in kept])
+    evidence, unquoted = _scan_sources(
+        guard, head, [location for _, location in kept if windows or location.line is None])
     if any(row["line"] is None for row in unquoted):
         raise ValueError("SAST file-level source exceeds the evidence budget")
     text = json.dumps([row for row, _ in kept], ensure_ascii=False)
     return {
         "scope": "SAST results on lines this diff shows, with bounded candidate-head source windows. "
+                 "The diff itself shows a result's line when it has no window. "
                  "Results elsewhere are counted, not supplied or reviewed; not execution proof",
         "head": head,
         "sast_complete_sha256": hashlib.sha256(raw).hexdigest(),
-        "sast_results_total": len(rows),
-        "sast_results_outside_diff": len(rows) - len(kept),
+        "sast_results_total": total,
+        "sast_results_outside_diff": total - len(kept),
         "sast_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "sast_utf8": text,
         "source_evidence": evidence,
@@ -1417,41 +1460,26 @@ def _complete_scan_evidence(guard, head: str, raw: bytes, text: str, locations: 
     }
 
 
-def _governed_security_message(diff: str, changed_files: list[str]) -> str:
-    """Supply the actual SAST input and immutable source to a tool-less role.
+def _scan_evidence(guard, head: str, raw: bytes, rows: list, locations: list, diff: str):
+    """Yield evidence packets from the most complete to the smallest."""
+    complete = _complete_scan_evidence(guard, head, raw, raw.decode("utf-8"), locations)
+    if complete is not None:
+        yield complete
+    kept = _rows_shown_in_diff(guard, diff, rows, locations)
+    logger.info("security-deep-dive: %d of %d scan results are on lines in this diff", len(kept), len(rows))
+    for windows in (True, False):
+        yield _scan_evidence_in_diff(guard, head, raw, len(rows), kept, windows)
 
-    This is input preparation for the ordinary reviewer, not protected estate
-    qualification or native completion proof. Missing evidence stays missing.
-    """
-    path = Path(".ai/sast-findings.json")
-    raw = path.read_bytes()
-    if len(raw) > _MAX_REQUEST_BYTES:
-        raise ValueError("complete SAST input exceeds transport limit")
-    text = raw.decode("utf-8")
-    artifact = _deep_json(text)
-    rows = artifact.get("findings") if isinstance(artifact, dict) else artifact
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict) or not isinstance(row.get("file"), str)
-        or not row["file"] or (row.get("line") is not None
-                              and (type(row["line"]) is not int or row["line"] < 1))
-        for row in rows
-    ):
-        raise ValueError("SAST source locations unavailable")
-    locations = []
-    for row in rows:
-        source = PurePosixPath(row["file"])
-        if source.is_absolute() or ".." in source.parts or "\\" in row["file"]:
-            raise ValueError("SAST source location is not repository-relative")
-        # Bandit emits ./path.py. Keep the raw artifact unchanged while
-        # resolving its validated location to Git's canonical relative path.
-        locations.append(SimpleNamespace(file=source.as_posix(), line=row.get("line")))
-    context = _policy_module.assessment_context()
-    head = context["head"] if context else os.environ.get("PR_HEAD_SHA", "")
-    if not head:
-        head = _deep_git(Path.cwd(), "rev-parse", "HEAD", limit=64).decode().strip()
-    guard = _deep_screen_helpers()
-    packet = (_complete_scan_evidence(guard, head, raw, text, locations)
-              or _scan_evidence_in_diff(guard, head, raw, rows, locations, diff))
+
+def _fits_review_window(message: str, agent: Optional[AgentConfig]) -> bool:
+    """Whether the proxy can also review an answer to this message."""
+    request = [agent.system_prompt, agent.instructions, message] if agent else [message]
+    size = len(json.dumps(request, ensure_ascii=False).encode("utf-8"))
+    return size + _PROXY_REVIEW_RESERVE_BYTES <= _PROXY_REVIEW_WINDOW_BYTES
+
+
+def _security_message(guard, diff: str, changed_files: list[str], packet: dict) -> str:
+    """The ordinary review message with the scan evidence inside its fence."""
     guard._require_safe_packet(packet)
     # JSON escaping preserves the exact evidence values/hashes while keeping
     # author-controlled delimiters out of the surrounding untrusted fence.
@@ -1463,6 +1491,30 @@ def _governed_security_message(diff: str, changed_files: list[str]) -> str:
         f"{_changed_paths(changed_files)}\n<review_source_context>\n")
     return guard._join_review_text(
         opened, encoded, "\n</review_source_context>\n</untrusted_diff>")
+
+
+def _governed_security_message(
+    diff: str, changed_files: list[str], agent: Optional[AgentConfig] = None,
+) -> str:
+    """Supply the actual SAST input and immutable source to a tool-less role.
+
+    This is input preparation for the ordinary reviewer, not protected estate
+    qualification or native completion proof. Missing evidence stays missing.
+    """
+    raw = Path(".ai/sast-findings.json").read_bytes()
+    if len(raw) > _MAX_REQUEST_BYTES:
+        raise ValueError("complete SAST input exceeds transport limit")
+    rows, locations = _scan_rows(raw.decode("utf-8"))
+    context = _policy_module.assessment_context()
+    head = context["head"] if context else os.environ.get("PR_HEAD_SHA", "")
+    if not head:
+        head = _deep_git(Path.cwd(), "rev-parse", "HEAD", limit=64).decode().strip()
+    guard = _deep_screen_helpers()
+    for packet in _scan_evidence(guard, head, raw, rows, locations, diff):
+        message = _security_message(guard, diff, changed_files, packet)
+        if _fits_review_window(message, agent):
+            break
+    return message
 
 
 def run_broad_agents(
@@ -1551,7 +1603,7 @@ def run_broad_agents(
         try:
             if _review_mode() != "governed":
                 continue
-            messages[agent.name] = _governed_security_message(diff, changed_files)
+            messages[agent.name] = _governed_security_message(diff, changed_files, agent)
         except RouteAdmissionError:
             context_failure = "route_policy_denied"
         except (OSError, ValueError, TypeError, KeyError, UnicodeError):

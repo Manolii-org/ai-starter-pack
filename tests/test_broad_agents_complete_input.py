@@ -1157,6 +1157,37 @@ def test_each_refused_attempt_logs_its_reason(runner, monkeypatch, caplog):
     assert 'PRIVATE_SOURCE_LINE' not in caplog.text
 
 
+OVER_WINDOW = ('SonnetAdvisorGuardrail: unsupported caller context '
+               '(Caller context exceeds complete review window) — fail-closed')
+
+
+def test_request_over_the_proxy_review_window_is_not_repeated(runner, monkeypatch, caplog):
+    """The same request can never fit, so retries only spend money."""
+    sent = []
+
+    def refuse(request, **kwargs):
+        sent.append(request)
+        raise HTTPError(request.full_url, 503, 'refused', {}, io.BytesIO(OVER_WINDOW.encode()))
+    monkeypatch.setattr(runner, '_urlopen_https', refuse)
+    monkeypatch.setattr(runner.time, 'sleep', lambda *_: pytest.fail('retried'))
+    result = runner.invoke_agent(config(runner), '', 'complete source')
+    assert len(sent) == 1
+    assert (result['skipped'], result['findings']) == ('input_limit', [])
+    assert 'review_window=exceeded' in caplog.text
+
+
+@pytest.mark.parametrize('code,body,retry', [
+    (503, 'provider unavailable', True),
+    (503, 'unsupported caller context (Unsupported caller text shape) — fail-closed', True),
+    (503, OVER_WINDOW, False),
+    (400, 'Advisor Rejected the response', True),
+    (400, 'context limit exceeded', False),
+    (401, 'advisor rejected', False),
+])
+def test_only_refusals_that_can_change_are_retried(runner, code, body, retry):
+    assert runner._retry_refusal(code, body) is retry
+
+
 def test_proxied_request_declares_the_empty_reply_after_the_change(runner, monkeypatch):
     """The proxy reads the role only from the text after the last untrusted tag."""
     sent = replies(monkeypatch, runner, [response()])

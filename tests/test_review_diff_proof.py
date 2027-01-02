@@ -405,6 +405,45 @@ def test_changed_line_past_the_source_budget_is_marked_not_dropped(repo, monkeyp
     assert [row["status"] for row in windows] == ["available", "evidence_budget"]
 
 
+def scan_shape(packet):
+    """Which results were supplied, and which of them came with source."""
+    windows = packet["source_evidence"]["locations"].values()
+    return ([row["message"] for row in json.loads(packet["sast_utf8"])],
+            [row["line"] for row in windows if row["status"] == "available"])
+
+
+def test_scan_evidence_shrinks_to_the_proxy_review_window(repo, monkeypatch):
+    """Past the window the proxy refuses every finding, so evidence gives way in order."""
+    diff = change(repo, {"a.py": LONG, "other.py": LONG}, {"a.py": EDITED})
+    rows = [scan_row("a.py", 30, "CHANGED"), scan_row("a.py", None, "FILE"), scan_row("other.py", 30, "ELSEWHERE")]
+    monkeypatch.setattr(broad, "_PROXY_REVIEW_RESERVE_BYTES", 0)
+    shapes, window = [], 10 ** 6
+    for _ in range(3):
+        monkeypatch.setattr(broad, "_PROXY_REVIEW_WINDOW_BYTES", window)
+        shapes.append(scan_shape(scan_packet(repo, monkeypatch, rows, diff)))
+        # One byte less than this request needs, so the next one must be smaller.
+        window = len(json.dumps([broad._governed_security_message(diff, [])], ensure_ascii=False).encode()) - 1
+    assert shapes == [
+        (["CHANGED", "FILE", "ELSEWHERE"], [30, None, 30]),
+        (["CHANGED", "FILE"], [30, None]),
+        (["CHANGED", "FILE"], [None]),  # The diff already shows line 30.
+    ]
+
+
+def test_reviewer_instructions_and_reply_count_toward_the_window(repo, monkeypatch):
+    diff = change(repo, {"a.py": LONG, "other.py": LONG}, {"a.py": EDITED})
+    rows = [scan_row("a.py", 30, "CHANGED"), scan_row("other.py", 30, "ELSEWHERE")]
+    scan_packet(repo, monkeypatch, rows, diff)
+    size = len(json.dumps([broad._governed_security_message(diff, [])], ensure_ascii=False).encode())
+    agent = broad.AgentConfig(name="security-deep-dive", model="sonnet", data_sensitivity="internal",
+                              system_prompt="", instructions="x" * 500)
+    monkeypatch.setattr(broad, "_PROXY_REVIEW_WINDOW_BYTES", size + broad._PROXY_REVIEW_RESERVE_BYTES)
+    assert "ELSEWHERE" in broad._governed_security_message(diff, [])
+    assert "ELSEWHERE" not in broad._governed_security_message(diff, [], agent)
+    monkeypatch.setattr(broad, "_PROXY_REVIEW_RESERVE_BYTES", broad._PROXY_REVIEW_RESERVE_BYTES + 1)
+    assert "ELSEWHERE" not in broad._governed_security_message(diff, [])
+
+
 @pytest.mark.parametrize("case", ["file_level_past_budget", "unreadable_source", "cut_off_diff", "quoted_path"])
 def test_limited_scan_refuses_missing_evidence(repo, monkeypatch, case):
     name = "caf\u00e9.py" if case == "quoted_path" else "a.py"
