@@ -9,6 +9,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from test_codex_automation_adapter import mounted  # noqa: F401
 from test_codex_automation_demand import TARGET
 from test_codex_automation_guest import fake_stages, sandbox  # noqa: F401
 from test_codex_automation_review_exclusions import excluded_sandbox  # noqa: F401
+from test_codex_automation_worker import _runner_temp, harness  # noqa: F401
 
 # Written without the mark, so that this file's own diff passes the screen.
 FIXTURE = "export const password@ = 'not-a-real-value';\n".replace("@", "")
@@ -181,3 +183,56 @@ def test_a_full_review_keeps_its_verdict():
     approved = worker.comment_body(TARGET, completed([], [{"action": "review", "event": "APPROVE", "surviving": []}]))
     assert "no surviving findings" in clean and "APPROVE (0 finding(s))" in approved
     assert "withheld" not in clean + approved
+
+
+@pytest.mark.parametrize("error", [guest.GuestHold("stage_failed:run-specialists.py"), OSError("disk")], ids=["hold", "error"])
+def test_a_stopped_assessment_still_reports_what_was_refused(excluded_sandbox, monkeypatch, capsys, error):  # noqa: F811
+    excluded_sandbox(CODE, {**CHANGED, "docs/api.ts": "x\n", "tests/login.test.ts": FIXTURE}, ["docs/**"])
+
+    def stop(*_args):
+        raise error
+    monkeypatch.setattr(guest, "_run", stop)
+    assert guest.main() == 3
+    held = json.loads(capsys.readouterr().out)
+    assert (held["status"], held["withheld_paths"]) == ("held", ["tests/login.test.ts"])
+    assert held["excluded_paths"] == ["docs/api.ts"]
+
+
+@pytest.fixture
+def handed_over(harness, monkeypatch):  # noqa: F811
+    """Run out of quota in one pass and say whether Muse gets the head."""
+    run, _, outputs, terminal = harness
+
+    def execute(role, **assessment):
+        outputs["assessment"].update(assessment)
+
+        @contextmanager
+        def session(_assignment, _repo, current, **_kwargs):
+            terminal["value"] = "subscription_quota_exhausted" if current == role else None
+            yield {"fixture": True}, {}
+        result, _ = run(session=session)
+        assert (result["state"], result["reason"]) == ("blocked_quota", "subscription_quota_exhausted")
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "policy", lambda: {"review_exclude_paths": []})
+            return bool(worker.run_muse_handoff(TARGET, result))
+    return execute
+
+
+@pytest.mark.parametrize("role", ["assessment", "judge"])
+def test_muse_never_receives_a_head_with_refused_files(handed_over, role):
+    """Muse fetches the whole comparison, so it would receive the refused files."""
+    assert handed_over(role, withheld_paths=["tests/login.test.ts"]) is False
+
+
+@pytest.mark.parametrize("role", ["assessment", "judge"])
+def test_muse_still_stands_in_when_nothing_was_refused(handed_over, role):
+    assert handed_over(role, withheld_paths=[]) is True
+
+
+def test_an_assessment_that_does_not_say_what_was_refused_is_not_handed_over(handed_over):
+    assert handed_over("assessment") is False
+
+
+def test_muse_stands_in_when_no_assessment_ran():
+    low = {"state": "blocked_quota", "reason": "profile_capacity_exhausted"}
+    assert worker.muse_handoff(TARGET, {**low, "passes": {}}) and worker.muse_handoff(TARGET, low)

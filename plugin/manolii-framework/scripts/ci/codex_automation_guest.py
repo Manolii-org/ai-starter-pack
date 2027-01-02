@@ -375,6 +375,18 @@ def _candidates(directory):
 def assessment(value):
     work = _workspace()
     diff, excluded, withheld = _review_diff(value, work)
+    scope = {"excluded_paths": [name.decode("utf-8") for name in excluded],
+             "withheld_paths": [name.decode("utf-8") for name in withheld]}
+    try:
+        return {**_assess(value, work, diff), **scope}
+    except Exception as exc:
+        # The host must know what the screen refused even when a stage stops,
+        # or it could hand the whole diff to another reviewer.
+        exc.scope = scope
+        raise
+
+
+def _assess(value, work, diff):
     _workflow_heads(value, work)
     manifest = work / "classifier-output.json"
     candidates = work / ".ai/candidates"
@@ -399,9 +411,7 @@ def assessment(value):
         _run("run-broad-agents.py", ["--agents", ",".join(run["agents"]), "--diff", str(diff),
                                      "--candidates-dir", str(candidates)], value, work)
     return {"pass": "assessment", "depth": plan.get("depth"), "ran": run, "held": held,
-            "candidates": _candidates(candidates),
-            "excluded_paths": [name.decode("utf-8") for name in excluded],
-            "withheld_paths": [name.decode("utf-8") for name in withheld]}
+            "candidates": _candidates(candidates)}
 
 
 def _load_judge():
@@ -550,7 +560,7 @@ def main():
             json.JSONDecodeError) as exc:
         coded = isinstance(exc, (GuestHold, RuntimeError)) or type(exc).__name__ == "PatchRefused"
         reason = str(exc) if coded and str(exc) else type(exc).__name__
-        held = {"status": "held", "reason": reason[:200]}
+        held = {"status": "held", "reason": reason[:200], **getattr(exc, "scope", {})}
         if getattr(exc, "detail", ""):
             held["detail"] = exc.detail[-600:]
         print(json.dumps(held))

@@ -213,7 +213,9 @@ session never counts) as the workflow outputs `muse_fallback`,
 to the same fallback, pinned to the same pack commit as its worker. Muse then
 reviews exactly the `base...head` comparison Codex admitted. A repository whose
 owner set `review_exclude_paths` gets no hand-off at all: Muse reviews a whole
-comparison and would see the paths kept out of model review.
+comparison and would see the paths kept out of model review. A head where the
+credential screen refused a file gets none either, because Muse would receive
+that file.
 
 The automation hands off in one more case. When the calling job sets
 `review_independence: true` under `with:` for `codex-automation-worker-reusable.yml`,

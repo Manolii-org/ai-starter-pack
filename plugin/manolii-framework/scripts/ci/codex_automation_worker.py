@@ -134,6 +134,15 @@ def muse_may_stand_in(result):
             and result.get("next_provider") == MUSE_PROVIDER)
 
 
+def _screen_refused_files(result):
+    """True when the credential screen refused files, or its result is unknown.
+
+    False when no assessment ran: nothing was screened, so nothing was refused.
+    """
+    assessment = (result.get("passes") or {}).get("assessment")
+    return assessment is not None and assessment.get("withheld_paths") != []
+
+
 def muse_handoff(target, result, full_scope=True):
     """Step outputs that hand this head to the Muse Code fallback, or none.
 
@@ -143,14 +152,16 @@ def muse_handoff(target, result, full_scope=True):
     session, missing credentials, any other hold or a failure never hand off.
     Nor does a repository whose owner narrowed the review scope
     (``review_exclude_paths``): Muse reviews a whole comparison, so it would see
-    paths the owner kept out of model review. The Muse worker itself refuses a
-    change that Muse may have written, whichever case handed it over.
+    paths the owner kept out of model review. For the same reason nothing is
+    handed off once the credential screen refused a file of this head. The Muse
+    worker itself refuses a change that Muse may have written, whichever case
+    handed it over.
     The admitted base travels with the head, so Muse reviews exactly the
     comparison Codex admitted. The caller's Muse job runs
     muse-fallback-review-reusable.yml with these values (docs/muse-pr-review.md).
     """
     sha = re.compile(r"[0-9a-f]{40}")
-    if (not full_scope or not muse_may_stand_in(result)
+    if (not full_scope or not muse_may_stand_in(result) or _screen_refused_files(result)
             or not sha.fullmatch(str(target.get("head_sha") or ""))
             or not sha.fullmatch(str(target.get("base_sha") or ""))):
         return {}
@@ -640,6 +651,8 @@ def _passes(github, target, directory, config, rows, unmeasured, assignments, *,
                         correlation_id=f"{target['repository']}#{target['pull_request']}@{target['head_sha']}/{role}")
                     _checkpoint(checkpoint, rows)
             if broker.terminal_error:
+                # Cut short, so never "completed". The hand-off needs its withheld files.
+                passes[role] = {**output, "status": "held"}
                 return {"state": "blocked_quota" if broker.terminal_error == "subscription_quota_exhausted"
                         else "failed", "reason": broker.terminal_error, "passes": passes}
             passes[role] = output
