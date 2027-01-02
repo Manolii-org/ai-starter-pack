@@ -484,6 +484,28 @@ and end it with `diff_too_large`.
 
 Example: `"review_exclude_paths": ["docs/openapi.json", "**/*.lock"]`.
 
+**Files the credential screen refuses.** The screen refuses a whole request
+for one changed line that looks like a credential assignment, and a test
+fixture is enough. The guest then checks each changed file on its own and
+leaves out only the ones that are refused. There is no setting for this.
+
+- Nothing the screen refuses is sent. Every stage still screens its own
+  complete request.
+- Such a review is never complete or clean. `review-coverage.json` lists the
+  files as `withheld_paths`, `review_scope` is `reduced`, and a review that
+  would otherwise be `complete` is `incomplete` with the reason
+  `paths_withheld`. Findings in the other files are reported as usual. Without
+  any, the advisory comment says that the clean verdict is withheld. It gives
+  the number of files, not their names.
+- Protected paths can be withheld too. The owner's list may not hide them, but
+  here the alternative is that no file is reviewed.
+- The full diff is kept, and the classifier stage then holds it as before,
+  when every file is refused, when the rest is still refused, when more than
+  1000 files changed, or when a refused file has a name that cannot be
+  reported or is also the parent of another changed path.
+- The size check runs before this one, so a diff that is too large is still
+  held with `diff_too_large`.
+
 Not implemented, with the reason:
 
 - `skip_renovate_patch`: the shared Renovate preset (`default.json`) neither

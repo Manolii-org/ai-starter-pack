@@ -130,36 +130,49 @@ GIT_ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOB
            "GIT_TERMINAL_PROMPT": "0"}
 
 
-def _diff(value, work, excluded=()):
-    """The admitted diff, less any ``excluded`` paths (raw bytes, literal pathspecs)."""
-    path = work / "pr.diff"
-    pathspecs = [b"--", b"."] + [b":(exclude,literal)" + name for name in excluded] if excluded else []
+def _diff_bytes(value, pathspecs=()):
     result = subprocess.run(
         ["git", "--no-pager", "--no-replace-objects", "-C", str(REPO), "-c", "core.fsmonitor=false",
-         "diff", "--no-ext-diff", "--no-textconv", value["base_sha"] + "..." + value["head_sha"], *pathspecs],
+         "diff", "--no-ext-diff", "--no-textconv", value["base_sha"] + "..." + value["head_sha"],
+         *([b"--", *pathspecs] if pathspecs else [])],
         capture_output=True, timeout=120, check=False, env=GIT_ENV)
     if result.returncode:
         raise GuestHold("candidate_diff_unavailable")
-    path.write_bytes(result.stdout)
+    return result.stdout
+
+
+def _without(excluded):
+    """Literal pathspecs for everything but the ``excluded`` raw names."""
+    return [b".", *(b":(exclude,literal)" + name for name in excluded)] if excluded else []
+
+
+def _diff(value, work, excluded=()):
+    """The admitted diff, less any ``excluded`` paths."""
+    path = work / "pr.diff"
+    path.write_bytes(_diff_bytes(value, _without(excluded)))
     return path
 
 
-def _excluded_paths(value):
-    """Changed paths the owner's ``review_exclude_paths`` leave out of review.
-
-    Raw names (``-z``, no rename pairing) so a rename's old and new path are
-    judged separately. A name that is not valid UTF-8 is never excluded."""
-    globs = value.get("review_exclude_paths") or []
-    if not globs:
-        return []
+def _changed_names(value):
+    """Raw changed names, without rename pairing: each side of a rename is separate."""
     result = subprocess.run(
         ["git", "--no-pager", "--no-replace-objects", "-C", str(REPO), "-c", "core.quotePath=false",
          "diff", "--name-only", "-z", "--no-renames", value["base_sha"] + "..." + value["head_sha"]],
         capture_output=True, timeout=60, check=False, env=GIT_ENV)
     if result.returncode:
         raise GuestHold("candidate_diff_unavailable")
+    return list(filter(None, result.stdout.split(b"\0")))
+
+
+def _excluded_paths(value):
+    """Changed paths the owner's ``review_exclude_paths`` leave out of review.
+
+    A name that is not valid UTF-8 is never excluded."""
+    globs = value.get("review_exclude_paths") or []
+    if not globs:
+        return []
     context = _context_module()
-    raws = list(filter(None, result.stdout.split(b"\0")))
+    raws = _changed_names(value)
     parents = context.changed_ancestors(raws, b"/")
     excluded = []
     for raw in raws:
@@ -175,6 +188,65 @@ def _excluded_paths(value):
         # Too many exclusions to name safely: review the unfiltered diff.
         return []
     return sorted(excluded)
+
+
+def _credential_screen():
+    """The screen every stage applies to its own request, as ``admits(diff bytes)``."""
+    spec = importlib.util.spec_from_file_location(
+        "_guest_review_admission", ROOT / "scripts/lib/agent_capabilities.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    os.environ["GITHUB_WORKSPACE"] = str(REPO)  # Source proofs read the candidate's Git objects.
+
+    def admits(raw):
+        text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+        request = {"content": module.review_message("", text, "")}
+        try:
+            module.admit_review_wire(json.dumps(request).encode("utf-8"), proved_value=request)
+        except module.ReviewInputError:
+            return False
+        return True
+
+    return admits
+
+
+def _can_leave_out(names, changed, already):
+    """Whether ``names`` can each be left out alone and named in the report."""
+    context = _context_module()
+    try:
+        texts = [name.decode("utf-8") for name in [*already, *names]]
+    except UnicodeDecodeError:
+        return False
+    return (not context.changed_ancestors(changed, b"/").intersection(names)
+            and all(len(text) <= MAX_EXCLUDED_PATH_CHARS for text in texts)
+            and context.exclusion_report_fits(texts))
+
+
+def _refused_alone(value, names, admits):
+    """The ``names`` whose own diff is refused, or none when there are too many to check."""
+    if len(names) > MAX_EXCLUDED_PATHS:
+        return []
+    return [name for name in names if not admits(_diff_bytes(value, [b":(literal)" + name]))]
+
+
+def _withheld_paths(value, diff, excluded):
+    """Changed files to leave out because the credential screen refuses the diff.
+
+    One refused line holds a whole request, so no file would be reviewed. The
+    other files can be: each stage still screens everything it sends. The host
+    never calls such a review complete. Nothing is withheld when a refused file
+    cannot be left out alone and named, or when what remains is empty or still
+    refused; the stage then holds the full diff as before.
+    """
+    admits = _credential_screen()
+    if admits(diff.read_bytes()):
+        return []
+    changed = _changed_names(value)
+    refused = _refused_alone(value, [name for name in changed if name not in excluded], admits)
+    if not refused or not _can_leave_out(refused, changed, excluded):
+        return []
+    rest = _diff_bytes(value, _without([*excluded, *refused]))
+    return sorted(refused) if rest and admits(rest) else []
 
 
 WORKFLOW_PATH = re.compile(r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$")
@@ -262,9 +334,8 @@ def _run(script, args, value, work):
         raise GuestHold(f"stage_failed:{script}", tail)
 
 
-def _review_diff(value, work):
-    """The diff the reviewers see and the owner-excluded paths left out of it."""
-    excluded = _excluded_paths(value)
+def _fitting_diff(value, work, excluded):
+    """The diff without ``excluded``, or a hold when it is empty or too large."""
     diff = _diff(value, work, excluded)
     if excluded and not diff.stat().st_size:
         # Nothing left to review must never read as a review.
@@ -276,7 +347,17 @@ def _review_diff(value, work):
     if (diff.stat().st_size > limit
             and len(diff.read_text(encoding="utf-8", errors="replace")) > limit):
         raise GuestHold("diff_too_large")
-    return diff, excluded
+    return diff
+
+
+def _review_diff(value, work):
+    """The diff the reviewers see, and the paths the owner and the screen left out."""
+    excluded = _excluded_paths(value)
+    diff = _fitting_diff(value, work, excluded)
+    withheld = _withheld_paths(value, diff, excluded)
+    if withheld:
+        diff = _fitting_diff(value, work, [*excluded, *withheld])
+    return diff, excluded, withheld
 
 
 def _candidates(directory):
@@ -293,7 +374,7 @@ def _candidates(directory):
 
 def assessment(value):
     work = _workspace()
-    diff, excluded = _review_diff(value, work)
+    diff, excluded, withheld = _review_diff(value, work)
     _workflow_heads(value, work)
     manifest = work / "classifier-output.json"
     candidates = work / ".ai/candidates"
@@ -319,7 +400,8 @@ def assessment(value):
                                      "--candidates-dir", str(candidates)], value, work)
     return {"pass": "assessment", "depth": plan.get("depth"), "ran": run, "held": held,
             "candidates": _candidates(candidates),
-            "excluded_paths": [name.decode("utf-8") for name in excluded]}
+            "excluded_paths": [name.decode("utf-8") for name in excluded],
+            "withheld_paths": [name.decode("utf-8") for name in withheld]}
 
 
 def _load_judge():

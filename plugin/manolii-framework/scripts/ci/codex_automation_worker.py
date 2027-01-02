@@ -830,9 +830,9 @@ def write_packet(target, directory, output):
 MAX_REPORTED_EXCLUSIONS = 1000
 
 
-def reported_exclusions(result):
-    """The assessment's owner-excluded paths: a sorted list, or None if malformed."""
-    value = (result.get("passes", {}).get("assessment") or {}).get("excluded_paths", [])
+def reported_paths(result, key):
+    """Paths the assessment left out under ``key``: a sorted list, or None if malformed."""
+    value = (result.get("passes", {}).get("assessment") or {}).get(key, [])
     if (not isinstance(value, list) or len(value) > MAX_REPORTED_EXCLUSIONS
             or any(not isinstance(n, str) or not 0 < len(n) <= MAX_PATH_CHARS for n in value)):
         return None
@@ -843,13 +843,18 @@ def revision_coverage(target, result, run_id, run_attempt):
     """Summarize one admitted execution. Never used for publication or custody.
 
     Paths the owner's ``review_exclude_paths`` left out are listed, so a
-    complete status always states the scope the reviewers actually saw."""
+    complete status always states the scope the reviewers actually saw. Paths
+    the credential screen refused are listed too, but nobody chose to leave
+    those out of review, so their status is never complete."""
     coverage = _revision_coverage(target, result, run_id, run_attempt)
-    excluded = reported_exclusions(result)
-    if excluded is None:
-        coverage.update(status="incomplete", reason="excluded_paths_invalid")
-    coverage["excluded_paths"] = excluded or []
-    coverage["review_scope"] = "reduced" if excluded else "full"
+    for key in ("excluded_paths", "withheld_paths"):
+        paths = reported_paths(result, key)
+        if paths is None:
+            coverage.update(status="incomplete", reason=f"{key}_invalid")
+        coverage[key] = paths or []
+    if coverage["withheld_paths"] and coverage["status"] == "complete":
+        coverage.update(status="incomplete", reason="paths_withheld")
+    coverage["review_scope"] = "reduced" if coverage["excluded_paths"] or coverage["withheld_paths"] else "full"
     return coverage
 
 
@@ -908,8 +913,30 @@ def write_coverage(out, coverage):
     pending.replace(path)
 
 
+PARTIAL_VERDICT = "**Advisory:** not every changed file was reviewed. Clean verdict withheld."
+
+
+def _finding_line(finding):
+    where = _safe(f"{finding.get('file', '?')}:{finding.get('line', '?')}", 200)
+    return f"- {where} {_safe(finding.get('message', ''), 300)}"
+
+
+def _verdict_lines(item, partial):
+    """One publication as comment lines; a ``partial`` review never reads as clean."""
+    action = item.get("action")
+    if action == "advisory":
+        return [f"**Advisory:** {_safe(item.get('detail', ''), 500)}"]
+    if action == "no_findings":
+        return [PARTIAL_VERDICT if partial else "**Judge verdict:** no surviving findings"]
+    if action != "review":
+        return []
+    event = item.get("event") if item.get("event") in {"APPROVE", "COMMENT", "REQUEST_CHANGES"} else "UNKNOWN"
+    surviving = item.get("surviving") or []
+    return [PARTIAL_VERDICT if partial and event == "APPROVE"
+            else f"**Judge verdict:** {event} ({len(surviving)} finding(s))", *map(_finding_line, surviving[:20])]
+
+
 def comment_body(target, result):
-    event_names = {"APPROVE", "COMMENT", "REQUEST_CHANGES"}
     lines = [f"{MARKER}\n<!-- head={target['head_sha']} -->", "### Subscription automation assessment (advisory)", "",
              f"Head {target['head_sha']} · state {_safe(result['state'], 40)} · reason {_safe(result.get('reason', ''), 120)}", ""]
     capacity = result.get("capacity")
@@ -917,29 +944,24 @@ def comment_body(target, result):
         parts = [f"{_safe(key, 20)} {_safe(capacity[key], 40)}"
                  for key in ("condition", "type", "window", "used_percent", "resets_at") if key in capacity]
         lines += [f"**Capacity check:** {' · '.join(parts)}", ""]
+    partial = reported_paths(result, "withheld_paths") != []
     for item in result.get("publication", []):
-        if item.get("action") == "review":
-            event = item.get("event") if item.get("event") in event_names else "UNKNOWN"
-            lines.append(f"**Judge verdict:** {event} ({len(item.get('surviving') or [])} finding(s))")
-            for finding in (item.get("surviving") or [])[:20]:
-                where = _safe(f"{finding.get('file', '?')}:{finding.get('line', '?')}", 200)
-                lines.append(f"- {where} {_safe(finding.get('message', ''), 300)}")
-        elif item.get("action") == "advisory":
-            lines.append(f"**Advisory:** {_safe(item.get('detail', ''), 500)}")
-        elif item.get("action") == "no_findings":
-            lines.append("**Judge verdict:** no surviving findings")
+        lines += _verdict_lines(item, partial)
     lines += _exclusion_lines(result)
     lines += ["", "_Advisory only; never a required check. Held roles are missing coverage, not a pass._"]
     return "\n".join(lines)
 
 
 def _exclusion_lines(result):
-    """A count only: excluded names are PR-derived and stay in review-coverage.json."""
-    excluded = reported_exclusions(result)
-    if not excluded:
-        return []
-    return ["", f"**Not reviewed (owner policy `review_exclude_paths`):** {len(excluded)} changed file(s); "
-                "listed in the run's review-coverage.json."]
+    """Counts only: left-out names are PR-derived and stay in review-coverage.json."""
+    lines = []
+    for key, why in (("excluded_paths", "owner policy `review_exclude_paths`"),
+                     ("withheld_paths", "refused by the credential screen, so not sent")):
+        paths = reported_paths(result, key)
+        if paths:
+            lines += ["", (f"**Not reviewed ({why}):** {len(paths)} changed file(s); "
+                           "listed in the run's review-coverage.json.")]
+    return lines
 
 
 def _publish(github, target, result):
@@ -1025,7 +1047,8 @@ def main(argv):
                 print(f"Review coverage for PR #{target['pull_request']} at "
                       f"`{target['base_sha']}...{target['head_sha']}`: **{coverage['status']}** "
                       f"(`{coverage['reason']}`, review scope `{coverage.get('review_scope', 'full')}`, "
-                      f"{len(coverage.get('excluded_paths') or [])} file(s) excluded). Missing roles: "
+                      f"{len(coverage.get('excluded_paths') or [])} file(s) excluded, "
+                      f"{len(coverage.get('withheld_paths', []))} withheld). Missing roles: "
                       + ("selection unavailable" if missing is None else ", ".join(missing) or "none"), file=stream)
         _output(state=result["state"], **run_muse_handoff(target, result))
         if (state / "packet").is_dir():

@@ -166,7 +166,9 @@ honest checkpoint when Actions retains the artifact. Absence of an artifact is
 also unknown. An empty diff is not applicable. When the owner's
 `review_exclude_paths` left files out, `review_scope` is `reduced` and
 `excluded_paths` lists them: count that as completion of a reduced scope,
-never as full-diff completion. Artifacts without `review_scope` predate the
+never as full-diff completion. `withheld_paths` lists files the credential
+screen refused. `review_scope` is then `reduced` too, but the status is never
+`complete`. Artifacts without `review_scope` predate the
 field and reviewed the full diff. The Actions summary and report
 are advisory. Native publication, repair, required checks and both merge paths
 use their existing contracts. Consumers adopt this output by updating both
