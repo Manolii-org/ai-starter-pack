@@ -607,6 +607,20 @@ def test_drive_qualified_paths_are_rejected_by_schema_and_validator(tmp_path, fi
         component_map.validate_component_map(bad, root=root, verify_pins=False)
 
 
+@pytest.mark.parametrize("field", ["application", "checks", "lane", "owner", "type"])
+def test_blank_names_are_rejected_by_schema_and_validator(tmp_path, field):
+    root = copy_fixture(tmp_path, "simple-app")
+    good = load_fixture(root)
+    schema = Draft202012Validator(json.loads((ROOT / "schemas/component-map.v1.schema.json").read_text()))
+    assert schema.is_valid(good)
+    bad = copy.deepcopy(good)
+    component = bad["components"]["app"]
+    component[field] = [" "] if isinstance(component[field], list) else " "
+    assert not schema.is_valid(bad)
+    with pytest.raises(component_map.ComponentMapError):
+        component_map.validate_component_map(bad, root=root, verify_pins=False)
+
+
 def test_literal_external_snapshot_glob_metacharacters_still_select_consumer(tmp_path):
     root = copy_fixture(tmp_path, "api-worker")
     original = root / "contracts/upstream-api.json"

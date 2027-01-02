@@ -7,11 +7,11 @@
   "required": ["schema_version", "required_context", "surfaces"],
   "properties": {
     "schema_version": {"const": 1},
-    "required_context": {"type": "string", "minLength": 1},
+    "required_context": {"type": "string", "minLength": 1, "pattern": "\\S"},
     "unknown_paths": {"enum": ["block", "all"], "default": "block"},
     "global_invalidators": {
       "type": "array",
-      "items": {"type": "string", "minLength": 1},
+      "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
       "uniqueItems": true,
       "default": []
     },
@@ -26,35 +26,35 @@
           "paths": {
             "type": "array",
             "minItems": 1,
-            "items": {"type": "string", "minLength": 1},
+            "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "uniqueItems": true
           },
           "commands": {
             "type": "array",
             "minItems": 1,
-            "items": {"type": "string", "minLength": 1},
+            "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "uniqueItems": true
           },
           "depends_on": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "uniqueItems": true,
             "default": []
           },
           "invalidates": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "uniqueItems": true,
             "default": []
           },
           "inputs": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
             "uniqueItems": true,
             "default": []
           },
-          "lane": {"type": "string", "minLength": 1, "default": "default"},
-          "working_directory": {"type": "string", "minLength": 1, "default": "."}
+          "lane": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "default"},
+          "working_directory": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "."}
         }
       }
     }

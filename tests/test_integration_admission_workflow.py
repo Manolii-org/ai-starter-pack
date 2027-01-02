@@ -1,5 +1,6 @@
 """Structural safety tests for the portable Integration Admission reusable."""
 
+import ast
 import importlib.util
 import json
 import os
@@ -120,6 +121,25 @@ def test_inline_python_is_isolated_from_the_candidate_checkout() -> None:
         assert "python3 -c" not in path.read_text(encoding="utf-8"), path
 
 
+def _result(node: ast.expr):
+    """Evaluate literals, `not`, `and`, `or`, `==` and `!=`. Anything else is an error."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return not _result(node.operand)
+    if isinstance(node, ast.BoolOp):
+        stop_at = isinstance(node.op, ast.Or)
+        for part in node.values:
+            value = _result(part)
+            if bool(value) == stop_at:
+                break
+        return value
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+        same = _result(node.left) == _result(node.comparators[0])
+        return same == isinstance(node.ops[0], ast.Eq)
+    raise ValueError(f"unsupported expression: {ast.dump(node)}")
+
+
 class OfflineRun:
     """Run this workflow's own step scripts and job conditions against a local repository.
 
@@ -159,7 +179,7 @@ class OfflineRun:
             r"'[^']*'|\b(?:inputs|needs|steps|github|job)\.[\w.-]+",
             lambda found: found[0] if found[0][0] == "'" else repr(self._value(found[0])), body,
         )
-        return eval(python, {"__builtins__": {}}, {})
+        return _result(ast.parse(python.strip(), mode="eval").body)
 
     def _text(self, value) -> str:
         def render(found: re.Match) -> str:
