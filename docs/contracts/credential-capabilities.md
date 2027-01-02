@@ -151,7 +151,9 @@ unrelated windows from that file must not be adjudicated as safely admitted
 source evidence. Specialist diff-window review is narrower: it screens the
 actual serialized diff window, so a safe window can remain admissible even
 when unsafe text exists elsewhere in the same file. Either refusal is
-unavailable remote coverage, never a clean review.
+unavailable remote coverage, never a clean review. A refused file leaves only
+its own findings unresolved: findings that Judge verified from other files are
+still published, and the review is marked partial.
 
 Classifier, specialist, broad-agent and Judge calls default to the owner's
 configured HTTPS review router (`SECURITY_REVIEW_MODE=governed`). A Messages

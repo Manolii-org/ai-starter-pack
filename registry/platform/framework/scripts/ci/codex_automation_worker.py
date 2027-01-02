@@ -921,6 +921,7 @@ def comment_body(target, result):
         if item.get("action") == "review":
             event = item.get("event") if item.get("event") in event_names else "UNKNOWN"
             lines.append(f"**Judge verdict:** {event} ({len(item.get('surviving') or [])} finding(s))")
+            lines += _partial_lines(result)
             for finding in (item.get("surviving") or [])[:20]:
                 where = _safe(f"{finding.get('file', '?')}:{finding.get('line', '?')}", 200)
                 lines.append(f"- {where} {_safe(finding.get('message', ''), 300)}")
@@ -931,6 +932,15 @@ def comment_body(target, result):
     lines += _exclusion_lines(result)
     lines += ["", "_Advisory only; never a required check. Held roles are missing coverage, not a pass._"]
     return "\n".join(lines)
+
+
+def _partial_lines(result):
+    """Findings that survive a partial review must not read as the whole review."""
+    judge = (result.get("passes") or {}).get("judge") or {}
+    if (judge.get("coverage") or {}).get("adjudicated") is True:
+        return []
+    return ["**Partial review:** some findings could not be checked against their source, or some checks did not "
+            "run. Other problems may remain.", ""]
 
 
 def _exclusion_lines(result):
