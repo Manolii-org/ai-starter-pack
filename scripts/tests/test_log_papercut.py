@@ -86,6 +86,13 @@ class TestLogPapercut(unittest.TestCase):
         self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/log-papercut.py"', skill)
         self.assertIn("consumer repository as the working directory", skill)
 
+    def test_skill_defines_boundary_handoff_owners(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        skill = (repo_root / ".claude/skills/log-papercut/SKILL.md").read_text(encoding="utf-8")
+        for handoff in ("`/doctor`", "`/reflect`", "`insight-miner`", "`docs/tool-traps.md`"):
+            self.assertIn(handoff, skill)
+        self.assertIn("Stop after capture", skill)
+
     def test_session_id_uses_canonical_claude_hook_variable(self):
         self.assertEqual(
             log_papercut.session_id({"CLAUDE_CODE_SESSION_ID": "claude-sess"}),

@@ -46,4 +46,4 @@ python3 "${CLAUDE_PLUGIN_ROOT:-.}/scripts/log-papercut.py" \
 
 - Never capture credential values, bearer tokens, customer data, prompts, file contents, stack traces containing paths to private data, or verbatim user messages.
 - Never interrupt a user solely to ask permission for this metadata capture; if the content cannot be made safe in one sentence, do not capture it.
-- Do not create issues or KL notes here. Aggregation and triage happen outside the active task.
+- Do not create issues or KL notes here. Stop after capture: `/doctor` owns session-dysfunction diagnosis, `/reflect` owns eval-failure reflection and skill-patch proposals, `insight-miner` owns cross-session pattern aggregation, and fixed tool/workflow traps belong in `docs/tool-traps.md`.
