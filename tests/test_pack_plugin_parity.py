@@ -149,3 +149,21 @@ def test_gha_secrets_guard_is_wired_without_touching_the_existing_pre_tool_hook(
     assert "python3 scripts/gha_secrets_guard.py" in jinja
     assert "python3 scripts/pre-tool-use.py" in jinja
     assert "gha_secrets_guard" not in (ROOT / "scripts" / "pre-tool-use.py").read_text()
+
+
+def test_reviewed_merge_upgrade_reaches_both_marketplace_names() -> None:
+    """A source update alone leaves an installed 2.1.0 plugin in the cache."""
+    marketplace = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+    entries = {item["name"]: item for item in marketplace["plugins"]}
+    versions = set()
+    for name in ("framework", "manolii-framework"):
+        entry = entries[name]
+        source = ROOT / entry["source"]
+        manifest = json.loads((source / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+        assert manifest["name"] == name
+        versions.add(manifest["version"])
+        assert (source / "scripts/agent-merge.py").read_bytes() == (ROOT / "scripts/agent-merge.py").read_bytes()
+        watch = (source / "commands/watch-pr.md").read_text(encoding="utf-8")
+        assert "GitHub-confirmed merge or closure" in watch
+    assert len(versions) == 1
+    assert tuple(map(int, versions.pop().split("."))) > (2, 1, 0)

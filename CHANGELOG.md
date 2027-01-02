@@ -20,6 +20,10 @@
 
 - The hosted Codex automation can hand a Codex-written change to Muse Code instead of only holding it. This needs `review_independence: true` under `with:` in the caller of `codex-automation-worker-reusable.yml` (the reusable maps that input to `REVIEW_PROVIDER_FAILOVER_ENABLED` for the worker step; the worker's policy reader ignores unknown keys, so a `review_independence` entry in `.github/codex-automation.json` has no effect), and `"review_providers": ["codex", "muse_code"]` in `.github/codex-automation.json`. The default order is still Codex alone, so nothing changes without that key. The hand-off reads the authoring trailers in the PR body and every commit, and keeps the change held if Muse wrote any part of it, an author cannot be named, or that history cannot be read completely.
 
+- Both Claude framework plugin names now advertise version 2.13.0. Updating
+  from the cached 2.1.0 bundle picks up the protected merge follow-through
+  command and review-source checks. Existing approval rules still apply.
+
 - `docs/feature-train.md` gains the staging-first rule for repositories with separate staging and production branches: the version bump and fixes land on staging before production, so releases need no copy-back PR. Guidance only; no workflow or pin changes.
 
 - PR Assessment no longer restarts when only a PR description changes. Review bots edit descriptions while an assessment runs, and each edit cancelled the running assessment and started another. New commits, title edits, base changes and ready or draft transitions still reassess.
