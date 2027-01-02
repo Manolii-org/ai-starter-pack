@@ -138,8 +138,10 @@ git -C ../pack-src fetch --quiet && git -C ../pack-src checkout --quiet "<new re
 ```
 
 Copier can preserve the repository's `ai-manifest.yaml`. In `requires`, update
-the `platform/framework` entry's `ref` to the version listed in the target
-checkout's `registry/plugins.json`. Keep any other capability pins aligned with
+the `platform/framework` entry's `ref` to the `version` in the target
+checkout's `registry/platform/framework/.claude-plugin/plugin.json`. Two pack
+releases can carry the same plugin version, so check out the registry by commit
+as above; a matching `ref` does not prove the release. Keep any other capability pins aligned with
 the registry versions they require.
 
 If the resolver reports a conflict with files already in the checkout, review
@@ -191,3 +193,12 @@ unnecessary; the resolver needs `--registry` at the matching release.
 2026-12-11 follow-up: Copier preserved the old framework pin and rewrote
 resolver-tracked files when upgrading from 2.0.0 to 2.1.0. The upgrade steps
 above now cover both cases.
+
+2027-01-02, five throwaway projects built with invented names and no network
+access: a simple app, a workspace, an API with a worker, a mobile client and a
+validation-only consumer. Each was installed fresh at v2.14.0. Each was also
+installed at v2.12.0, previewed, upgraded to v2.14.0, upgraded again without a
+diff, rolled back to the exact earlier tree and upgraded once more. Local files
+survived. Two agent files needed the move-aside step above in every upgrade.
+Gap found and fixed on this page: the framework version is not listed in
+`registry/plugins.json`.

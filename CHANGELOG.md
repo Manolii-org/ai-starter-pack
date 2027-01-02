@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native guidance can be installed again from a registry that was unpacked, without its own git history, inside another repository. Since v2.14.0 a version range such as `^2.1` stopped there with "differs from the resolved commit object", because the parent repository's commit was read by mistake.
+
 - One unreadable file no longer hides every finding in a PR Assessment review. The Judge checks each finding against its source, but a file can be withheld from it: the credential screen refused it, or the review's text budget ran out. If the Judge's answer referred to such a file, the whole answer was thrown away. Now only the findings in that file stay unresolved, and the others are published. That review is still incomplete, so it cannot approve, and the subscription review's comment now labels it "Partial review". When an answer is refused, the comment gives the reason instead of "remote outcome may be unknown".
 
 - `secret-scan-reusable.yml` can report secrets it could not check. With `engine: trufflehog`, the default drops a result when the provider cannot be asked (timeout, DNS, refused connection), so a pass looks the same whether a credential was refused or never checked. Set `trufflehog_report_unchecked: true` to list those results by file and line, warn, and add both totals to the run summary. A verified secret or an incomplete scan still fails. Off by default; consumers opt in when they move the pin.
