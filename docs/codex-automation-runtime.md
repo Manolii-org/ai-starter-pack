@@ -527,9 +527,10 @@ Example: `"subscription_security_roles": ["security-boundary-test", "shell-secur
   change without any trailer counts as written by a person, so an agent that
   leaves its trailer out is not noticed.
 - **Only these two roles.** `sast-scan` and `security-deep-dive` judge scanner
-  evidence that this route does not carry. Listing them, or any other name,
-  makes the policy invalid. They stay held, so a PR that needs them still gets
-  an incomplete review.
+  evidence that this route does not carry. `security-deep-dive` also declares
+  `restricted_us_oss_ok`, which the text transport refuses. Listing them, or
+  any other name, makes the policy invalid. They stay held, so a PR that needs
+  them still gets an incomplete review.
 - **A role that starts and fails** is missing required coverage, never a clean
   result.
 - **Muse Code is the backup** through the existing hand-off, which covers the
