@@ -959,10 +959,22 @@ def comment_body(target, result):
         lines += [f"**Capacity check:** {' · '.join(parts)}", ""]
     partial = reported_paths(result, "withheld_paths") != []
     for item in result.get("publication", []):
-        lines += _verdict_lines(item, partial)
+        verdict = _verdict_lines(item, partial)
+        if item.get("action") == "review":
+            verdict[1:1] = _partial_lines(result)
+        lines += verdict
     lines += _exclusion_lines(result)
     lines += ["", "_Advisory only; never a required check. Held roles are missing coverage, not a pass._"]
     return "\n".join(lines)
+
+
+def _partial_lines(result):
+    """Findings that survive a partial review must not read as the whole review."""
+    judge = (result.get("passes") or {}).get("judge") or {}
+    if (judge.get("coverage") or {}).get("adjudicated") is True:
+        return []
+    return ["**Partial review:** some findings could not be checked against their source, or some checks did not "
+            "run. Other problems may remain.", ""]
 
 
 def _exclusion_lines(result):
