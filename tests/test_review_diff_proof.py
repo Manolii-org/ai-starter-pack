@@ -264,6 +264,8 @@ def scanned_message(repo, monkeypatch, line):
     (repo / ".ai").mkdir()
     (repo / ".ai/sast-findings.json").write_text('[{"file": "scan.py", "line": 1, "message": "SCAN_ROW"}]')
     monkeypatch.chdir(repo)
+    # In Actions the head comes from the real event, which this fixture is not part of.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv("PR_HEAD_SHA", git(repo, "rev-parse", "HEAD").strip())
     return diff, broad._governed_security_message(diff, ["a.py", "b.py"])
 
