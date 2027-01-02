@@ -536,12 +536,17 @@ def _source_text(text: str, path: str) -> str:
     return _VerifiedSourceText(text, spans)
 
 
-# Shell words whose complete double-quoted value is conventional uppercase
-# environment names, optionally with (nested) empty or reference defaults. The
-# closing quote must end the word, so no literal can be concatenated to it.
-_SHELL_REF_0 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-)?\}})"
-_SHELL_REF_1 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-(?:{_SHELL_REF_0})?)?\}})"
-_SHELL_REF_2 = rf"\$(?:{_ENV_NAME}|\{{{_ENV_NAME}(?::?-(?:{_SHELL_REF_1})?)?\}})"
+# Shell words whose complete double-quoted value is the names of credential
+# variables, optionally with (nested) empty or reference defaults. The closing
+# quote must end the word, so no literal can be concatenated to it. One line
+# cannot show whether the shell expands it: a quoted here-document, a single-
+# quoted script or a YAML value keeps "$NAME" as text. So the referenced name
+# must itself spell a credential's name, in letters only. Read literally, it
+# then discloses a name and never a value such as "$FIXTURE_VALUE_123456".
+_SHELL_REF_NAME = r"(?:[A-Z]{1,16}_){0,8}(?:KEY|PASSWD|PASSWORD|PAT|SECRET|TOKEN)"
+_SHELL_REF_0 = rf"\$(?:{_SHELL_REF_NAME}|\{{{_SHELL_REF_NAME}(?::?-)?\}})"
+_SHELL_REF_1 = rf"\$(?:{_SHELL_REF_NAME}|\{{{_SHELL_REF_NAME}(?::?-(?:{_SHELL_REF_0})?)?\}})"
+_SHELL_REF_2 = rf"\$(?:{_SHELL_REF_NAME}|\{{{_SHELL_REF_NAME}(?::?-(?:{_SHELL_REF_1})?)?\}})"
 _SHELL_REFERENCE_ASSIGNMENT = re.compile(
     rf'(?<![^ \t;(])[A-Za-z_][A-Za-z0-9_]*="{_SHELL_REF_2}"(?=[ \t;]|$)')
 _SHELL_REFERENCE_SUFFIXES = {".sh", ".bash", ".yml", ".yaml"}
@@ -634,7 +639,7 @@ def _python_diff_spans(entry: dict, lines: list[str], read_blob) -> dict[int, se
 
 
 def _shell_diff_spans(entry: dict, lines: list[str]) -> dict[int, set]:
-    """Credential names inside complete reference-only shell words."""
+    """Credential names inside shell words that only name other credentials."""
     proved: dict[int, set] = {}
     for index, marker, _old, _new in entry["rows"]:
         paths = [entry[name] for name, uses in zip(("old", "new"), _DIFF_MARKERS[marker]) if uses]

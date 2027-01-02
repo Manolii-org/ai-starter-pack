@@ -221,9 +221,25 @@ def test_complete_shell_reference_words_are_admitted(repo, line, name):
     # at expansion.
     'GH_TOKEN@="$LOOP_READ_TOKEN"\u00a0fixture-read-value',
     'GH_TOKEN@="$LOOP_READ_TOKEN"\x0bfixture-read-value',
+    # A name that does not spell a credential's name could be a value itself.
+    'PASSWORD@="$FIXTURE_VALUE_123456"',
+    'PASSWORD@="${FIXTURE_VALUE_123456}"',
+    'PASSWORD@="${BACKUP_PASSWORD@:-$FIXTURE_VALUE_123456}"',
+    'PASSWORD@="$TOKEN_A1B2C3D4E5"',
+    'PASSWORD@="$A1B2C3D4E5_TOKEN"',
+    'PASSWORD@="$FIXTUREVALUEKEY"',
+    'PASSWORD@="$ABCDEFGHIJKLMNOPQ_KEY"',
 ])
 def test_shell_literals_and_other_values_stay_refused(repo, line):
     refused(change(repo, {"run.sh": "true\n"}, {"run.sh": f"true\n{line}\n"}))
+
+
+@pytest.mark.parametrize("opener", ["<<'EOF'", '<<"EOF"', "<<\\EOF", "<<EOF"])
+@pytest.mark.parametrize("name,pad", [("run.sh", ""), (".github/workflows/run.yml", "          ")])
+def test_value_in_a_here_document_stays_refused(repo, opener, name, pad):
+    """A quoted here-document writes "$NAME" as text, so it may be a value."""
+    body = [f"cat > output.env {opener}", 'PASSWORD@="$FIXTURE_VALUE_123456"', "EOF"]
+    refused(change(repo, {name: "true\n"}, {name: "true\n" + "".join(f"{pad}{line}\n" for line in body)}))
 
 
 def test_shell_rule_does_not_apply_to_other_file_types(repo):
@@ -234,7 +250,8 @@ def test_shell_rule_does_not_apply_to_other_file_types(repo):
 def test_shell_recognizer_is_linear_on_long_input():
     import time
     started = time.perf_counter()
-    for probe in ("A" * 200_000 + '="', 'T="' + "${A:-" * 40_000, 'GH_TOKEN="$' + "A" * 200_000):
+    for probe in ("A" * 200_000 + '="', 'T="' + "${A_KEY:-" * 40_000, 'GH_TOKEN="$' + "A" * 200_000,
+                  'GH_TOKEN="$' + "AB_" * 70_000, 'X_TOKEN="$' + "ABCDEFGH_" * 20_000):
         assert judge._SHELL_REFERENCE_ASSIGNMENT.search(probe) is None
     assert time.perf_counter() - started < 2.0
 
