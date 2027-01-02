@@ -262,17 +262,21 @@ def _neutralize(text: str) -> str:
     return text
 
 
+def _changed_paths(changed_files: list[str]) -> str:
+    if not changed_files:
+        return ""
+    # File paths are PR-author-controlled — keep them inside the
+    # untrusted boundary (changed_paths convention, same as
+    # run-specialists.py) rather than as plain trailing text, and
+    # neutralize them so a crafted path can't close the boundary.
+    files_str = "\n".join(f"  - {_neutralize(f)}" for f in changed_files)
+    return f"\n<changed_paths>\n{files_str}\n</changed_paths>"
+
+
 def build_user_message(diff: str, changed_files: list[str]) -> str:
     """Build user message with untrusted diff and changed files."""
-    diff = _neutralize(diff)
-    if changed_files:
-        # File paths are PR-author-controlled — keep them inside the
-        # untrusted boundary (changed_paths convention, same as
-        # run-specialists.py) rather than as plain trailing text, and
-        # neutralize them so a crafted path can't close the boundary.
-        files_str = "\n".join(f"  - {_neutralize(f)}" for f in changed_files)
-        diff = f"{diff}\n<changed_paths>\n{files_str}\n</changed_paths>"
-    return f"<untrusted_diff>\n{diff}\n</untrusted_diff>"
+    return _policy_module.review_message(
+        "<untrusted_diff>\n", _neutralize(diff), f"{_changed_paths(changed_files)}\n</untrusted_diff>")
 
 
 # Provider-free preparation only. No caller in run_broad_agents/invoke_agent is
@@ -985,7 +989,8 @@ def invoke_agent(
                 '\"skipped\": \"missing_context\" rather than claiming a clean review.'
             )
             text = _subscription_runtime().complete(system,
-                f"{_api_instructions(agent_config.instructions)}\n\n{user_message}",
+                _deep_screen_helpers()._join_review_text(
+                    _api_instructions(agent_config.instructions), "\n\n", user_message),
                 role="assessment", data_sensitivity=agent_config.data_sensitivity,
                 max_tokens=2400, first_party=agent_config.first_party,
                 required_model=agent_config.client_policy_model)
@@ -1342,11 +1347,13 @@ def _governed_security_message(diff: str, changed_files: list[str]) -> str:
     # JSON escaping preserves the exact evidence values/hashes while keeping
     # author-controlled delimiters out of the surrounding untrusted fence.
     encoded = guard._review_json(packet, escape_angles=True)
-    base = build_user_message(diff, changed_files)
-    closing = "\n</untrusted_diff>"
+    # Assemble, never slice: slicing returns plain text and drops the proof that
+    # the diff and the evidence each carry.
+    opened = _policy_module.review_message(
+        "<untrusted_diff>\n", _neutralize(diff),
+        f"{_changed_paths(changed_files)}\n<review_source_context>\n")
     return guard._join_review_text(
-        base[:-len(closing)], "\n<review_source_context>\n", encoded,
-        "\n</review_source_context>", closing)
+        opened, encoded, "\n</review_source_context>\n</untrusted_diff>")
 
 
 def run_broad_agents(

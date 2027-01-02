@@ -659,6 +659,41 @@ class ReviewInputError(ValueError):
 _REVIEW_PACKET_GUARD = None
 _REVIEW_SOURCE_TYPE = None
 _REVIEW_TEXT_JOIN = None
+_REVIEW_DIFF_PROOF = None
+
+
+def _load_review_guard():
+    """Load the judge's own screen and source proofs once from this tree."""
+    global _REVIEW_PACKET_GUARD, _REVIEW_SOURCE_TYPE, _REVIEW_TEXT_JOIN, _REVIEW_DIFF_PROOF
+    if _REVIEW_PACKET_GUARD is not None:
+        return
+    path = REVIEW_ROUTING_ROOT / "scripts/run-judge.py"
+    spec = importlib.util.spec_from_file_location("_review_wire_guard", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("guard unavailable")
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected -- fixed trusted path in this tree, loaded from verified bytes without a bytecode cache
+    _REVIEW_SOURCE_TYPE = module._VerifiedSourceText
+    _REVIEW_TEXT_JOIN = module._join_review_text
+    _REVIEW_DIFF_PROOF = module._review_diff_text
+    # Broad roles run concurrently. Publish the readiness sentinel
+    # only after every immutable companion reference is available.
+    _REVIEW_PACKET_GUARD = module._require_safe_packet
+
+
+def review_message(before, diff, after):
+    """Assemble ``before + diff + after``, keeping proofs found for the diff.
+
+    The text is always exactly that concatenation. Proof is extra evidence for
+    ``admit_review_wire``: when none can be made, the same plain text is
+    screened exactly as strictly as before.
+    """
+    try:
+        _load_review_guard()
+        return _REVIEW_TEXT_JOIN(before, _REVIEW_DIFF_PROOF(diff), after)
+    except (OSError, ValueError, TypeError, ImportError, AttributeError, SyntaxError, RuntimeError,
+            subprocess.SubprocessError):
+        return before + diff + after
 
 
 def admit_review_wire(payload, *, proved_value=None):
@@ -680,19 +715,7 @@ def admit_review_wire(payload, *, proved_value=None):
                 result[key] = child
             return result
         value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
-        global _REVIEW_PACKET_GUARD, _REVIEW_SOURCE_TYPE, _REVIEW_TEXT_JOIN
-        if _REVIEW_PACKET_GUARD is None:
-            path = REVIEW_ROUTING_ROOT / "scripts/run-judge.py"
-            spec = importlib.util.spec_from_file_location("_review_wire_guard", path)
-            if spec is None or spec.loader is None:
-                raise ValueError("guard unavailable")
-            module = importlib.util.module_from_spec(spec)
-            exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected -- fixed trusted path in this tree, loaded from verified bytes without a bytecode cache
-            _REVIEW_SOURCE_TYPE = module._VerifiedSourceText
-            _REVIEW_TEXT_JOIN = module._join_review_text
-            # Broad roles run concurrently. Publish the readiness sentinel
-            # only after both immutable companion references are available.
-            _REVIEW_PACKET_GUARD = module._require_safe_packet
+        _load_review_guard()
         if proved_value is not None:
             def freeze(item):
                 if isinstance(item, str):
