@@ -459,6 +459,7 @@ _exclude:
   - docs/managed-settings-allowlist.md
   - docs/egress-allowlist.md
   - tests/test_security_assurance_reusables.py
+  - tests/test_secret_scan_unchecked.py
   # Template-internal master content — present only in the master's
   # distribution copy (templates/ai-starter-pack/), declared TEMPLATE_ONLY in
   # scripts/check-pack-mirror-drift.py. Excluded so a render of the template
