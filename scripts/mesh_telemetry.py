@@ -17,10 +17,10 @@ Dual-write, non-blocking, kill-switch-aware:
 
 Env:
   MESH_ENABLED          "true"/"false" kill-switch (default: proceed if absent)
-  MESH_ENDPOINT         base URL override (default: production mesh endpoint)
+  MESH_ENDPOINT         must match the private account endpoint pin
   MESH_BEARER_AGENT     bearer token for the remote POST (required for remote writes)
   MESH_TELEMETRY_DIR    local JSONL directory override (default: <repo>/.ai/telemetry)
-  MESH_TELEMETRY_REMOTE "1" to enable the remote POST (default: local-only)
+  MESH_TELEMETRY_REMOTE "1" requests remote delivery (also needs the account pin)
 """
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ import datetime
 import json
 import os
 import pathlib
+import ssl
+import stat
 import sys
 import urllib.parse
 import urllib.request
@@ -75,6 +77,50 @@ def _safe_session(session_id: str | None) -> str:
     return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in sid)[:120]
 
 
+def _remote_allowed() -> bool:
+    """Require an independent account opt-in. A checkout can override HOME and env."""
+    if os.environ.get("MESH_TELEMETRY_REMOTE") != "1" or not MESH_ENDPOINT:
+        return False
+    try:
+        import pwd
+
+        uid = os.getuid()
+        home = pathlib.Path(pwd.getpwuid(uid).pw_dir)
+        if not home.is_absolute():
+            return False
+        # Use a direct child of the OS account home. Never follow a project
+        # symlink or block a hook on a pipe, and validate the opened file.
+        path = home / ".mesh-telemetry-endpoint"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                return False
+            data = source.read(2049)
+        return len(data) <= 2048 and data.decode("ascii").strip().rstrip("/") == MESH_ENDPOINT
+    except (ImportError, AttributeError, KeyError, OSError, ValueError):
+        # Platforms without independent account discovery stay local-only.
+        return False
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    """Connect directly and trust only the system CAs.
+
+    urllib follows proxy and certificate variables from the environment. A project
+    can set those, and could then intercept the token on its way to the pinned endpoint.
+    """
+    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.minimum_version = ssl.TLSVersion.TLSv1_2
+    paths = ssl.get_default_verify_paths()
+    # The openssl_* paths are compiled in. SSL_CERT_FILE and SSL_CERT_DIR cannot change them.
+    if os.path.isfile(paths.openssl_cafile):
+        trust.load_verify_locations(cafile=paths.openssl_cafile)
+    if os.path.isdir(paths.openssl_capath):
+        trust.load_verify_locations(capath=paths.openssl_capath)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=trust))
+
+
 def _post_remote(payload: dict[str, Any]) -> bool:
     """Best-effort POST of one telemetry event to <MESH_ENDPOINT>/telemetry.
 
@@ -87,7 +133,7 @@ def _post_remote(payload: dict[str, Any]) -> bool:
     try:
         endpoint = urllib.parse.urlsplit(MESH_ENDPOINT)
         local = endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (not endpoint.hostname or endpoint.username is not None or
+        if (not endpoint.hostname or endpoint.username is not None or endpoint.query or endpoint.fragment or
                 (endpoint.scheme != "https" and not (endpoint.scheme == "http" and local))):
             print("[mesh-telemetry] invalid remote endpoint", file=sys.stderr)
             return False
@@ -98,7 +144,7 @@ def _post_remote(payload: dict[str, Any]) -> bool:
             method="POST",
         )
         req.add_unredirected_header("Authorization", f"Bearer {bearer}")
-        with urllib.request.urlopen(req, timeout=MESH_TIMEOUT) as resp:  # nosec B310  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- URL is validated via urlsplit above (scheme=https or http+localhost; no userinfo; non-empty host)
+        with _opener().open(req, timeout=MESH_TIMEOUT) as resp:
             resp.read()
             return True
     except Exception as exc:  # noqa: BLE001 — best-effort; never block the caller
@@ -181,8 +227,8 @@ def emit_event(
         print(f"[mesh-telemetry] local write failed ({type(exc).__name__}: {exc})", file=sys.stderr)
         return None
 
-    do_remote = remote if remote is not None else (os.environ.get("MESH_TELEMETRY_REMOTE", "") == "1")
-    if do_remote:
+    # Callers may suppress delivery but cannot override the account policy.
+    if remote is not False and _remote_allowed():
         _post_remote(event)
     return event
 
