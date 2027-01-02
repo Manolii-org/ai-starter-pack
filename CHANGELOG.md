@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.
+
+- `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.
+
+- Consumers without a `code_owner` no longer receive a `.github/CODEOWNERS`. That file would have taken precedence over an existing root or `docs/` CODEOWNERS. Files that already exist are not changed.
+
 - `monitor-litellm.yml` keeps one up-to-date issue per outage. Before, every failing check added a comment (one every three hours) and copied up to 200 characters of the proxy's response into it. The issue now shows the HTTP status and a plain reason, such as a rejected key or a spend limit, and no response text. Labels, titles, schedule and recovery are unchanged. Instances get this on their next `copier update`.
 
 - `docs/ci-cost-conventions.md` gains rules for monitors, gates and generated PRs: waiting is not failing, one issue per outage, name the fault without copying its contents, and close replaced PRs only after carrying over their data. Guidance only.
@@ -11,10 +17,6 @@
 - The pack's own gate passes in managed cloud sessions. 30 tests failed there because the host passes Git proxy and certificate settings through the environment, and the tests inherited them. The tests now set up their own Git settings. The installer and the mirror refresh still refuse injected settings. Pack tests only.
 
 - The security deep-dive reads its evidence on git 2.43, the version in Ubuntu 24.04. Before, it passed an option that git 2.43 rejects, so every read failed. It now uses the portable setting and blocks all git transport, and a test proves that a missing object is never downloaded.
-
-- `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.
-
-- Consumers without a `code_owner` no longer receive a `.github/CODEOWNERS`. That file would have taken precedence over an existing root or `docs/` CODEOWNERS. Files that already exist are not changed.
 
 - Muse Code no longer reviews a change it may have written. Before, only the hand-over of a Codex-written change checked this, so Muse could review its own work whenever Codex was out of capacity. The Muse worker now checks for every caller: it reads the authoring trailers in the PR body and every commit, and posts nothing (`reviewed` stays `false`) if Muse is named, an author cannot be named (for example `X-Originating-Agent: managed-cli` alone), or the history cannot be read completely. Such a change waits for another reviewer. Consumers get this when they move the pin of `muse-fallback-review-reusable.yml`.
 
