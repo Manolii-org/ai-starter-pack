@@ -193,6 +193,12 @@ def selected_review_roles(environ=None):
     return result
 
 
+def subscription_security_roles(environ=None):
+    """Required security roles the controller admitted for this change in a guest."""
+    metadata = _guest_metadata(os.environ if environ is None else environ)
+    return set(metadata.get("subscription_security_roles", []))
+
+
 def admitted_reviewers(manifest):
     """Roles a manifest admits on the direct-review route.
 

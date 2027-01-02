@@ -13,9 +13,14 @@ FIELDS = frozenset({"schema", "repository", "pull_request", "base_sha", "head_sh
                     "data_sensitivity", "reasoning_effort", "controller_run_id",
                     "controller_run_attempt", "selected_roles"})
 ROLES = frozenset({"assessment", "triage", "critic", "judge", "implementation", "autofix"})
-# Optional: owner-declared paths left out of the model-reviewed diff. Absent
-# means none, so hosts that predate it stay valid.
-OPTIONAL_FIELDS = frozenset({"review_exclude_paths"})
+# Optional, and absent means none, so hosts that predate them stay valid:
+# owner-declared paths left out of the model-reviewed diff, and the required
+# security roles this transport may run for this change.
+OPTIONAL_FIELDS = frozenset({"review_exclude_paths", "subscription_security_roles"})
+# The required security roles that an owner can move to the subscription: each
+# reads only the diff. ``sast-scan`` and ``security-deep-dive`` judge scanner
+# evidence that this transport does not carry, so they are always held.
+SUBSCRIPTION_SECURITY_ROLES = frozenset({"security-boundary-test", "shell-security"})
 MAX_GLOBS = 32
 MAX_GLOB_CHARS = 200
 # Never excluded, whatever the owner's globs say: CI, agent and instruction
@@ -141,12 +146,19 @@ def _constant(_value):
     raise ValueError("subscription_context_unavailable")
 
 
+def valid_security_roles(roles):
+    return (isinstance(roles, list) and not any(not isinstance(v, str) for v in roles)
+            and len({*roles}) == len(roles) and not {*roles} - SUBSCRIPTION_SECURITY_ROLES)
+
+
 def _valid_lists(value):
     roles = value["selected_roles"]
     return (isinstance(roles, list) and len(roles) <= 100
             and all(isinstance(v, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", v) for v in roles)
             and len(set(roles)) == len(roles)
-            and valid_globs(value.get("review_exclude_paths", [])))
+            and valid_globs(value.get("review_exclude_paths", []))
+            and valid_security_roles(value.get("subscription_security_roles", []))
+            and not set(value.get("subscription_security_roles", [])) - set(roles))
 
 
 def read_context(path=CONTEXT, environ=None):

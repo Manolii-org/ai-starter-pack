@@ -955,6 +955,79 @@ def test_muse_never_gets_a_change_it_may_have_written(body, pages, handed_over):
     assert bool(worker.muse_handoff(TARGET, held)) is handed_over
 
 
+SECURITY_ROLES = ["security-boundary-test", "shell-security"]
+CLAUDE = "start\n\nX-Originating-Agent: claude-web"
+
+
+@pytest.mark.parametrize(("body", "pages", "admitted"), [
+    ("plain", _history("by a person"), True),
+    ("X-Originating-Agent: claude-web", _history(CLAUDE, "more"), True),
+    ("X-Originating-Agent: muse", _history("more"), True),
+    # Codex wrote part of it: in the body, the head commit or an earlier commit.
+    ("X-Originating-Agent: codex", _history(CLAUDE), False),
+    ("plain", _history(CLAUDE, CODEX), False),
+    ("plain", _history(CODEX, CLAUDE), False),
+    ("X-Authoring-Provider: codex", _history(CLAUDE), False),
+    # The author cannot be named.
+    ("X-Originating-Agent: managed-cli", _history(CLAUDE), False),
+    ("plain", _history(CLAUDE, "[autofix] repair the check"), False),
+    # The history or the description cannot be read completely.
+    ("x" * 9 + worker.TRUNCATED, _history(CLAUDE), False),
+    (None, _history(CLAUDE), False),
+    ("plain", _history(*["start"] * 250), False),
+    ("plain", [], False),
+    ("plain", None, False),
+    ("plain", worker.Incomplete("github_rate_limited"), False),
+    ("plain", OSError("reset"), False),
+])
+def test_codex_never_security_reviews_a_change_it_may_have_written(body, pages, admitted):
+    roles = worker.admitted_security_roles(
+        _History(pages), TARGET, {"subscription_security_roles": SECURITY_ROLES}, {"body": body})
+    assert list(roles) == (SECURITY_ROLES if admitted else [])
+
+
+def test_security_roles_stay_held_when_the_description_was_not_read():
+    config = {"subscription_security_roles": SECURITY_ROLES}
+    assert worker.admitted_security_roles(_History(_history(CLAUDE)), TARGET, config, None) == ()
+
+
+def test_an_owner_who_moves_no_security_role_reads_no_commit_history():
+    github = _History(_history(CLAUDE))
+    assert worker.admitted_security_roles(github, TARGET, {}, {"body": "plain"}) == () and github.routes == []
+
+
+@pytest.mark.parametrize("bad", ["shell-security", ["shell-security"] * 2, ["sast-scan"], ["security-deep-dive"],
+                                 ["scope-adherence"], [None], [{}], None], ids=repr)
+def test_the_policy_refuses_a_security_role_that_cannot_run_here(bad, monkeypatch, tmp_path):
+    value = json.loads(worker._policy_path().read_text(encoding="utf-8"))
+    path = tmp_path / "policy.json"
+    monkeypatch.setattr(worker, "_policy_path", lambda: path)
+    path.write_text(json.dumps({**value, "subscription_security_roles": SECURITY_ROLES}))
+    assert worker.policy()["subscription_security_roles"] == SECURITY_ROLES
+    path.write_text(json.dumps({**value, "subscription_security_roles": bad}))
+    with pytest.raises(worker.Incomplete, match="controller_policy_invalid"):
+        worker.policy()
+
+
+@pytest.mark.parametrize(("message", "admitted"), [(CLAUDE, ["shell-security"]), (CODEX, [])])
+def test_only_the_assessment_context_carries_the_admitted_security_roles(harness, monkeypatch, message, admitted):
+    run, _, outputs, _ = harness
+    config = {**worker.policy(), "subscription_security_roles": ["shell-security"]}
+    monkeypatch.setattr(worker, "policy", lambda: config)
+    monkeypatch.setattr(FakeGitHub, "pages", lambda self, route: _history(message), raising=False)
+    seen = {}
+
+    def guest(image, source, broker_dir, context_file, candidates, value, *, seconds):
+        seen[value["role"]] = value
+        return outputs[value["role"]]
+    result, _ = run(guest=guest, pr_meta={"title": "t", "body": "plain"})
+    assert result["state"] == "completed"
+    assert seen["assessment"]["subscription_security_roles"] == admitted
+    assert seen["assessment"]["selected_roles"] == sorted([*config["roster"], *admitted])
+    assert seen["judge"]["subscription_security_roles"] == []
+    assert seen["judge"]["selected_roles"] == ["scope-adherence"]
+
+
 def test_the_default_order_reads_no_commit_history():
     github = _History(_history(CODEX))
     worker.independence_hold(github, TARGET, {}, {"body": "plain"})
