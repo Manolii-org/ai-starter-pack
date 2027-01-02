@@ -16,6 +16,8 @@
 
 - The pack's own gate passes in managed cloud sessions. 30 tests failed there because the host passes Git proxy and certificate settings through the environment, and the tests inherited them. The tests now set up their own Git settings. The installer and the mirror refresh still refuse injected settings. Pack tests only.
 
+- The security deep-dive reads its evidence on git 2.43, the version in Ubuntu 24.04. Before, it passed an option that git 2.43 rejects, so every read failed. It now uses the portable setting and blocks all git transport, and a test proves that a missing object is never downloaded.
+
 - `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.
 
 - Consumers without a `code_owner` no longer receive a `.github/CODEOWNERS`. That file would have taken precedence over an existing root or `docs/` CODEOWNERS. Files that already exist are not changed.
