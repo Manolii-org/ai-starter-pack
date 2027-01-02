@@ -1,9 +1,4 @@
 # Consumer-owned review routing rendered from the AI Starter Pack.
-# The pack's own CODEOWNERS never renders into a consumer.
-{% if code_owner %}
+# The pack's own CODEOWNERS never renders into a consumer, and this file renders
+# only when code_owner is set (see _exclude in copier.yml).
 * {{ code_owner }}
-{% else %}
-# No default reviewer is invented. Re-render or update with:
-#   copier update --data code_owner=@user-or-org/team
-# GitHub accepts users and organisation teams; ownership remains unassigned until set.
-{% endif %}
