@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `secret-scan-reusable.yml` can report secrets it could not check. With `engine: trufflehog`, the default drops a result when the provider cannot be asked (timeout, DNS, refused connection), so a pass looks the same whether a credential was refused or never checked. Set `trufflehog_report_unchecked: true` to list those results by file and line, warn, and add both totals to the run summary. A verified secret or an incomplete scan still fails. Off by default; consumers opt in when they move the pin.
+
 - **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.
 
 - `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.
