@@ -33,7 +33,7 @@ MAX_LIST_ITEMS = 1024
 MAX_TARGET_ITEMS = 256
 MAX_JSON_INPUT_BYTES = 10 * 1024 * 1024
 MAX_JSON_DEPTH = 128
-MAX_CHANGED_FILES = 4096
+MAX_CHANGED_FILES = 8192  # A move counts twice, once for each path.
 MAX_PATH_CHARS = 1024
 _IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -812,8 +812,13 @@ def build_impact(
     config = compile_integration_config(component_map, map_path=map_path, generated_path=generated_path)
     integration = _integration_module()
     executable = _executable(component_map)
+    base_config = None if base_map is None else compile_integration_config(
+        base_map, map_path=map_path, generated_path=generated_path
+    )
     map_changed = base_map is not None and canonical_digest(base_map) != canonical_digest(component_map)
-    known = integration.select_surfaces(config, changed + [map_path] * map_changed, explicit)
+    known = integration.select_surfaces(
+        config, changed + [map_path] * map_changed, explicit, other_side=base_config
+    )
     direct = _direct_matches(component_map, executable, changed)
     reasons = _selection_reasons(component_map, known, direct, explicit)
     blocked = bool(known.unknown)

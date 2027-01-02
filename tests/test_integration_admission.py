@@ -35,7 +35,7 @@ def evidence_item(**changes) -> dict:
     item = {
         "schema_version": 2, "repository": "o/r", "installation_id": "7", "tree_oid": "tree",
         "test_contract_digest": "contract", "producer_version": PRODUCER, "surface": "api",
-        "input_closure_digest": "input", "execution_environment": "unspecified",
+        "input_closure_digest": "input", "execution_environment": "runner-a",
         "verdict": "executed_pass", "issued_at": stamp(NOW - timedelta(hours=1)),
         "expires_at": stamp(NOW + timedelta(days=1)), "run_id": "101", "run_attempt": 1,
     }
@@ -43,10 +43,16 @@ def evidence_item(**changes) -> dict:
     return {key: value for key, value in item.items() if value is not None}
 
 
+def digests(*items: dict) -> set[str]:
+    return {module.evidence_digest(item) for item in items}
+
+
 def judge(evidence: dict, **changes):
+    """Judge one item whose producer the caller verified, unless `changes` says otherwise."""
     arguments = {
         "repository": "o/r", "installation_id": "7", "tree_oid": "tree", "contract": "contract",
         "surface": "api", "input_digest": "input", "accepted_producers": {PRODUCER}, "now": NOW,
+        "execution_environment": "runner-a", "authenticated": digests(evidence),
     }
     return module.validate_evidence(evidence, **{**arguments, **changes})
 
@@ -55,6 +61,7 @@ def plan_for(root: Path, value: dict, changed: list[str], evidence=(), **changes
     arguments = {
         "repository": "o/r", "installation_id": "7", "tree_oid": "tree",
         "accepted_producers": {PRODUCER}, "now": NOW,
+        "execution_environment": "runner-a", "authenticated": digests(*evidence),
     }
     return module.build_plan(root, value, changed, list(evidence), **{**arguments, **changes})
 
@@ -113,6 +120,20 @@ def test_unknown_path_blocks() -> None:
     affected, unknown = module.affected_surfaces(config(), ["mystery/file"])
     assert affected == set()
     assert unknown == ["mystery/file"]
+
+
+def test_an_unmapped_file_blocks_beside_a_global_change_unless_the_change_maps_it() -> None:
+    value = config()
+    assert module.select_surfaces(value, ["lock", "web/new.ts"]).unknown == ("web/new.ts",)
+    web = {**value["surfaces"]["schema"], "paths": ["web/**"]}
+    larger = {**value, "surfaces": {**value["surfaces"], "web": web}}
+    added = module.select_surfaces(value, ["lock", "web/new.ts"], other_side=larger)
+    removed = module.select_surfaces(larger, ["lock", "web/old.ts"], other_side=value)
+    for selection, surfaces in ((added, {"api", "schema"}), (removed, {"api", "schema", "web"})):
+        assert (selection.unknown, selection.test) == ((), surfaces)
+    # Ownership on the other side does not matter when the change selects only part of the work.
+    assert module.select_surfaces(value, ["web/new.ts"], other_side=larger).unknown == ("web/new.ts",)
+    assert module.select_surfaces({**value, "unknown_paths": "all"}, ["lock", "web/new.ts"]).unknown == ()
 
 
 def test_unknown_path_can_conservatively_select_all() -> None:
@@ -229,7 +250,7 @@ def test_evidence_written_before_expiry_existed_is_history_not_proof() -> None:
     assert decision == module.EvidenceDecision(False, "evidence schema 1 has no expiry; kept as history only")
 
 
-def test_producer_must_be_immutable_current_and_authenticated_where_required() -> None:
+def test_producer_must_be_immutable_current_and_authenticated() -> None:
     moving = judge(evidence_item(producer_version="v1"), accepted_producers={"v1"})
     assert moving == module.EvidenceDecision(False, "producer is not immutable")
     item = evidence_item()
@@ -237,10 +258,84 @@ def test_producer_must_be_immutable_current_and_authenticated_where_required() -
         assert judge(item, revoked_runs=revoked) == module.EvidenceDecision(False, "producer run revoked")
     assert judge(item, revoked_runs={"101/2", "202"}).reusable
     assert judge(item, authenticated=set()) == module.EvidenceDecision(False, "producer not authenticated")
-    assert judge(item, authenticated={module.evidence_digest(item)}).reusable
     # A verified digest does not cover the same item with one field changed.
     altered = {**item, "run_attempt": 2}
-    assert not judge(altered, authenticated={module.evidence_digest(item)}).reusable
+    assert not judge(altered, authenticated=digests(item)).reusable
+
+
+def test_a_caller_that_names_no_trust_or_environment_reuses_nothing(tmp_path: Path) -> None:
+    write_repo(tmp_path)
+    value = config()
+    item = current_evidence(tmp_path, value, "api")
+    plan = module.build_plan(
+        tmp_path, value, ["api/a.py"], [item], repository="o/r", installation_id="7", tree_oid="tree",
+        accepted_producers={PRODUCER}, now=NOW, execution_environment="runner-a",
+    )
+    assert plan["rejected_evidence"] == [{"surface": "api", "reason": "producer not authenticated"}]
+    unnamed = judge(
+        evidence_item(execution_environment="unspecified"), execution_environment=module.UNNAMED_ENVIRONMENT,
+    )
+    assert unnamed == module.EvidenceDecision(False, "this plan does not name its execution environment")
+
+
+@pytest.mark.parametrize("entry", [
+    "101/attempts/1", "https://github.com/o/r/actions/runs/101", "101-1", "101 ", "0101", "101/", "101/0", "#101",
+])
+def test_a_revocation_that_could_never_match_stops_the_plan(entry: str) -> None:
+    with pytest.raises(module.AdmissionError, match="run_id or run_id/attempt"):
+        judge(evidence_item(), revoked_runs={entry})
+
+
+@pytest.mark.parametrize("entry", ["a" * 63, "A" * 64, "sha256:" + "a" * 64, "a" * 64 + "\n"])
+def test_a_trust_entry_that_could_never_match_stops_the_plan(entry: str) -> None:
+    with pytest.raises(module.AdmissionError, match="lowercase SHA-256"):
+        judge(evidence_item(), authenticated={entry})
+
+
+@pytest.mark.parametrize(("other", "reused"), [
+    ({"verdict": "executed_fail", "run_attempt": 2, "issued_at": stamp(NOW)}, False),
+    ({"verdict": "cancelled", "run_id": "202", "issued_at": stamp(NOW)}, False),
+    ({"verdict": "executed_fail", "run_id": "202"}, False),  # Issued in the same second.
+    ({"verdict": "revoked", "issued_at": stamp(NOW - timedelta(days=1))}, False),  # The pass's own run.
+    ({"verdict": "executed_fail", "run_id": "202", "issued_at": "yesterday"}, False),
+    ({"verdict": "executed_fail", "run_id": "99", "issued_at": stamp(NOW - timedelta(hours=2))}, True),
+    ({"verdict": "executed_fail", "run_id": "202", "issued_at": stamp(NOW), "input_closure_digest": "old"}, True),
+    ({"verdict": "executed_fail", "run_id": "202", "issued_at": stamp(NOW), "execution_environment": "b"}, True),
+])
+def test_a_later_result_for_the_same_work_outranks_a_pass(tmp_path: Path, other: dict, reused: bool) -> None:
+    write_repo(tmp_path)
+    value = config()
+    passed = current_evidence(tmp_path, value, "api")
+    record = {**passed, **other}
+    for items in ([passed, record], [record, passed]):
+        # Order does not matter, and neither does whether anyone verified the newer record.
+        for trusted in (digests(passed), digests(passed, record)):
+            plan = plan_for(tmp_path, value, ["api/a.py"], items, authenticated=trusted)
+            assert (plan["surfaces"]["api"]["verdict"] == "reused_exact_pass") is reused
+            assert len(plan["rejected_evidence"]) == (1 if reused else 2)
+
+
+def test_reused_surface_names_the_evidence_it_relies_on(tmp_path: Path) -> None:
+    write_repo(tmp_path)
+    value = config()
+    item = current_evidence(tmp_path, value, "api")
+    plan = plan_for(tmp_path, value, ["api/a.py"], [item])
+    assert plan["surfaces"]["api"]["evidence"] == {
+        "digest": module.evidence_digest(item), "run_id": "101", "run_attempt": 1,
+        "issued_at": item["issued_at"], "expires_at": item["expires_at"],
+    }
+
+
+def test_digest_command_prints_what_the_caller_must_list(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    path = tmp_path / "item.json"
+    path.write_text(json.dumps(evidence_item(), indent=4))
+    assert module.main(["digest", str(path)]) == 0
+    assert capsys.readouterr().out.strip() == module.evidence_digest(evidence_item())
+    for unusable in ("[]", "{", json.dumps(evidence_item(run_id=None))):
+        path.write_text(unusable)
+        assert module.main(["digest", str(path)]) == 2
+    with pytest.raises(SystemExit):
+        module.main(["contract"])
 
 
 def test_plan_reuses_exact_evidence_and_executes_remaining_lane(tmp_path: Path) -> None:
@@ -297,6 +392,45 @@ def test_undeclared_file_change_invalidates_composed_evidence(tmp_path: Path) ->
     (tmp_path / "Makefile").write_text("two")
     plan = plan_for(tmp_path, value, ["Makefile"], [evidence], tree_oid="new")
     assert plan["surfaces"]["api"]["verdict"] == "execution_required"
+
+
+def test_selection_and_identity_agree_on_files_no_surface_owns(tmp_path: Path) -> None:
+    """Listing a file as an input does not own it, so it can still affect every surface."""
+    write_repo(tmp_path)
+    value = {**config(), "unknown_paths": "all"}
+    evidence = [current_evidence(tmp_path, value, name) for name in ("api", "schema")]
+    (tmp_path / "shared/a").write_text("changed")
+    plan = plan_for(tmp_path, value, ["shared/a"], evidence)
+    assert plan["selection"]["test"] == ["schema", "api"]
+    assert {item["verdict"] for item in plan["surfaces"].values()} == {"execution_required"}
+
+
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_a_changed_file_git_does_not_track_yet_ends_reuse(tmp_path: Path, kind: str) -> None:
+    write_repo(tmp_path)
+    value = config()
+    evidence = current_evidence(tmp_path, value, "api")
+    new = tmp_path / "api/new.py"
+    new.write_text("new") if kind == "file" else new.symlink_to("a.py")
+    assert plan_for(tmp_path, value, ["api/new.py"], [evidence])["surfaces"]["api"]["verdict"] == "execution_required"
+    # A removed file is not on disk, and its absence is already part of the identity.
+    assert plan_for(tmp_path, value, ["api/gone.py"], [evidence])["surfaces"]["api"]["verdict"] == "reused_exact_pass"
+
+
+def test_tracked_files_in_the_work_directory_are_identified_by_commit(tmp_path: Path) -> None:
+    """The workflow clears this directory before it plans."""
+    write_repo(tmp_path)
+    value = config()
+    reserved = tmp_path / module.WORK_DIRECTORY
+    reserved.mkdir()
+    (reserved / "README.md").write_text("one")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    before = module.surface_input_digest(tmp_path, value, "api", module.git_files(tmp_path))
+    (reserved / "README.md").unlink()
+    assert module.surface_input_digest(tmp_path, value, "api", module.git_files(tmp_path)) == before
+    (reserved / "README.md").write_text("two")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    assert module.surface_input_digest(tmp_path, value, "api", module.git_files(tmp_path)) != before
 
 
 def test_executable_mode_change_invalidates_composed_evidence(tmp_path: Path) -> None:

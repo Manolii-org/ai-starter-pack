@@ -13,8 +13,10 @@ the surface's complete `input_closure_digest` is unchanged. Reused evidence can 
 other reused evidence as its producer.
 
 The input closure covers the surface, everything that can affect it, the global
-invalidators, and every tracked file that no surface declares. Nobody has said what an
-undeclared file affects, so a change to one ends composed reuse.
+invalidators, and every tracked file that no surface owns. Nobody has said what an
+unowned file affects, so a change to one ends composed reuse. Naming a file under `inputs`
+adds it to that surface's closure but does not own it. A changed file that git does not track
+yet counts too.
 
 ## Evidence
 
@@ -28,7 +30,7 @@ allowed:
 | `surface`, `test_contract_digest`, `input_closure_digest` | What was checked, by which contract, over which inputs |
 | `tree_oid` | The tree the run checked out |
 | `producer_version` | Immutable producer identity: a full commit SHA or a SHA-256 digest |
-| `execution_environment` | Runner image and toolchain identity |
+| `execution_environment` | Runner image and toolchain identity, such as an image digest |
 | `verdict` | `executed_pass` |
 | `issued_at`, `expires_at` | UTC, `YYYY-MM-DDTHH:MM:SSZ`, at most 7 days apart |
 | `run_id`, `run_attempt` | The original run, never a run that reused an earlier result |
@@ -39,10 +41,25 @@ or from a producer the caller did not accept. Each refusal is listed in the plan
 `rejected_evidence`, and the surface gets a fresh run. Evidence without an expiry (schema 1)
 stays readable as history and is never reused.
 
-The reusable workflow also needs proof of origin. The caller verifies who produced each item
-and lists its digest in `authenticated_evidence_json`. The default is an empty list, so
-nothing is reused until a caller does that work. `revoked_runs_json` names runs to refuse.
-An unreadable list stops the plan.
+Reuse also needs three things from the caller. Without any one of them every check runs fresh:
+
+- **Proof of origin.** Verify who produced each item, then list its digest in
+  `authenticated_evidence_json`. Get the digest from
+  `python3 scripts/ci/integration_admission.py digest item.json`. It is the SHA-256 of the
+  item as JSON with sorted keys, no spaces, non-ASCII characters escaped and no final newline.
+- **A named environment.** Set `execution_environment` to something that changes when the
+  image or toolchain does. A label such as `ubuntu-latest` is not enough and is never assumed.
+- **Revocations.** List runs to refuse in `revoked_runs_json`, as `run_id` or
+  `run_id/attempt`.
+
+An unreadable list, or an entry in another form, stops the plan. It is never treated as empty.
+
+A later record for the same work that is not a pass outranks an earlier pass, whether or not
+anyone verified it. So does a record that revokes the pass's own run. Pass the failures you
+know about, not only the passes.
+
+"Re-run failed jobs" keeps the first plan. The verdict checks the expiry of reused evidence
+again, but it cannot see a new revocation: after revoking a run, re-run all jobs.
 
 ## Plan
 
@@ -56,7 +73,12 @@ prerequisites its own surfaces need, in dependency order, even when another lane
 them or a previous pass was reused. A reused pass proves the prerequisite works. It does not
 put its output on the runner.
 
-An unmapped file blocks the plan. A blocked plan has no lanes and no selection, and
+An unmapped file blocks the plan, unless the same change edits a global invalidator and
+either the trusted or the proposed config owns the file. That exception lets one change add or
+remove a surface with its files. Every trusted surface then runs. A new surface's own commands
+run from the next change on, once the base has them.
+
+A blocked plan has no lanes and no selection, and
 `full_validation_required` is true. Readers must check `schema_version` and `blocked` before
 using anything else. An unknown schema, a blocked plan or a missing field means full
 validation.
@@ -69,8 +91,13 @@ Wave H (2026-09-14) does **not** turn this planner on for every PR. Pass trusted
 event-derived base/head SHAs. Supply a repository-local
 `config/integration-admission.json` derived from the schema and example, or generate it from
 an owned [`component-map`](component-map.md). Hand-written configs remain supported.
-Pin the reusable and `pack_ref` to the same full release commit SHA. Do not bump
-consumer pins solely to pick up this document.
+Pin the reusable to a full release commit SHA. The engine then comes from that same commit:
+leave `pack_ref` out. Do not bump consumer pins solely to pick up this document.
+
+The change is the difference between the head and the commit its branch started from, so a
+branch behind its base is not charged with other merges. Commands still come from
+`base_sha` itself. Do not call this from a push that rewrites history: dropped commits are not
+part of that difference.
 
 ```yaml
 name: Integration Admission
@@ -93,7 +120,6 @@ jobs:
       head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
       installation_id: ${{ github.event.installation.id || 'github-actions' }}
       accepted_producer: <the same full release commit SHA>
-      pack_ref: <the same full release commit SHA>
       report_only: true
 ```
 

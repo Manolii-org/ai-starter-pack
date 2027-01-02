@@ -230,6 +230,15 @@ def test_lockfile_change_selects_every_component(tmp_path):
     assert all("global_invalidator" in item["reasons"] for item in report["components"].values())
 
 
+def test_unmapped_file_blocks_even_beside_a_lockfile_change(tmp_path):
+    value = load_fixture(copy_fixture(tmp_path, "workspace"))
+    for base_map in (None, value):
+        report = component_map.build_impact(value, ["pnpm-lock.yaml", "mystery.txt"], base_map=base_map)
+        assert report["blocked"] is True
+        assert report["unknown_files"] == ["mystery.txt"]
+        assert report["release_candidates"] == []
+
+
 def test_blocked_report_gives_no_partial_authority(tmp_path):
     value = load_fixture(copy_fixture(tmp_path, "shared-library"))
     report = component_map.build_impact(value, ["apps/apple/edit.py", "mystery.txt"])
@@ -484,7 +493,7 @@ def test_component_impact_action_rejects_input_error_instead_of_stale_outputs(tm
     shutil.move(str(project / "component-map.json"), config / "component-map.json")
     scratch = project / ".integration-admission"
     scratch.mkdir()
-    (scratch / "changed.json").write_text(json.dumps([f"changed/{index}.py" for index in range(4097)]))
+    (scratch / "changed.json").write_text(json.dumps([f"changed/{index}.py" for index in range(component_map.MAX_CHANGED_FILES + 1)]))
     (scratch / "component-impact.json").write_text('{"stale":true}\n')
     (scratch / "component-impact.md").write_text("stale\n")
     summary = project / "step-summary.md"

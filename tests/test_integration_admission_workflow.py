@@ -1,10 +1,13 @@
 """Structural safety tests for the portable Integration Admission reusable."""
 
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,6 +15,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/integration-admission-reusable.yml"
+SPEC = importlib.util.spec_from_file_location("admission_engine", ROOT / "scripts/ci/integration_admission.py")
+assert SPEC and SPEC.loader
+engine = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = engine
+SPEC.loader.exec_module(engine)
 
 
 def load() -> dict:
@@ -30,7 +38,8 @@ def test_candidate_config_is_never_the_command_authority() -> None:
     assert 'git show "${BASE_SHA}:${CONFIG_PATH}"' in text
     assert "trusted-config.json" in text
     assert "repository: Manolii-org/ai-starter-pack" in text
-    assert "${{ inputs.pack_ref }}" in text
+    assert "${{ inputs.pack_ref || job.workflow_sha }}" in text
+    assert "ref: ${{ steps.pack.outputs.ref }}" in text
     assert "sparse-checkout-cone-mode: false" in text
     assert "bootstrap=true" in text
     assert "BOOTSTRAP" in text
@@ -125,6 +134,7 @@ class OfflineRun:
         self.log = tmp_path / "commands.log"
         self.workflow = load()
         self.pack = ROOT
+        self.commit = "b" * 40  # The commit in the caller's `uses:` line.
         call = self.workflow.get("on", self.workflow.get(True))["workflow_call"]["inputs"]
         self.defaults = {name: spec.get("default", "") for name, spec in call.items()}
 
@@ -137,14 +147,16 @@ class OfflineRun:
         if scope == "steps":
             step, _, field = key.partition(".outputs.")
             return self.steps.get(step, {}).get(field, "")
-        return {"inputs": self.inputs, "github": {"repository": "example/orchard"}}[scope].get(key, "")
+        return {
+            "inputs": self.inputs, "github": {"repository": "example/orchard"}, "job": {"workflow_sha": self.commit},
+        }[scope].get(key, "")
 
     def _expression(self, text: str):
         """Evaluate the small expression subset this workflow uses."""
         # Operators first: a substituted value may itself contain `&&`.
         body = re.sub(r"!(?!=)", " not ", text.strip()[3:-2].replace("&&", " and ").replace("||", " or "))
         python = re.sub(
-            r"'[^']*'|\b(?:inputs|needs|steps|github)\.[\w.-]+",
+            r"'[^']*'|\b(?:inputs|needs|steps|github|job)\.[\w.-]+",
             lambda found: found[0] if found[0][0] == "'" else repr(self._value(found[0])), body,
         )
         return eval(python, {"__builtins__": {}}, {})
@@ -214,6 +226,7 @@ class OfflineRun:
         step = next(item for item in job["steps"] if "run" in item)
         codes = []
         for index, lane in enumerate(json.loads(self.jobs["plan"]["outputs"]["lanes"])):
+            shutil.rmtree(self.home / f"lane-{index}", ignore_errors=True)
             checkout = self._clone(f"lane-{index}")
             codes.append(self._shell(step["run"], checkout, {"WORK_JSON": json.dumps(lane["work"])})[0])
         return {"result": "failure" if any(codes) else "success", "outputs": {}}
@@ -229,6 +242,10 @@ class OfflineRun:
             "accepted_producer": "a" * 40, **inputs,
         }
         self.jobs["plan"] = self._plan(depth)
+        return self.rerun_failed()
+
+    def rerun_failed(self) -> tuple[str, int]:
+        """Run the lanes and the verdict against the plan outputs already published."""
         self.jobs["execute"] = self._execute()
         step = self.workflow["jobs"]["integration-admission"]["steps"][0]
         code, outputs = self._shell(step["run"], self.home, {k: self._text(v) for k, v in step["env"].items()})
@@ -433,6 +450,172 @@ def test_candidate_cannot_hide_a_moved_submodule_pointer(tmp_path: Path, orchard
     assert run.plan["changed_files"] == [".gitmodules", "vendor"]
 
 
+def test_a_branch_behind_its_base_is_not_charged_with_other_changes(tmp_path: Path, orchard: Path) -> None:
+    started = _adopted(orchard)
+    _git(orchard, "checkout", "-q", "-b", "topic")
+    head = _commit(orchard, {"apple/main.py": "edit"})
+    _git(orchard, "checkout", "-q", "main")
+    base = _commit(orchard, {"plum/main.py": "someone else"})
+    run = OfflineRun(tmp_path, orchard)
+    assert run(base, head) == ("executed_pass", 0)
+    assert run.ran == ["trellis", "apple"]
+    assert run.plan["changed_files"] == ["apple/main.py"]
+
+    # Commands still come from the newest base, not from the commit the branch started at.
+    newer = _commit(orchard, {CONFIG: json.dumps(ORCHARD).replace("echo apple", "echo newest")})
+    assert run(newer, head) == ("executed_pass", 0)
+    assert run.ran == ["trellis", "newest"]
+
+    # After taking the base in, undoing part of it is this branch's own change.
+    _git(orchard, "checkout", "-q", "topic")
+    _git(orchard, "merge", "-q", "--no-edit", "main")
+    undone = _commit(orchard, {"plum/main.py": _git(orchard, "show", f"{started}:plum/main.py")})
+    assert run(newer, undone, report_only=True) == ("report_only_plan", 0)
+    assert run.plan["changed_files"] == ["apple/main.py", "plum/main.py"]
+
+
+def test_unrelated_and_criss_cross_histories(tmp_path: Path, orchard: Path) -> None:
+    base = _adopted(orchard)
+    run = OfflineRun(tmp_path, orchard)
+    _git(orchard, "checkout", "-q", "--orphan", "island")
+    assert run(base, _commit(orchard, {"apple/main.py": "edit"})) == ("blocked_infrastructure", 1)
+    assert "share no history" in run.messages
+
+    for name in ("apple", "plum"):
+        _git(orchard, "checkout", "-q", "-b", name, base)
+        _commit(orchard, {f"{name}/main.py": "edit"})
+    tips = {name: _git(orchard, "rev-parse", name) for name in ("apple", "plum")}
+    for name, other in (("apple", "plum"), ("plum", "apple")):
+        _git(orchard, "checkout", "-q", name)
+        _git(orchard, "merge", "-q", "--no-ff", "--no-edit", tips[other])
+    head = _commit(orchard, {"trellis/main.py": "edit"})
+    newest = _git(orchard, "rev-parse", "apple")
+    assert len(_git(orchard, "merge-base", "--all", newest, head).split()) == 2
+    assert run(newest, head, report_only=True) == ("report_only_plan", 0)
+    assert run.plan["changed_files"] == ["trellis/main.py"]
+
+
+def test_a_branch_cut_before_the_map_was_adopted_did_not_remove_it(tmp_path: Path, orchard: Path) -> None:
+    before = _git(orchard, "rev-parse", "HEAD")
+    _commit(orchard, {"config/component-map.json": "{}"})
+    base = _adopted(orchard)
+    _git(orchard, "checkout", "-q", "-b", "early", before)
+    run = OfflineRun(tmp_path, orchard)
+    assert run(base, _commit(orchard, {"apple/main.py": "edit"}), shadow=False) == ("executed_pass", 0)
+    assert run.jobs["plan"]["outputs"]["component_map"] == "absent"
+    _git(orchard, "checkout", "-q", "main")
+    removed = _commit(orchard, {"config/component-map.json": None})
+    assert run(base, removed, shadow=False) == ("blocked_infrastructure", 1)
+
+
+def _reusable(run: OfflineRun, base: str, head: str, surface: str, *, environment: str, minutes: int = 60) -> dict:
+    """Evidence this plan would accept, and the inputs that vouch for it."""
+    run(base, head, report_only=True)
+    plan, now = run.plan, datetime.now(UTC).replace(microsecond=0)
+    item = {
+        "schema_version": 2, "repository": plan["repository"], "installation_id": plan["installation_id"],
+        "tree_oid": plan["tree_oid"], "test_contract_digest": plan["test_contract_digest"],
+        "producer_version": "a" * 40, "surface": surface,
+        "input_closure_digest": plan["surfaces"][surface]["input_closure_digest"],
+        "execution_environment": environment, "verdict": "executed_pass",
+        "issued_at": (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_at": (now + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run_id": "101", "run_attempt": 1,
+    }
+    return {
+        "evidence_bundle_json": json.dumps([item]),
+        "authenticated_evidence_json": json.dumps([engine.evidence_digest(item)]),
+    }
+
+
+def test_evidence_is_reused_only_when_the_caller_names_the_environment(tmp_path: Path, orchard: Path) -> None:
+    base = _adopted(orchard)
+    head = _commit(orchard, {"apple/main.py": "edit"})
+    run = OfflineRun(tmp_path, orchard)
+    named = {"execution_environment": "ubuntu-24.04@20261220.1"}
+    trust = _reusable(run, base, head, "apple", environment=named["execution_environment"])
+    assert run(base, head, **named, **trust) == ("reused_or_not_applicable", 0)
+    assert run.ran == []
+    # A runner label can mean another image tomorrow, so it never counts as a name.
+    for label in ("ubuntu-latest", "unspecified"):
+        assert run(base, head, **_reusable(run, base, head, "apple", environment=label)) == ("executed_pass", 0)
+        assert run.ran == ["trellis", "apple"]
+    assert run(base, head, **named, **trust, revoked_runs_json='["101"]') == ("executed_pass", 0)
+    for entry in ("101/attempts/1", "https://github.com/example/orchard/actions/runs/101"):
+        assert run(base, head, **named, **trust, revoked_runs_json=json.dumps([entry])) == ("blocked_infrastructure", 1)
+        assert run.ran == []
+
+
+def test_rerunning_failed_jobs_does_not_revive_expired_evidence(tmp_path: Path, orchard: Path) -> None:
+    config = json.loads(json.dumps(ORCHARD))
+    config["surfaces"]["plum"]["commands"] = ['test -e "$COMMAND_LOG.fixed" && echo plum >> "$COMMAND_LOG"']
+    base = _adopted(orchard, config)
+    head = _commit(orchard, {"apple/main.py": "edit", "plum/main.py": "edit"})
+    run = OfflineRun(tmp_path, orchard)
+    trust = _reusable(run, base, head, "apple", environment="image-1")
+    assert run(base, head, execution_environment="image-1", **trust) == ("executed_fail", 1)
+    assert run.plan["surfaces"]["apple"]["verdict"] == "reused_exact_pass"
+    run.log.with_name(run.log.name + ".fixed").touch()
+
+    # Re-running failed jobs keeps the plan job's outputs.
+    assert run.rerun_failed() == ("executed_pass", 0)
+    run.jobs["plan"]["outputs"]["evidence_expires_at"] = "2027-01-01T00:00:00Z"
+    assert run.rerun_failed() == ("blocked_evidence", 1)
+    assert "Re-run all jobs" in run.messages
+
+
+def test_a_large_change_still_gets_a_verdict(tmp_path: Path, orchard: Path) -> None:
+    """One environment variable holds at most 128 KiB, so the verdict cannot depend on the whole plan."""
+    base = _adopted(orchard)
+    name = "a-long-descriptive-directory-name/" * 2
+    for index in range(1900):
+        path = orchard / "apple" / name / f"{index:04d}.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    run = OfflineRun(tmp_path, orchard)
+    assert run(base, _commit(orchard)) == ("executed_pass", 0)
+    assert len(run.jobs["plan"]["outputs"]["plan"]) > 131072
+
+
+def test_a_change_can_add_or_remove_a_surface_with_its_files(tmp_path: Path, orchard: Path) -> None:
+    base = _adopted(orchard)
+    run = OfflineRun(tmp_path, orchard)
+    larger = json.loads(json.dumps(ORCHARD))
+    larger["surfaces"]["pear"] = _surface("pear")
+    unmapped = _commit(orchard, {CONFIG: json.dumps(ORCHARD, indent=1), "pear/main.py": "new"})
+    assert run(base, unmapped, shadow=False) == ("blocked_configuration", 1)
+    added = _commit(orchard, {CONFIG: json.dumps(larger)})
+    assert run(base, added, shadow=False) == ("executed_pass", 0)
+    # The new surface's own command waits until its config is part of the trusted base.
+    assert sorted(run.ran) == ["apple", "plum", "trellis"]
+    removed = _commit(orchard, {CONFIG: json.dumps(ORCHARD), "pear/main.py": None})
+    assert run(added, removed, shadow=False) == ("executed_pass", 0)
+    assert sorted(run.ran) == ["apple", "pear", "plum", "trellis"]
+    broken = _commit(orchard, {CONFIG: "{not json", "pear/main.py": "new"})
+    assert run(removed, broken, shadow=False) == ("blocked_configuration", 1)
+    assert run.ran == []
+
+
+def test_tracked_files_in_the_work_directory_do_not_stop_the_plan(tmp_path: Path, orchard: Path) -> None:
+    _commit(orchard, {".integration-admission/README.md": "ours"})
+    base = _adopted(orchard)
+    run = OfflineRun(tmp_path, orchard)
+    assert run(base, _commit(orchard, {"apple/main.py": "edit"})) == ("executed_pass", 0)
+
+
+def test_the_engine_defaults_to_this_workflows_own_commit(tmp_path: Path, orchard: Path) -> None:
+    base = _adopted(orchard)
+    head = _commit(orchard, {"apple/main.py": "edit"})
+    run = OfflineRun(tmp_path, orchard)
+    assert run(base, head, report_only=True) == ("report_only_plan", 0)
+    assert run.steps["pack"]["ref"] == run.commit
+    assert run(base, head, report_only=True, pack_ref="c" * 40) == ("report_only_plan", 0)
+    assert run.steps["pack"]["ref"] == "c" * 40
+    run.commit = ""
+    assert run(base, head) == ("blocked_infrastructure", 1)
+    assert run.ran == []
+
+
 def test_each_lane_works_from_a_clean_checkout(tmp_path: Path, orchard: Path) -> None:
     """A later-named prerequisite from another lane is built where it is needed."""
     config = {**ORCHARD, "surfaces": {
@@ -485,11 +668,11 @@ def test_plan_from_an_older_engine_is_refused(tmp_path: Path, orchard: Path) -> 
     )
     head = _commit(orchard, {"apple/main.py": "edit"})
     assert run(base, head) == ("blocked_infrastructure", 1)
-    assert "Pin pack_ref to the same release" in run.messages
-
-
-PLANNED = json.dumps({"lanes": {"python": []}})
-EMPTY = json.dumps({"lanes": {}})
+    assert "Remove pack_ref or set it to this workflow's own commit" in run.messages
+    # An even older engine does not know this workflow's options and stops without a plan.
+    (scripts / "integration_admission.py").write_text("import sys\nsys.exit('unrecognized arguments')\n")
+    assert run(base, head) == ("blocked_infrastructure", 1)
+    assert "The planner stopped without a plan" in run.messages
 
 
 @pytest.mark.parametrize(("changes", "verdict", "code"), [
@@ -497,8 +680,12 @@ EMPTY = json.dumps({"lanes": {}})
     ({"EXECUTE_RESULT": "skipped"}, "blocked_infrastructure", 1),
     ({"EXECUTE_RESULT": "cancelled"}, "executed_fail", 1),
     ({"EXECUTE_RESULT": "failure"}, "executed_fail", 1),
-    ({"EXECUTE_RESULT": "skipped", "PLAN_JSON": EMPTY}, "reused_or_not_applicable", 0),
-    ({"EXECUTE_RESULT": "skipped", "PLAN_JSON": ""}, "blocked_evidence", 1),
+    ({"EXECUTE_RESULT": "skipped", "LANE_COUNT": "0"}, "reused_or_not_applicable", 0),
+    ({"EXECUTE_RESULT": "skipped", "LANE_COUNT": ""}, "blocked_evidence", 1),
+    ({"EVIDENCE_EXPIRES_AT": "2999-01-01T00:00:00Z"}, "executed_pass", 0),
+    ({"EVIDENCE_EXPIRES_AT": "2027-01-01T00:00:00Z"}, "blocked_evidence", 1),
+    ({"EXECUTE_RESULT": "skipped", "LANE_COUNT": "0", "EVIDENCE_EXPIRES_AT": "2027-01-01T00:00:00Z"},
+     "blocked_evidence", 1),
     ({"PLAN_RESULT": "failure"}, "blocked_infrastructure", 1),
     ({"BLOCKED": "true", "EXECUTE_RESULT": "skipped"}, "blocked_configuration", 1),
     ({"BLOCKED": "true", "EXECUTE_RESULT": "skipped", "SHADOW": "true"}, "blocked_configuration", 0),
@@ -513,7 +700,8 @@ def test_aggregate_verdict_matches_what_actually_ran(tmp_path: Path, changes: di
     output = tmp_path / "output"
     env = {
         "PLAN_RESULT": "success", "EXECUTE_RESULT": "success", "BLOCKED": "false", "SHADOW": "false",
-        "BOOTSTRAP": "false", "PLAN_JSON": PLANNED, "REPORT_ONLY": "false", "COMPONENT_MAP": "absent", **changes,
+        "BOOTSTRAP": "false", "LANE_COUNT": "1", "EVIDENCE_EXPIRES_AT": "", "REPORT_ONLY": "false",
+        "COMPONENT_MAP": "absent", **changes,
     }
     assert set(env) == set(step["env"])
     result = subprocess.run(

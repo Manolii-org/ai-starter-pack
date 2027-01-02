@@ -8,10 +8,13 @@
   - Each lane starts with the prerequisites it needs, in dependency order. Before, work ran in name order, and a lane could not use files built in another lane.
   - A blocked plan or report offers no lanes and no release candidates. Before, a mapped change next to an unmapped file still listed both.
   - A moved file counts for both its old and its new path, and a candidate `.gitmodules` cannot hide a moved submodule.
-  - Evidence has a new schema with an expiry of at most 7 days, an immutable producer, the original run and the execution environment. The workflow reuses only items whose producer the caller lists as verified, and none by default. Older evidence stays readable and is never reused.
+  - Evidence has a new schema with an expiry of at most 7 days, an immutable producer, the original run and the execution environment. Only items whose producer the caller lists as verified are reused, and only when the caller names the execution environment. A later failure for the same work outranks an older pass. Older evidence stays readable and is never reused.
+  - A branch behind its base is compared with the commit it started from. Before, other people's merges counted as its changes.
+  - An unmapped file blocks even when the change also edits a lockfile. A change can still add or remove a component together with its files.
+  - The engine now defaults to the same commit as the workflow. Before, `pack_ref` defaulted to `v1`, which no longer matches the workflow's options.
   - New input `report_only: true` plans without running any command. `shadow: true` never prevented commands from running once the base had a config.
   - The required check no longer reports `executed_pass` when the plan needed checks and none ran.
-  - **Action needed if you read these files yourself:** plans, evidence and impact reports are now schema 2. Your `component-map.json` and `integration-admission.json` stay on schema 1 and need no change. Pin `pack_ref` and the `uses:` line to the same release. See `docs/contracts/integration-admission.md`.
+  - **Action needed if you read these files yourself:** plans, evidence and impact reports are now schema 2. Your `component-map.json` and `integration-admission.json` stay on schema 1 and need no change. Remove `pack_ref`, or set it to the same commit as the `uses:` line. See `docs/contracts/integration-admission.md`.
 
 - New projects resolve their capabilities again. The template still asked for framework 2.1.0 after the registry moved to 2.14.0, so `ai-resolve.py --apply` stopped with a conflict in every project created from `main`. A test now fails when the template, the pack's own manifest or the documented example falls behind the registry. No release is affected: v2.14.0 ships framework 2.1.0 and asks for it.
 

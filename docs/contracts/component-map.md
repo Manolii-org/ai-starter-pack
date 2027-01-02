@@ -59,7 +59,7 @@ component count, contract count and total pinned snapshot bytes are bounded beca
 input is untrusted. Path and input patterns are portable forward-slash repository-relative
 globs of at most 1024 characters: absolute paths, Windows separators, dot traversal, empty
 segments and surrounding whitespace fail closed before any filesystem use. Impact input is
-limited to 4096 distinct changed files; larger inputs fail closed rather than consuming the
+limited to 8192 distinct changed files, where a move counts as two; larger inputs fail closed rather than consuming the
 trusted planning lane.
 
 `retired` components remain useful history but are not executable. They cannot hold active
@@ -122,6 +122,9 @@ The machine report identifies:
 
 Reports use schema 2. Check `schema_version` and `blocked` before using any list:
 
+- A file no component owns blocks the report, even when the change also edits a lockfile or
+  the map. Pass `--base-map` when a change removes a component, so its deleted files still
+  have an owner.
 - A blocked report lists every component, nominates no release and sets
   `full_validation_required`. What it does know is in `known_impact`, marked with authority
   `none`, for diagnosis only.

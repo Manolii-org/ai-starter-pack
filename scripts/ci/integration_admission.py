@@ -14,6 +14,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,12 @@ MAX_CLOCK_SKEW = timedelta(minutes=5)
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _IMMUTABLE_PRODUCER = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _RUN_ID = re.compile(r"[1-9][0-9]{0,19}")
+_REVOKED_RUN = re.compile(r"[1-9][0-9]{0,19}(?:/[1-9][0-9]{0,9})?")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+UNNAMED_ENVIRONMENT = "unspecified"
+# The reusable workflow replaces this directory with its own inputs, so a tracked file
+# there is identified by the commit and not by what is on disk.
+WORK_DIRECTORY = ".integration-admission/"
 _EVIDENCE_TEXT_FIELDS = (
     "repository", "installation_id", "tree_oid", "test_contract_digest", "producer_version",
     "surface", "input_closure_digest", "execution_environment", "verdict", "issued_at",
@@ -203,13 +210,34 @@ def _touched(surfaces: dict[str, Any], changed: list[str], *keys: str) -> dict[s
     return {name: [path for path in changed if _matches_any(path, patterns[name])] for name in surfaces}
 
 
-def select_surfaces(config: dict[str, Any], changed: list[str], also: Iterable[str] = ()) -> Selection:
-    """Select from changed files, plus any surfaces the caller names in `also`."""
+def _owned_patterns(config: dict[str, Any]) -> list[str]:
+    """What counts as mapped. Naming a file as an input does not own it."""
+    owned = [pattern for surface in config["surfaces"].values() for pattern in surface["paths"]]
+    return owned + config["global_invalidators"]
+
+
+def _unowned(config: dict[str, Any], changed: Iterable[str]) -> tuple[str, ...]:
+    patterns = _owned_patterns(config)
+    return tuple(path for path in changed if not _matches_any(path, patterns))
+
+
+def select_surfaces(
+    config: dict[str, Any], changed: list[str], also: Iterable[str] = (), *,
+    other_side: dict[str, Any] | None = None,
+) -> Selection:
+    """Select from changed files, plus any surfaces the caller names in `also`.
+
+    `other_side` is the config before or after this change, whichever `config` is not. When
+    the change reaches everything anyway, a file that either side owns is mapped. Without
+    that, no change could add or remove a surface together with its files.
+    """
     surfaces = config["surfaces"]
+    unknown = _unowned(config, changed)
     if any(_matches_any(path, config["global_invalidators"]) for path in changed):
-        return Selection(frozenset(surfaces), frozenset(), scope="global_invalidator")
-    owned = {path for paths in _touched(surfaces, changed, "paths").values() for path in paths}
-    unknown = tuple(path for path in changed if path not in owned)
+        if other_side is not None:
+            unknown = _unowned(other_side, unknown)
+        blocking = unknown if config["unknown_paths"] == "block" else ()
+        return Selection(frozenset(surfaces), frozenset(), blocking, scope="global_invalidator")
     if unknown and config["unknown_paths"] == "all":
         return Selection(frozenset(surfaces), frozenset(), scope="unknown_path_selects_all")
     # Declared inputs are part of the evidence identity, so a change to one is an impact too.
@@ -248,7 +276,7 @@ def file_digest(root: Path, patterns: list[str], files: dict[str, tuple[str, str
     for relative in selected:
         mode, object_oid = files[relative]
         path = root / relative
-        if mode in {"120000", "160000"}:
+        if mode in {"120000", "160000"} or relative.startswith(WORK_DIRECTORY):
             content_identity = {"git_object": object_oid}
         elif path.is_file():
             content_identity = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -258,21 +286,31 @@ def file_digest(root: Path, patterns: list[str], files: dict[str, tuple[str, str
     return canonical_digest(entries)
 
 
+def with_untracked(
+    root: Path, files: dict[str, tuple[str, str]], changed: Iterable[str]
+) -> dict[str, tuple[str, str]]:
+    """Add changed files that git does not track yet, so their content counts too."""
+    extra: dict[str, tuple[str, str]] = {}
+    for relative in set(changed) - set(files):
+        path = root / relative
+        if path.is_symlink():
+            extra[relative] = ("120000", os.readlink(path))
+        elif path.is_file():
+            extra[relative] = ("untracked", "")
+    return {**files, **extra}
+
+
 def contract_digest(config: dict[str, Any]) -> str:
     return canonical_digest({"engine_version": ENGINE_VERSION, "config": config})
 
 
 def unmapped_digest(root: Path, config: dict[str, Any], files: dict[str, tuple[str, str]]) -> str:
-    """Identity of tracked files no surface declares.
+    """Identity of the files no surface owns.
 
     Nobody has said what these files affect, so every surface's evidence depends on them.
+    `select_surfaces` uses the same rule.
     """
-    declared = [
-        pattern for surface in config["surfaces"].values()
-        for pattern in surface["paths"] + surface["inputs"]
-    ] + config["global_invalidators"]
-    unmapped = {path: entry for path, entry in files.items() if not _matches_any(path, declared)}
-    return file_digest(root, ["*"], unmapped)
+    return file_digest(root, ["*"], {path: files[path] for path in _unowned(config, files)})
 
 
 def surface_input_digest(
@@ -371,22 +409,33 @@ class EvidencePolicy:
     contract: str
     accepted_producers: Collection[str]
     now: datetime
-    execution_environment: str = "unspecified"
+    execution_environment: str = UNNAMED_ENVIRONMENT
     revoked_runs: Collection[str] = ()
-    # Digests whose producer the caller has verified. None means it did not ask for that.
-    authenticated: Collection[str] | None = None
+    # Digests (`evidence_digest`) whose producer the caller has verified. Nothing else is reused.
+    authenticated: Collection[str] = ()
+
+    def __post_init__(self) -> None:
+        # An entry that can never match would silently leave a revoked run in use.
+        unreadable = sorted(item for item in self.revoked_runs if not _REVOKED_RUN.fullmatch(item))
+        if unreadable:
+            raise AdmissionError(f"revoked runs must be run_id or run_id/attempt, not {unreadable[:3]}")
+        unreadable = sorted(item for item in self.authenticated if not _DIGEST.fullmatch(item))
+        if unreadable:
+            raise AdmissionError(f"authenticated evidence must be lowercase SHA-256 digests, not {unreadable[:3]}")
 
 
 def _trust_problem(evidence: dict[str, Any], policy: EvidencePolicy) -> str | None:
     """Why this producer or run may not stand in for a fresh one, or None."""
     run = f"{evidence['run_id']}/{evidence['run_attempt']}"
+    if policy.execution_environment == UNNAMED_ENVIRONMENT:
+        return "this plan does not name its execution environment"
     if evidence["producer_version"] not in policy.accepted_producers:
         return "producer not accepted"
     if not _IMMUTABLE_PRODUCER.fullmatch(evidence["producer_version"]):
         return "producer is not immutable"
     if {run, evidence["run_id"]} & set(policy.revoked_runs):
         return "producer run revoked"
-    if policy.authenticated is not None and evidence_digest(evidence) not in policy.authenticated:
+    if evidence_digest(evidence) not in policy.authenticated:
         return "producer not authenticated"
     return _validity_problem(evidence, policy.now)
 
@@ -429,6 +478,27 @@ def validate_evidence(
     return judge_evidence(evidence, policy, surface=surface, input_digest=input_digest)
 
 
+_SAME_WORK = (
+    "repository", "installation_id", "surface", "test_contract_digest", "input_closure_digest",
+    "execution_environment",
+)
+
+
+def _superseded(evidence: dict[str, Any], items: Iterable[dict[str, Any]]) -> bool:
+    """Whether a record for the same work says this pass no longer holds.
+
+    The other record needs no authentication: the worst a false one can do is cause a fresh run.
+    """
+    for other in items:
+        if other.get("verdict") == "executed_pass" or any(other.get(key) != evidence[key] for key in _SAME_WORK):
+            continue
+        same_run = all(other.get(key) == evidence[key] for key in ("run_id", "run_attempt"))
+        issued = str(other.get("issued_at"))
+        if same_run or _timestamp(issued) is None or issued >= evidence["issued_at"]:
+            return True
+    return False
+
+
 def _plan_lanes(
     surfaces: dict[str, Any], required: Collection[str], digests: dict[str, str]
 ) -> dict[str, list[dict[str, Any]]]:
@@ -456,21 +526,30 @@ def _plan_lanes(
 
 def _review_evidence(
     name: str, digest: str, items: list[dict[str, Any]], policy: EvidencePolicy
-) -> tuple[str, list[dict[str, str]]]:
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """The surface's verdict, plus the reason each refused item was refused."""
+    result: dict[str, Any] = {"verdict": "execution_required", "input_closure_digest": digest}
     rejected = []
     for evidence in items:
         if evidence.get("surface") != name:
             continue
         decision = judge_evidence(evidence, policy, surface=name, input_digest=digest)
-        if decision.reusable:
-            return ("reused_exact_pass" if decision.reason == "exact tree" else "reused_composed_pass"), rejected
-        rejected.append({"surface": name, "reason": decision.reason})
-    return "execution_required", rejected
+        if decision.reusable and _superseded(evidence, items):
+            decision = EvidenceDecision(False, "a later result for the same work did not pass")
+        if not decision.reusable:
+            rejected.append({"surface": name, "reason": decision.reason})
+        elif result["verdict"] == "execution_required":
+            result["verdict"] = "reused_exact_pass" if decision.reason == "exact tree" else "reused_composed_pass"
+            result["evidence"] = {
+                "digest": evidence_digest(evidence),
+                **{key: evidence[key] for key in ("run_id", "run_attempt", "issued_at", "expires_at")},
+            }
+    return result, rejected
 
 
 def _admit(
-    root: Path, config: dict[str, Any], selection: Selection, items: list[dict[str, Any]], policy: EvidencePolicy
+    root: Path, config: dict[str, Any], selection: Selection, changed: list[str],
+    items: list[dict[str, Any]], policy: EvidencePolicy,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], list[dict[str, str]]]:
     """Per-surface verdicts, lane work and refused evidence for a fully mapped change."""
     surfaces = config["surfaces"]
@@ -478,14 +557,13 @@ def _admit(
     selected = selection.test | selection.build
     if not selected:
         return report, {}, []
-    files = git_files(root)
+    files = with_untracked(root, git_files(root), changed)
     unmapped = unmapped_digest(root, config, files)
     digests = {name: surface_input_digest(root, config, name, files, unmapped=unmapped) for name in selected}
     rejected: list[dict[str, str]] = []
     for name in sorted(selection.test):
-        verdict, refused = _review_evidence(name, digests[name], items, policy)
+        report[name], refused = _review_evidence(name, digests[name], items, policy)
         rejected += refused
-        report[name] = {"verdict": verdict, "input_closure_digest": digests[name]}
     required = {name for name in selection.test if report[name]["verdict"] == "execution_required"}
     needed = prerequisites(surfaces, required)
     for name in selection.build:
@@ -499,10 +577,11 @@ def _admit(
 def build_plan(
     root: Path, config: dict[str, Any], changed: list[str], evidence_items: list[dict[str, Any]],
     *, repository: str, installation_id: str, tree_oid: str, accepted_producers: Collection[str],
-    now: datetime | None = None, **trust: Any,
+    now: datetime | None = None, candidate_config: dict[str, Any] | None = None, **trust: Any,
 ) -> dict[str, Any]:
+    """Plan one change. `candidate_config` is what the change proposes; no command comes from it."""
     surfaces = config["surfaces"]
-    selection = select_surfaces(config, changed)
+    selection = select_surfaces(config, changed, other_side=candidate_config)
     policy = EvidencePolicy(
         repository, installation_id, tree_oid, contract_digest(config), accepted_producers,
         now or datetime.now(UTC), **trust
@@ -515,7 +594,7 @@ def build_plan(
         lanes: dict[str, list[dict[str, Any]]] = {}
         rejected: list[dict[str, str]] = []
     else:
-        report, lanes, rejected = _admit(root, config, selection, evidence_items, policy)
+        report, lanes, rejected = _admit(root, config, selection, changed, evidence_items, policy)
     return {
         "schema_version": PLAN_SCHEMA_VERSION,
         "engine_version": ENGINE_VERSION,
@@ -564,63 +643,106 @@ def _string_set(path: Path, where: str) -> set[str]:
     return set(value)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _changed_files(named: list[str], listing: Path | None) -> list[str]:
+    extra = json.loads(listing.read_text(encoding="utf-8")) if listing else []
+    if not isinstance(extra, list) or any(not isinstance(item, str) for item in extra):
+        raise AdmissionError("changed-files JSON must be an array of strings")
+    return sorted({*named, *extra})
+
+
+def _candidate_config(path: Path | None) -> dict[str, Any] | None:
+    """The proposed config, or None. One that cannot be read maps nothing."""
+    try:
+        return load_config(path) if path else None
+    except AdmissionError as exc:
+        print(f"integration-admission: the candidate config maps no files: {exc}", file=sys.stderr)
+        return None
+
+
+def _run_plan(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    changed = _changed_files(args.changed_file, args.changed_files_json)
+    evidence, unreadable = _read_evidence(args.evidence_dir)
+    trust = {
+        name: _string_set(path, name.replace("_", " ")) if path else set()
+        for name, path in (("authenticated", args.authenticated_evidence_json), ("revoked_runs", args.revoked_runs_json))
+    }
+    result = build_plan(
+        args.root.resolve(), config, changed, evidence,
+        repository=args.repository, installation_id=args.installation_id,
+        tree_oid=args.tree_oid, accepted_producers=set(args.accepted_producer),
+        execution_environment=args.execution_environment or UNNAMED_ENVIRONMENT,
+        candidate_config=_candidate_config(args.candidate_config), **trust,
+    )
+    unreadable += [
+        {"surface": "unknown", "reason": "surface mismatch"} for item in evidence
+        if item.get("surface") not in list(config["surfaces"])
+    ]
+    result["rejected_evidence"] = unreadable + result["rejected_evidence"]
+    payload = json.dumps(result, indent=2, sort_keys=True) + "\n"
+    if args.output:
+        args.output.write_text(payload, encoding="utf-8")
+    else:
+        print(payload, end="")
+    return 2 if result["blocked"] else 0
+
+
+def _run_digest(path: Path) -> int:
+    """Print the identity to list after checking who produced one evidence file."""
+    value = json.loads(path.read_text(encoding="utf-8"))
+    problem = _shape_problem(value) if isinstance(value, dict) else "not an object"
+    if problem:
+        raise AdmissionError(f"{path.name} is not reusable evidence: {problem}")
+    print(evidence_digest(value))
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, help="required for plan and contract")
     parser.add_argument("--root", type=Path, default=Path("."))
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("contract")
+    digest = sub.add_parser("digest", help="print the digest to list in authenticated evidence")
+    digest.add_argument("evidence", type=Path)
     plan = sub.add_parser("plan")
     plan.add_argument("--changed-file", action="append", default=[])
     plan.add_argument("--changed-files-json", type=Path)
     plan.add_argument("--evidence-dir", type=Path)
+    plan.add_argument(
+        "--candidate-config", type=Path,
+        help="config this change proposes, so it can add a surface with its files; no command is read from it",
+    )
     plan.add_argument("--repository", required=True)
     plan.add_argument("--installation-id", required=True)
     plan.add_argument("--tree-oid", required=True)
     plan.add_argument("--accepted-producer", action="append", required=True)
-    plan.add_argument("--execution-environment", default="unspecified")
+    plan.add_argument(
+        "--execution-environment", default=UNNAMED_ENVIRONMENT,
+        help="runner image and toolchain identity; without one no evidence is reused",
+    )
     plan.add_argument(
         "--authenticated-evidence-json", type=Path,
-        help="array of evidence digests whose producer the caller verified; when given, other evidence is refused",
+        help="array of evidence digests whose producer the caller verified; without it no evidence is reused",
     )
     plan.add_argument("--revoked-runs-json", type=Path, help="array of run IDs or run_id/attempt pairs to refuse")
     plan.add_argument("--output", type=Path)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
     args = parser.parse_args(argv)
+    if args.command != "digest" and args.config is None:
+        parser.error("--config is required")
     try:
+        if args.command == "digest":
+            return _run_digest(args.evidence)
         config = load_config(args.config)
         if args.command == "contract":
             print(contract_digest(config))
             return 0
-        changed = list(args.changed_file)
-        if args.changed_files_json:
-            extra = json.loads(args.changed_files_json.read_text(encoding="utf-8"))
-            if not isinstance(extra, list) or any(not isinstance(item, str) for item in extra):
-                raise AdmissionError("changed-files JSON must be an array of strings")
-            changed.extend(extra)
-        evidence, unreadable = _read_evidence(args.evidence_dir)
-        result = build_plan(
-            args.root.resolve(), config, sorted(set(changed)), evidence,
-            repository=args.repository, installation_id=args.installation_id,
-            tree_oid=args.tree_oid, accepted_producers=set(args.accepted_producer),
-            execution_environment=args.execution_environment,
-            authenticated=(
-                _string_set(args.authenticated_evidence_json, "authenticated evidence")
-                if args.authenticated_evidence_json else None
-            ),
-            revoked_runs=_string_set(args.revoked_runs_json, "revoked runs") if args.revoked_runs_json else set(),
-        )
-        unreadable += [
-            {"surface": "unknown", "reason": "surface mismatch"} for item in evidence
-            if item.get("surface") not in list(config["surfaces"])
-        ]
-        result["rejected_evidence"] = unreadable + result["rejected_evidence"]
-        payload = json.dumps(result, indent=2, sort_keys=True) + "\n"
-        if args.output:
-            args.output.write_text(payload, encoding="utf-8")
-        else:
-            print(payload, end="")
-        return 2 if result["blocked"] else 0
-    except (AdmissionError, OSError, json.JSONDecodeError) as exc:
+        return _run_plan(args, config)
+    except (AdmissionError, OSError, ValueError, RecursionError) as exc:
         print(f"integration-admission: {exc}", file=sys.stderr)
         return 2
 

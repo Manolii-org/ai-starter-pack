@@ -28,8 +28,8 @@ on:
         required: true
       pack_ref:
         type: string
-        default: v1
-        description: Full release commit SHA matching the uses pin; v1 is retained only for legacy reader compatibility.
+        default: ''
+        description: Release commit SHA for the admission engine. Leave it empty to use the same commit as this workflow.
       evidence_bundle_json:
         type: string
         default: '[]'
@@ -37,15 +37,15 @@ on:
       authenticated_evidence_json:
         type: string
         default: '[]'
-        description: Digests (`evidence_digest`) of the items whose producer the caller verified. Other evidence is never reused.
+        description: Digests (from the engine's `digest` command) of the items whose producer the caller verified. Other evidence is never reused.
       revoked_runs_json:
         type: string
         default: '[]'
-        description: Producer runs to refuse, as `run_id` or `run_id/attempt`.
+        description: Producer runs to refuse, as `run_id` or `run_id/attempt`. Any other form stops the plan.
       execution_environment:
         type: string
         default: ''
-        description: Identity of the runner image and toolchain. Defaults to the runs_on label. Evidence from another environment is never reused.
+        description: Identity of the runner image and toolchain, such as an image digest. Without one no evidence is reused, because a runs_on label can mean a different image tomorrow.
       runs_on:
         type: string
         default: ubuntu-latest
@@ -80,6 +80,8 @@ jobs:
       blocked: ${{ steps.plan.outputs.blocked }}
       bootstrap: ${{ steps.trusted-config.outputs.bootstrap }}
       component_map: ${{ steps.component-map.outputs.status }}
+      lane_count: ${{ steps.plan.outputs.lane_count }}
+      evidence_expires_at: ${{ steps.plan.outputs.evidence_expires_at }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -87,11 +89,24 @@ jobs:
           ref: ${{ inputs.head_sha }}
           persist-credentials: false
 
+      - name: Resolve the engine revision
+        id: pack
+        env:
+          PACK_REF: ${{ inputs.pack_ref || job.workflow_sha }}
+        shell: bash -euo pipefail {0}
+        run: |
+          # An empty ref would check out the pack's default branch, which moves.
+          if [ -z "$PACK_REF" ] || [[ "$PACK_REF" == *[[:space:]]* ]]; then
+            echo "::error::The admission engine's commit is unknown. Pass pack_ref as the commit SHA in this workflow's uses line."
+            exit 1
+          fi
+          echo "ref=${PACK_REF}" >> "$GITHUB_OUTPUT"
+
       - name: Hydrate admission engine from the pinned pack
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: Manolii-org/ai-starter-pack
-          ref: ${{ inputs.pack_ref }}
+          ref: ${{ steps.pack.outputs.ref }}
           path: .integration-admission-pack
           sparse-checkout: |
             scripts/ci/integration_admission.py
@@ -122,6 +137,16 @@ jobs:
               exit 1
             fi
           done
+          # A branch cut before the newest base commit is not charged with other people's
+          # merges, so compare with the commit it started from. Policy still comes from the
+          # base itself. Several starting points are possible: then compare with the base.
+          mapfile -t started < <(git merge-base --all "$BASE_SHA" "$HEAD_SHA")
+          case "${#started[@]}" in
+            0) echo "::error::Base and head share no history, so the change is unknown."; exit 1 ;;
+            1) COMPARED_WITH="${started[0]}" ;;
+            *) COMPARED_WITH="$BASE_SHA" ;;
+          esac
+          echo "compared_with=${COMPARED_WITH}" >> "$GITHUB_OUTPUT"
           # The candidate checkout can carry this path as files or a symlink. Start
           # from nothing so only caller-supplied inputs reach the planner.
           rm -rf .integration-admission
@@ -153,13 +178,13 @@ jobs:
           '
           # Without rename detection a move lists both paths. The submodule flag stops a
           # candidate .gitmodules from hiding a moved submodule pointer.
-          git diff --no-renames --ignore-submodules=none --name-only -z "$BASE_SHA" "${HEAD_SHA}" |
+          git diff --no-renames --ignore-submodules=none --name-only -z "$COMPARED_WITH" "${HEAD_SHA}" |
             python3 -I -c 'import json,sys,pathlib; pathlib.Path(".integration-admission/changed.json").write_text(json.dumps([p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]))'
 
       - name: Validate candidate component map and generated config
         id: component-map
         env:
-          BASE_SHA: ${{ inputs.base_sha }}
+          COMPARED_WITH: ${{ steps.trusted-config.outputs.compared_with }}
           COMPONENT_MAP_PATH: ${{ inputs.component_map_path }}
           CONFIG_PATH: ${{ inputs.config_path }}
           SHADOW: ${{ inputs.shadow }}
@@ -168,9 +193,9 @@ jobs:
           echo "present=false" >> "$GITHUB_OUTPUT"
           echo "valid=false" >> "$GITHUB_OUTPUT"
           if [ ! -f "$COMPONENT_MAP_PATH" ]; then
-            if git cat-file -e "${BASE_SHA}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
+            if git cat-file -e "${COMPARED_WITH}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
               echo "status=removed" >> "$GITHUB_OUTPUT"
-              message="Base ref has a component map at ${COMPONENT_MAP_PATH}, but the candidate removed it; de-adoption cannot be validated automatically."
+              message="This branch started with a component map at ${COMPONENT_MAP_PATH}, but the candidate removed it; de-adoption cannot be validated automatically."
               if [ "$SHADOW" = "true" ]; then
                 echo "::warning::${message}"
                 exit 0
@@ -204,8 +229,8 @@ jobs:
           # The base map labels both sides of a move. A base map this engine cannot read
           # only costs the labels: the changed map already selects every component.
           base_map=.integration-admission/base-component-map.json
-          if git cat-file -e "${BASE_SHA}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
-            git show "${BASE_SHA}:${COMPONENT_MAP_PATH}" > "$base_map"
+          if git cat-file -e "${COMPARED_WITH}:${COMPONENT_MAP_PATH}" 2>/dev/null; then
+            git show "${COMPARED_WITH}:${COMPONENT_MAP_PATH}" > "$base_map"
             if ! python3 .integration-admission-pack/scripts/ci/component_map.py validate \
               --root . --map "$base_map" --no-verify-pins > /dev/null; then
               echo "::warning::The base component map is not readable, so the report has no source labels for moved files."
@@ -230,16 +255,19 @@ jobs:
       - name: Plan admission
         id: plan
         env:
+          CONFIG_PATH: ${{ inputs.config_path }}
           REPOSITORY: ${{ github.repository }}
           INSTALLATION_ID: ${{ inputs.installation_id }}
           HEAD_SHA: ${{ inputs.head_sha }}
           ACCEPTED_PRODUCER: ${{ inputs.accepted_producer }}
           AUTHENTICATED_EVIDENCE_JSON: ${{ inputs.authenticated_evidence_json }}
           REVOKED_RUNS_JSON: ${{ inputs.revoked_runs_json }}
-          EXECUTION_ENVIRONMENT: ${{ inputs.execution_environment || inputs.runs_on }}
+          EXECUTION_ENVIRONMENT: ${{ inputs.execution_environment || 'unspecified' }}
         shell: bash -euo pipefail {0}
         run: |
           TREE_OID=$(git rev-parse "${HEAD_SHA}^{tree}")
+          proposed=()
+          if [ -f "$CONFIG_PATH" ]; then proposed=(--candidate-config "$CONFIG_PATH"); fi
           printf '%s' "$AUTHENTICATED_EVIDENCE_JSON" > .integration-admission/authenticated.json
           printf '%s' "$REVOKED_RUNS_JSON" > .integration-admission/revoked.json
           set +e
@@ -250,22 +278,31 @@ jobs:
             --repository "$REPOSITORY" --installation-id "$INSTALLATION_ID" \
             --tree-oid "$TREE_OID" --accepted-producer "$ACCEPTED_PRODUCER" \
             --execution-environment "$EXECUTION_ENVIRONMENT" \
+            ${proposed[@]+"${proposed[@]}"} \
             --authenticated-evidence-json .integration-admission/authenticated.json \
             --revoked-runs-json .integration-admission/revoked.json \
             --output .integration-admission/plan.json
           status=$?
           set -e
+          if [ ! -s .integration-admission/plan.json ]; then
+            echo "::error::The planner stopped without a plan (status ${status}). Its reason is in the log above. If it rejected an option, remove pack_ref or set it to this workflow's own commit."
+            exit 1
+          fi
           [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || exit "$status"
           # An older engine has no expiry rule and orders lanes differently, so its plan is not usable here.
           if ! jq -e '.schema_version == 2 and (.blocked | type == "boolean") and (.lanes | type == "object")' \
             .integration-admission/plan.json > /dev/null 2>&1; then
-            echo "::error::The planner gave no plan this workflow can read. Pin pack_ref to the same release as this workflow."
+            echo "::error::The planner gave no plan this workflow can read. Remove pack_ref or set it to this workflow's own commit."
             exit 1
           fi
           plan=$(jq -c . .integration-admission/plan.json)
           echo "plan=$plan" >> "$GITHUB_OUTPUT"
           echo "lanes=$(jq -c '.lanes | to_entries | map({lane:.key, work:.value})' .integration-admission/plan.json)" >> "$GITHUB_OUTPUT"
-          echo "blocked=$(jq -r .blocked .integration-admission/plan.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "blocked=$(jq -r .blocked .integration-admission/plan.json)"
+            echo "lane_count=$(jq -r '.lanes | length' .integration-admission/plan.json)"
+            echo "evidence_expires_at=$(jq -r '[.surfaces[].evidence.expires_at? // empty] | min // ""' .integration-admission/plan.json)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload compact plan
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -338,7 +375,8 @@ jobs:
           BLOCKED: ${{ needs.plan.outputs.blocked }}
           SHADOW: ${{ inputs.shadow }}
           BOOTSTRAP: ${{ needs.plan.outputs.bootstrap }}
-          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          LANE_COUNT: ${{ needs.plan.outputs.lane_count }}
+          EVIDENCE_EXPIRES_AT: ${{ needs.plan.outputs.evidence_expires_at }}
           REPORT_ONLY: ${{ inputs.report_only }}
           COMPONENT_MAP: ${{ needs.plan.outputs.component_map }}
         shell: bash -euo pipefail {0}
@@ -384,12 +422,18 @@ jobs:
             echo "verdict=executed_fail" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          if [ -z "$PLAN_JSON" ]; then
+          if ! [[ "$LANE_COUNT" =~ ^[0-9]+$ ]]; then
             echo "verdict=blocked_evidence" >> "$GITHUB_OUTPUT"
             echo "::error::Admission plan output is missing."
             exit 1
           fi
-          if [ "$(printf '%s' "$PLAN_JSON" | jq '.lanes | length')" -eq 0 ]; then
+          # "Re-run failed jobs" keeps the earlier plan, so check its evidence again.
+          if [ -n "$EVIDENCE_EXPIRES_AT" ] && [[ ! "$(date -u +%Y-%m-%dT%H:%M:%SZ)" < "$EVIDENCE_EXPIRES_AT" ]]; then
+            echo "verdict=blocked_evidence" >> "$GITHUB_OUTPUT"
+            echo "::error::Reused evidence expired at ${EVIDENCE_EXPIRES_AT}. Re-run all jobs, not only the failed ones."
+            exit 1
+          fi
+          if [ "$LANE_COUNT" -eq 0 ]; then
             echo "verdict=reused_or_not_applicable" >> "$GITHUB_OUTPUT"
           elif [ "$EXECUTE_RESULT" = "success" ]; then
             echo "verdict=executed_pass" >> "$GITHUB_OUTPUT"
