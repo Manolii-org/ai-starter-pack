@@ -259,6 +259,34 @@ def test_workflow_is_default_off_trusted_checkout_and_secret_free():
     assert steps["Native custody and hold admission"]["run"] == "bash trusted/scripts/ci/autofix-custody.sh"
 
 
+@pytest.mark.parametrize("name", ["codex-automation-worker.yml", "codex-automation-worker-reusable.yml"])
+def test_publisher_is_told_which_target_branch_was_admitted(name):
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"]
+    assert jobs["execute"]["outputs"]["base_ref"] == "${{ steps.worker.outputs.base_ref }}"
+    publish = next(s for s in jobs["publish_fix"]["steps"] if "autofix-publish.py" in s.get("run", ""))
+    assert publish["env"]["EXPECTED_BASE_REF"] == "${{ needs.execute.outputs.base_ref }}"
+
+
+@pytest.mark.parametrize("extra,expected", [({"base_ref": "staging"}, "staging"), ({}, "")])
+def test_run_hands_the_admitted_target_branch_to_the_publisher(monkeypatch, tmp_path, extra, expected):
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    output = tmp_path / "output"
+    for key, value in {"RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output), "GITHUB_RUN_ID": "1",
+                       "GITHUB_RUN_ATTEMPT": "1", "GITHUB_WORKFLOW_SHA": "c" * 40,
+                       "GITHUB_REPOSITORY": TARGET["repository"]}.items():
+        monkeypatch.setenv(key, value)
+    for key in ("CODEX_AUTOMATION_HOSTED", "GITHUB_STEP_SUMMARY"):
+        monkeypatch.delenv(key, raising=False)
+    (worker._state_dir() / "target.json").write_text(json.dumps({**TARGET, **extra}))
+    monkeypatch.setattr(worker, "GitHub", lambda *identity: FakeGitHub())
+    monkeypatch.setattr(worker, "execute", lambda *a, **k: (
+        {"state": "completed", "autofix": {"packet_dir": str(packet)}}, []))
+    assert worker.main(["worker", "run"]) == 0
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert values["packet"] and values["head_ref"] == TARGET["head_ref"] and values["base_ref"] == expected
+
+
 def test_image_closure_includes_the_secret_shape_catalog_or_refuses(monkeypatch, tmp_path):
     captured = {}
     def docker(*args):

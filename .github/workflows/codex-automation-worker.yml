@@ -38,6 +38,7 @@ jobs:
       pr_number: ${{ steps.worker.outputs.pr_number }}
       expected_head: ${{ steps.worker.outputs.expected_head }}
       head_ref: ${{ steps.worker.outputs.head_ref }}
+      base_ref: ${{ steps.worker.outputs.base_ref }}
       muse_fallback: ${{ steps.worker.outputs.muse_fallback }}
       muse_pr_number: ${{ steps.worker.outputs.muse_pr_number }}
       muse_head_sha: ${{ steps.worker.outputs.muse_head_sha }}
@@ -186,4 +187,5 @@ jobs:
           PR_NUMBER: ${{ needs.execute.outputs.pr_number }}
           EXPECTED_HEAD: ${{ needs.execute.outputs.expected_head }}
           HEAD_REF: ${{ needs.execute.outputs.head_ref }}
+          EXPECTED_BASE_REF: ${{ needs.execute.outputs.base_ref }}
         run: python3 -I trusted/scripts/ci/autofix-publish.py

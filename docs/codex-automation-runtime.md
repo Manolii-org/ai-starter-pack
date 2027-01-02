@@ -189,8 +189,9 @@ it with `autofix-publish.py`'s own `import_packet`). A separate `publish_fix`
 job, enabled only by `vars.CODEX_AUTOMATION_PUBLISH == 'true'`, runs the
 accepted `autofix-custody.sh` gate and then `autofix-publish.py` with
 `secrets.CODEX_AUTOMATION_PUBLISH_TOKEN`. The publisher re-checks ancestry,
-subjects, instruction surfaces, native PR state, holds, owner registration and
-head protection, sends once with an expected-ref lease, reads back and records
+subjects, instruction surfaces, native PR state, the admitted target branch
+(`EXPECTED_BASE_REF`; a PR retargeted during its review is held), holds, owner
+registration and head protection, sends once with an expected-ref lease, reads back and records
 its outcome marker; the pushed head then runs ordinary CI. Autofix completions
 are `automation.inference/v2` receipts with role `autofix`.
 

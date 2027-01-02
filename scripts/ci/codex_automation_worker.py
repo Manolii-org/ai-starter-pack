@@ -1111,7 +1111,7 @@ def main(argv):
         if (state / "packet").is_dir():
             _output(packet=f"codex-automation-packet-{target['pull_request']}-{target['head_sha']}",
                     pr_number=str(int(target["pull_request"])), expected_head=target["head_sha"],
-                    head_ref=target["head_ref"])
+                    head_ref=target["head_ref"], base_ref=target.get("base_ref", ""))
         return 0
     if command == "release":
         # Advisory only: close every claim this run recorded, so no pending
