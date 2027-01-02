@@ -207,6 +207,119 @@ def test_invalid_output_is_not_accepted(repo, mutation):
         j._validate_judge_decisions(a, [f], j._judge_evidence([f], head), [])
 
 
+def unreadable():
+    """A finding whose source the evidence packet lists but cannot supply."""
+    return finding("missing.py", 1, message="No source for this one")
+
+
+@pytest.mark.parametrize("decision", ["keep", "drop", "investigate"])
+def test_citing_unavailable_source_keeps_the_verified_finding(repo, decision):
+    """One location without source must not discard the finding next to it."""
+    _, head = repo
+    verified, unseen = finding(), unreadable()
+    e = j._judge_evidence([verified, unseen], head)
+    assert e["locations"][loc(unseen)]["status"] != "available"
+    a = answer(verified)
+    a["decisions"] += answer(unseen, decision)["decisions"]
+    result = j._validate_judge_decisions(a, [verified, unseen], e, [])
+    assert result["surviving"] == [verified.to_dict()] and result["review_action"] == "REQUEST_CHANGES"
+    assert not result["complete"] and result["dropped_count"] == 0
+    row = result["decisions"][1]
+    assert (row["decision"], row["proposed_decision"]) == ("investigate", decision)
+
+
+def test_finding_that_also_cites_unavailable_source_stays_unresolved(repo):
+    _, head = repo
+    f, unseen = finding(), unreadable()
+    a = answer(f)
+    a["decisions"][0]["evidence_ids"].append(loc(unseen))
+    a["decisions"] += answer(unseen, "investigate")["decisions"]
+    result = j._validate_judge_decisions(a, [f, unseen], j._judge_evidence([f, unseen], head), [])
+    assert result["surviving"] == [] and not result["complete"]
+
+
+def test_unavailable_source_cannot_resolve_a_disagreement(repo):
+    _, head = repo
+    verified, unseen = finding(), unreadable()
+    inv = j._investigations([unseen], [{"finding_ids": [unseen.finding_id]}, {"finding_ids": []}])
+    a = answer(verified, investigations=[{"id": inv[0]["id"], "status": "resolved",
+                                          "reason": "Source was not supplied", "evidence_ids": [loc(unseen)]}])
+    a["decisions"] += answer(unseen)["decisions"]
+    result = j._validate_judge_decisions(a, [verified, unseen], j._judge_evidence([verified, unseen], head), inv)
+    assert result["surviving"] == [verified.to_dict()] and not result["complete"]
+
+
+@pytest.mark.parametrize("where", ["decisions", "investigations"])
+def test_invented_evidence_still_refuses_the_whole_answer(repo, where):
+    _, head = repo
+    f = finding()
+    inv = j._investigations([f], [{"finding_ids": [f.finding_id]}, {"finding_ids": []}])
+    a = answer(f, investigations=[{"id": inv[0]["id"], "status": "resolved",
+                                   "reason": "Verified", "evidence_ids": [loc(f)]}])
+    a[where][0]["evidence_ids"].append("0" * 16)
+    with pytest.raises(j._AdjudicationRefused, match="cites unlisted evidence"):
+        j._validate_judge_decisions(a, [f], j._judge_evidence([f], head), inv)
+
+
+def run_judge_once(repo, monkeypatch, findings, reply):
+    root, head = repo
+    judge = j.Judge(str(root), 1, head)
+    judge.judge_log_dir = root / "logs"
+    monkeypatch.setattr(judge, "load_candidates", lambda: findings)
+    monkeypatch.setattr(j, "_endpoint", lambda **kw: ("offline", "https://example.invalid/v1/messages", False))
+    monkeypatch.setattr(j, "_urlopen_https", reply)
+    posted, advisories = [], []
+    monkeypatch.setattr(judge, "post_review_to_github", lambda *args: posted.append(args) or True)
+    monkeypatch.setattr(judge, "_post_advisory_warning", lambda detail="": advisories.append(detail) or False)
+    judge.run()
+    return judge, posted, advisories
+
+
+def says(text):
+    body = json.dumps({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}).encode()
+    return lambda *a, **kw: Response(body)
+
+
+def test_run_publishes_verified_finding_beside_unavailable_source(repo, monkeypatch):
+    verified, unseen = finding(), unreadable()
+    a = answer(verified)
+    a["decisions"] += answer(unseen, "investigate")["decisions"]
+    judge, posted, advisories = run_judge_once(repo, monkeypatch, [verified, unseen], says(json.dumps(a)))
+    assert posted == [([verified.to_dict()], "REQUEST_CHANGES")] and not advisories
+    assert judge._adjudication_incomplete
+
+
+def test_run_names_why_an_answer_was_refused_without_quoting_it(repo, monkeypatch):
+    a = answer(finding())
+    a["decisions"][0].update(finding_id="ANSWER-TEXT", reason="ANSWER-TEXT")
+    _, posted, advisories = run_judge_once(repo, monkeypatch, [finding()], says(json.dumps(a)))
+    assert not posted and len(advisories) == 1
+    assert "its answer was refused (unknown/duplicate finding disposition)" in advisories[0]
+    assert "ANSWER-TEXT" not in advisories[0]
+
+
+def test_run_says_when_the_judge_was_not_asked(repo, monkeypatch):
+    _, posted, advisories = run_judge_once(
+        repo, monkeypatch, [unreadable()], lambda *a, **kw: pytest.fail("dispatched without source"))
+    assert not posted and "the judge was not asked" in advisories[0]
+
+
+@pytest.mark.parametrize("reply", ["not JSON", TimeoutError("private detail")])
+def test_run_keeps_other_failures_unknown(repo, monkeypatch, reply):
+    def fail(*a, **kw):
+        raise reply
+
+    _, posted, advisories = run_judge_once(
+        repo, monkeypatch, [finding()], says(reply) if isinstance(reply, str) else fail)
+    assert not posted and "remote outcome may be unknown." in advisories[0]
+    assert "private detail" not in advisories[0]
+
+
+def test_judge_is_told_to_investigate_findings_without_source():
+    prompt = j.Judge("unused", 1, "a" * 40).get_judge_system_prompt()
+    assert 'status is not "available" has no source here: answer\ninvestigate' in prompt
+
+
 def test_wrong_location_cannot_resolve_disagreement(repo):
     _, head = repo
     f, other = finding(), finding("test_policy.py", 2, message="Other")
