@@ -111,6 +111,7 @@ def _opener() -> urllib.request.OpenerDirector:
     can set those, and could then intercept the token on its way to the pinned endpoint.
     """
     trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.minimum_version = ssl.TLSVersion.TLSv1_2
     paths = ssl.get_default_verify_paths()
     # The openssl_* paths are compiled in. SSL_CERT_FILE and SSL_CERT_DIR cannot change them.
     if os.path.isfile(paths.openssl_cafile):
