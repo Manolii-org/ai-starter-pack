@@ -268,7 +268,7 @@ def emit_invocation(
         status=status,
         cost_usd_cumulative=cost_value,
         detail=detail,
-        remote=True if remote is None else remote,
+        remote=remote,
         dry_run=dry_run,
     )
 

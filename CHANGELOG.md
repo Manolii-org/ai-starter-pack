@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Action needed if you send skill telemetry to a mesh endpoint.** Remote delivery now also needs the endpoint's URL in `~/.mesh-telemetry-endpoint`, a private file (mode 600) in your account home. Until you add it, events stay in the local JSONL file. Before this, a project's own settings could choose where the mesh bearer token was sent. See `docs/skill-telemetry.md`.
+
 - `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.
 
 - Consumers without a `code_owner` no longer receive a `.github/CODEOWNERS`. That file would have taken precedence over an existing root or `docs/` CODEOWNERS. Files that already exist are not changed.
