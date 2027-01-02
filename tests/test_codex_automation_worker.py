@@ -279,6 +279,7 @@ def test_run_hands_the_admitted_target_branch_to_the_publisher(monkeypatch, tmp_
     for key in ("CODEX_AUTOMATION_HOSTED", "GITHUB_STEP_SUMMARY"):
         monkeypatch.delenv(key, raising=False)
     (worker._state_dir() / "target.json").write_text(json.dumps({**TARGET, **extra}))
+    monkeypatch.setattr(worker, "GitHub", lambda *identity: FakeGitHub())
     monkeypatch.setattr(worker, "execute", lambda *a, **k: (
         {"state": "completed", "autofix": {"packet_dir": str(packet)}}, []))
     assert worker.main(["worker", "run"]) == 0
