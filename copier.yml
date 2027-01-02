@@ -504,6 +504,9 @@ _exclude:
   - "{% if not codex_review %}tests/test_codex_review_workflows.py{% endif %}"
   - "{% if not codex_review %}tests/test_codex_automation_request.py{% endif %}"
   # isolation_profile=strict: the maintainer's Doppler / LiteLLM / fleet-coupled files.
+  # Without a code_owner there is nothing to assign. A rendered .github/CODEOWNERS
+  # would also take precedence over a consumer's own root or docs/ CODEOWNERS.
+  - "{% if not code_owner %}.github/CODEOWNERS{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/setup-env-secret.yml{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/dependabot-manual-automerge.yml{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/monitor-litellm.yml{% endif %}"
