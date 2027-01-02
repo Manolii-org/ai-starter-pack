@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The next release is 2.15.0, and every version file now says so. `release-tag.yml` refuses a pack tag unless `pack.manifest.yml` at the source commit names the same version, and it creates nothing when it refuses. v2.14.0 was tagged while its files still said 2.1.0, so installed plugins saw no update. Merge the version bump before you dispatch a release. Component tags are not affected.
+
 - Codex can run two required security reviews on the subscription. Until now `security-boundary-test` and `shell-security` were always skipped there, so a review that needed them never finished as complete. An owner can list them under `subscription_security_roles` in `.github/codex-automation.json`. They are skipped as before when the authoring trailers in the PR body or any commit show that Codex may have written part of the change, or when that history cannot be read completely. Off by default. `sast-scan` and `security-deep-dive` cannot be listed, because they need scanner results that this route does not have. See `docs/codex-automation-runtime.md`.
 
 - A repair that the Codex worker publishes now names Codex as its author. Before, the `[autofix]` commit carried no author trailer, so it read as a person's change, and Codex could review its own repair even with `review_independence` on. Only repositories that turned `autofix` on are affected.

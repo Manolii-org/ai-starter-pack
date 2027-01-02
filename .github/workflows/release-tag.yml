@@ -153,6 +153,17 @@ jobs:
               echo "Refusing Pack release — source commit must be reachable from main" >&2
               exit 1
             fi
+            # Installed plugins update only when the version in the files changes. v2.14.0
+            # was tagged while its files still said 2.1.0, so no cached plugin refreshed.
+            # A test keeps every other version file equal to pack.manifest.yml.
+            VERSION=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl -sf --max-time 30 -H @- \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/$REPO/contents/pack.manifest.yml?ref=$SHA" |
+              sed -n 's/^version: "\([^"]*\)".*/\1/p')
+            if [ "v$VERSION" != "$TAG" ]; then
+              echo "Refusing Pack release — pack.manifest.yml at the source commit does not say ${TAG#v}. Merge the version bump first." >&2
+              exit 1
+            fi
           fi
 
           # ANNOTATED, not lightweight. `README.md` and master's CLAUDE.md both
