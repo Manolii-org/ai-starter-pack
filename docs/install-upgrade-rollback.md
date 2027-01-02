@@ -31,14 +31,29 @@ releases (for example `litellm-product-v*`), so "latest" can name a release
 that is not the pack. Always pin the 40-character commit, not the tag name:
 tags are discovery labels, commits are what you run.
 
+Every reviewed pack release also publishes `ai-starter-pack-vX.Y.Z-release-metadata.json`
+and `ai-starter-pack-vX.Y.Z-release-notes.md` assets with the source archive. The
+metadata records the supported reader range, immutable source revision, package
+digest, minimum compatible consumer, upgrade command, change summary and previous
+pin. The previous pin is the prior lower stable tag that is an ancestor of the
+release source; it is a tag-to-tag comparison baseline, not evidence that the
+prior tag was published as a GitHub Release. Read the metadata before upgrading;
+if the current pin is outside the supported reader range or below the minimum
+compatible consumer, treat the move as a migration rather than a routine update.
+
 ## New app: one command
 
 ```bash
 copier copy --vcs-ref="$SHA" gh:Manolii-org/ai-starter-pack my-app
 ```
 
-Copier asks the template questions. Every platform-connected feature
-(`oss_routing`, `kl_integration`, `langfuse_telemetry`, `mesh_telemetry`)
+Copier asks the template questions. `org_name` derives the capability universe
+for registered ecosystem organisations; `ip_owner` records the owning entity in
+the generated repository context; `code_owner` is optional and empty means the
+render does not invent review ownership. The generated repository context and
+CODEOWNERS are first-render ownership surfaces: later template upgrades preserve
+local edits rather than overwriting project ownership. Every platform-connected
+feature (`oss_routing`, `kl_integration`, `langfuse_telemetry`, `mesh_telemetry`)
 defaults to off. Choose `isolation_profile=strict` for a repository that must
 never couple to maintainer-hosted services. The template defines no Copier
 tasks or migrations, so `--trust` is not needed; a release that adds them will
@@ -84,9 +99,37 @@ and extend the Renovate preset so pack bumps arrive as reviewed PRs:
 { "extends": ["github>Manolii-org/ai-starter-pack"] }
 ```
 
+Repositories opting into Integration Admission may generate its hand-off config from an
+owned component map. This is additive; existing hand-written admission configs remain valid:
+
+```bash
+python3 scripts/ci/component_map.py init \
+  --output config/component-map.json \
+  --organisation your-org --repository your-org/your-app \
+  --owner your-team --path 'src/**' --check 'python3 -m pytest'
+python3 scripts/ci/component_map.py compile --output config/integration-admission.json
+python3 scripts/ci/component_map.py validate --check-generated
+```
+
+Edit the generated starter map to match real owners, dependencies, contracts, checks,
+targets and recovery references before committing. See
+[contracts/component-map.md](contracts/component-map.md).
+
 ## Upgrade
 
 `copier update` needs a clean working tree with the previous render committed.
+Preview it first in a disposable copy. The preview uses the committed project
+state, applies the target render only in that copy, and leaves the real working
+tree untouched:
+
+```bash
+python3 scripts/pack-upgrade-preview.py --target "<new release SHA>" --diff
+python3 scripts/pack-upgrade-preview.py --target "<new release SHA>" --check   # CI: exit 1 if the upgrade would change files
+```
+
+Review the reported files, including files preserved by the consumer-owned
+`ai-manifest.yaml` / `config/agent-checks.json` contract. Then apply the real
+upgrade deliberately:
 
 ```bash
 copier update --vcs-ref="<new release SHA>" --defaults

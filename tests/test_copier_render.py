@@ -1,9 +1,11 @@
 """Test suite for Copier template rendering (copier.yml)."""
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -218,6 +220,10 @@ def test_email_capture_framework_renders(default_render):
     assert (default_render / "bin/email-capture").stat().st_mode & 0o111
 
 
+def test_upgrade_preview_command_ships(default_render):
+    assert (default_render / "scripts/pack-upgrade-preview.py").is_file()
+
+
 def test_feature_flags_gate_optional_surfaces(default_render):
     """Disabled flags omit optional files; enabling all flags restores them."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -256,6 +262,7 @@ def test_rendered_release_workflow_ships_helper_without_pack_roster(default_rend
     for mode, rendered in (("default", default_render), ("branded", branded_render)):
         planner = rendered / ".github/scripts/plan-pack-release.py"
         assert planner.is_file()
+        assert (rendered / ".github/scripts/build-pack-release-metadata.py").is_file()
         assert not (rendered / "config/workflow-owner-approvals.json").exists()
         assert (rendered / "scripts/lib/release_subject.py").is_file()
         output = tmp_path / mode
@@ -289,51 +296,56 @@ def test_cost_profile_lean_omits_measured_waste_callers(default_render):
         assert default_files - lean_files == lean_only
 
 
-@pytest.mark.parametrize(
-    ("flags", "expected"),
-    [
+def test_rendered_readme_counts_match_rendered_tree():
+    """Every advertised component count describes the selected render."""
+    cases = [
         ({}, {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 49}),
+              "Scripts": 74, "Husky": 3, "CI": 50, "Docs": 49}),
         ({flag: "true" for flag in FEATURE_FLAGS},
          {"Hooks": 5, "Commands": 54, "Skills": 50, "Agents": 28,
-              "Scripts": 73, "Husky": 3, "CI": 50, "Docs": 51}),
+              "Scripts": 74, "Husky": 3, "CI": 50, "Docs": 51}),
         ({"cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 49, "Docs": 49}),
+              "Scripts": 74, "Husky": 3, "CI": 49, "Docs": 49}),
         ({"codex_review": "false"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 73, "Husky": 3, "CI": 42, "Docs": 49}),
+              "Scripts": 74, "Husky": 3, "CI": 42, "Docs": 49}),
         ({"isolation_profile": "strict"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 49}),
+              "Scripts": 71, "Husky": 3, "CI": 38, "Docs": 49}),
         ({"isolation_profile": "strict", "cost_profile": "lean"},
          {"Hooks": 5, "Commands": 51, "Skills": 46, "Agents": 27,
-              "Scripts": 70, "Husky": 3, "CI": 38, "Docs": 49}),
-    ],
-)
-def test_rendered_readme_counts_match_rendered_tree(flags, expected):
-    """Every advertised component count describes the selected render."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        dst = Path(tmpdir) / "render"
-        dst.mkdir()
-        render(dst, **flags)
-        readme = (dst / "README-STARTER-PACK.md").read_text(encoding="utf-8")
-        locations = {
-            "Hooks": (".claude/hooks", "files"),
-            "Commands": (".claude/commands", "files"),
-            "Skills": (".claude/skills", "dirs"),
-            "Agents": (".claude/agents", "files"),
-            "Scripts": ("scripts", "files"),
-            "Husky": (".husky", "files"),
-            "CI": (".github/workflows", "files"),
-            "Docs": ("docs", "files"),
-        }
-        for label, count in expected.items():
-            directory, unit = locations[label]
-            entries = list((dst / directory).iterdir())
-            actual = sum(p.is_dir() if unit == "dirs" else p.is_file() for p in entries)
-            assert actual == count, f"test expectation drift for {label}"
-            assert re.search(rf"\*\*{label}\*\*.*\({actual} {unit}\)", readme)
+              "Scripts": 71, "Husky": 3, "CI": 38, "Docs": 49}),
+    ]
+
+    def check(case):
+        flags, expected = case
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dst = Path(tmpdir) / "render"
+            dst.mkdir()
+            render(dst, **flags)
+            readme = (dst / "README-STARTER-PACK.md").read_text(encoding="utf-8")
+            locations = {
+                "Hooks": (".claude/hooks", "files"),
+                "Commands": (".claude/commands", "files"),
+                "Skills": (".claude/skills", "dirs"),
+                "Agents": (".claude/agents", "files"),
+                "Scripts": ("scripts", "files"),
+                "Husky": (".husky", "files"),
+                "CI": (".github/workflows", "files"),
+                "Docs": ("docs", "files"),
+            }
+            for label, count in expected.items():
+                directory, unit = locations[label]
+                entries = list((dst / directory).iterdir())
+                actual = sum(p.is_dir() if unit == "dirs" else p.is_file() for p in entries)
+                assert actual == count, f"test expectation drift for {label}"
+                assert re.search(rf"\*\*{label}\*\*.*\({actual} {unit}\)", readme)
+
+    # The independent Copier renders dominate this lane; parallelism preserves
+    # the assertions while keeping each validation command inside its budget.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        list(pool.map(check, cases))
 
 
 def test_validation_layout_distribution_boundary(default_render, branded_render):
@@ -434,10 +446,17 @@ def test_release_capability_distribution_boundary(default_render, branded_render
         "scripts/ci/agent_ci_contracts.py",
         "scripts/ci/agent_ci_state.py",
         "docs/coordinated-releases.md",
+        "docs/contracts/component-map.md",
+        "docs/contracts/integration-admission.md",
+        "config/component-map.example.json",
+        "schemas/component-map.v1.schema.json",
+        "scripts/ci/component_map.py",
+        "scripts/ci/integration_admission.py",
         "schemas/release-manifest.v1.schema.json",
         "schemas/release-manifest.v2.schema.json",
         "schemas/release-source-policy.v1.schema.json",
         "schemas/release-adoption.v1.schema.json",
+        ".github/actions/component-impact/action.yml",
         ".github/actions/validate-release-manifest/action.yml",
         ".github/actions/validate-release-manifest/release_manifest.py",
         ".github/actions/validate-release-manifest/release_state.py",
@@ -534,6 +553,110 @@ else:
         )
         assert portable.returncode == 0, portable.stdout + portable.stderr
         assert "Ran 1 test" in portable.stderr, "the positive consumer smoke must execute"
+
+
+def test_component_map_rendered_install_upgrade_repeat_and_downgrade(tmp_path):
+    """Upgrade real rendered consumers, repeat without drift and revert to the prior pin."""
+    old_ref = "4b0295e4f85ab9b62f9b498f53394c04e1d77d3c"
+    fixture_old = "v99.0.0"
+    fixture_new = "v99.0.1"
+    fixtures = ROOT / "scripts/tests/fixtures/component-map"
+    shapes = ("simple-app", "workspace", "api-worker", "mobile-client", "validation-only")
+    template = tmp_path / "template"
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    def template_git(*args):
+        result = subprocess.run(["git", "-C", str(template), *args], env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, f"template git {args}: {result.stdout}{result.stderr}"
+        return result.stdout.strip()
+
+    clone = subprocess.run(
+        ["git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(template)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert clone.returncode == 0, clone.stdout + clone.stderr
+    template_git("tag", fixture_old, old_ref)
+    template_git("tag", fixture_new, "HEAD")
+
+    old_render = tmp_path / "old-render"
+    render_old = subprocess.run(
+        [sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", f"--vcs-ref={fixture_old}", str(template), str(old_render)],
+        capture_output=True, text=True, timeout=180,
+    )
+    assert render_old.returncode == 0, render_old.stdout + render_old.stderr
+    assert not (old_render / "scripts/ci/component_map.py").exists()
+
+    def exercise(name):
+        project = tmp_path / f"consumer-{name}"
+        shutil.copytree(old_render, project)
+
+        def git(*args):
+            result = subprocess.run(["git", *args], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, f"{name} git {args}: {result.stdout}{result.stderr}"
+            return result.stdout.strip()
+
+        def copier(*args):
+            result = subprocess.run(
+                [sys.executable, "-m", "copier", *args],
+                cwd=project, env=env, capture_output=True, text=True, timeout=180,
+            )
+            assert result.returncode == 0, f"{name} copier {args}: {result.stdout}{result.stderr}"
+
+        def component_cli(*args):
+            result = subprocess.run(
+                [sys.executable, "scripts/ci/component_map.py", *map(str, args)],
+                cwd=project, env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, f"{name} component map {args}: {result.stdout}{result.stderr}"
+
+        git("init", "-q", "-b", "main")
+        git("add", ".")
+        git("commit", "-qm", "old render")
+        old_answers = (project / ".copier-answers.yml").read_bytes()
+
+        copier("update", "--defaults", "--quiet", f"--vcs-ref={fixture_new}")
+        script = project / "scripts/ci/component_map.py"
+        assert script.exists()
+        git("add", ".")
+        git("commit", "-qm", "upgrade pack")
+        upgrade_commit = git("rev-parse", "HEAD")
+
+        fixture = fixtures / name
+        (project / "config").mkdir(exist_ok=True)
+        shutil.copy2(fixture / "component-map.json", project / "config/component-map.json")
+        if (fixture / "contracts").is_dir():
+            shutil.copytree(fixture / "contracts", project / "contracts", dirs_exist_ok=True)
+        map_path = project / "config/component-map.json"
+        generated_path = project / "config/integration-admission.json"
+        component_cli("compile", "--root", project, "--map", map_path, "--output", generated_path)
+        component_cli("validate", "--root", project, "--map", map_path,
+                      "--generated", generated_path, "--check-generated")
+        git("add", ".")
+        git("commit", "-qm", "adopt component map")
+
+        copier("update", "--defaults", "--quiet", f"--vcs-ref={fixture_new}")
+        assert git("status", "--porcelain") == "", f"{name}: repeat upgrade produced a diff"
+
+        git("revert", "--no-edit", upgrade_commit)
+        assert not script.exists(), f"{name}: rollback retained the new runtime"
+        assert map_path.exists(), f"{name}: rollback discarded project-owned map state"
+        assert generated_path.exists(), f"{name}: rollback discarded project-owned generated evidence"
+        assert (project / ".copier-answers.yml").read_bytes() == old_answers
+        assert git("status", "--porcelain") == ""
+        return name
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(shapes)) as pool:
+        assert sorted(pool.map(exercise, shapes)) == sorted(shapes)
 
 
 def test_security_audit_tests_run_in_rendered_consumers(default_render, branded_render):
@@ -641,7 +764,7 @@ def test_skip_if_exists_contract(has_native_lock):
     copier_config = yaml.safe_load((ROOT / "copier.yml").read_text())
     skip_if_exists = set(copier_config.get("_skip_if_exists", []))
 
-    expected = {"CLAUDE.md", ".claude/model-routing.json", ".claude/mcp.json", ".claude/hooks/session-start.sh", "ai-manifest.yaml", "config/agent-checks.json", "scripts/ci/codex-review-worker.json", "scripts/ci/codex-automation-worker.json",
+    expected = {"CLAUDE.md", ".claude/model-routing.json", ".claude/mcp.json", ".claude/hooks/session-start.sh", ".ai/repo-context.yaml", ".github/CODEOWNERS", "ai-manifest.yaml", "config/agent-checks.json", "scripts/ci/codex-review-worker.json", "scripts/ci/codex-automation-worker.json",
                 # QA framework owner config + host hook files (docs/qa-framework.md)
                 "config/qa.json", ".cursor/hooks.json", ".codex/hooks.json",
                 ".githooks/pre-push"}
@@ -665,6 +788,8 @@ def test_skip_if_exists_contract(has_native_lock):
         recipes.write_text('{"owner": "local"}\n')
         manifest = dst / "ai-manifest.yaml"
         manifest.write_text('requires: [{plugin: platform/framework, ref: "1.14.0"}]\n')
+        codeowners = dst / ".github/CODEOWNERS"
+        codeowners.write_text("* @local/reviewers\n")
         native_lock = dst / ".ai/native-guidance-lock.json"
         if has_native_lock:
             native_lock.write_text('{"ref":"1.14.0","resolved_version":"1.14.0"}\n')
@@ -697,6 +822,7 @@ def test_skip_if_exists_contract(has_native_lock):
         assert session_hook.read_text() == "#!/bin/sh\necho LOCAL\n"
         assert recipes.read_text() == '{"owner": "local"}\n'
         assert manifest.read_text() == 'requires: [{plugin: platform/framework, ref: "1.14.0"}]\n'
+        assert codeowners.read_text() == "* @local/reviewers\n"
         if has_native_lock:
             assert native_lock.read_text() == '{"ref":"1.14.0","resolved_version":"1.14.0"}\n'
         else:
@@ -1105,12 +1231,96 @@ def strict_render(tmp_path_factory):
     return dst
 
 
-def test_pack_context_manifest_never_ships(default_render, strict_render):
-    """The pack's .ai/repo-context.yaml names Manolii-org/ai-starter-pack; a
-    rendered instance inheriting it would claim the template's identity."""
+def test_unregistered_projects_get_explicit_consumer_context_identity(default_render, strict_render):
+    """The pack's .ai/repo-context.yaml names Manolii-org/ai-starter-pack; an
+    unregistered instance must neither inherit it nor omit its own owner."""
     assert (ROOT / ".ai/repo-context.yaml").is_file()
     for rendered in (default_render, strict_render):
-        assert not (rendered / ".ai/repo-context.yaml").exists()
+        context = yaml.safe_load((rendered / ".ai/repo-context.yaml").read_text())
+        assert context["schema_version"] == 1
+        assert context["repo"] == f"your-org/{rendered.name}"
+        assert context["universe"] == "unregistered"
+        assert context["ip_owner"] == "your-org"
+        assert context["front_door"] == "README-STARTER-PACK.md"
+        assert context["commands"]
+        assert context["authority"]
+        assert context["boundaries"]
+        manifest = yaml.safe_load((rendered / "ai-manifest.yaml").read_text())
+        assert manifest["universe"] == "unregistered"
+
+
+def test_registered_render_generates_consumer_context_identity(tmp_path):
+    """A registered ecosystem project gets its own context, not the pack identity."""
+    dst = tmp_path / "registered"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org", code_owner="@example/maintainers")
+    context = yaml.safe_load((dst / ".ai/repo-context.yaml").read_text())
+    assert context["schema_version"] == 1
+    assert context["repo"] == f"Manolii-org/{dst.name}"
+    assert context["universe"] == "manolii"
+    assert context["ip_owner"] == "Manolii Pty Ltd"
+    assert context["front_door"] == "README-STARTER-PACK.md"
+    assert set(context) <= {
+        "schema_version", "repo", "universe", "ip_owner", "purpose", "front_door",
+        "capabilities", "commands", "authority", "boundaries",
+    }
+    manifest = yaml.safe_load((dst / "ai-manifest.yaml").read_text())
+    assert manifest["universe"] == "manolii"
+    codeowners = (dst / ".github/CODEOWNERS").read_text()
+    assert "* @example/maintainers" in codeowners
+    assert "@adrian-patty" not in codeowners
+
+
+def test_blank_code_owner_does_not_invent_review_assignment(tmp_path):
+    dst = tmp_path / "ownerless"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org")
+    assert not (dst / ".github/CODEOWNERS").exists()
+
+
+@pytest.mark.parametrize("owned_path", [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"])
+def test_update_keeps_consumer_codeowners_authoritative(tmp_path, owned_path):
+    """GitHub reads .github/, then root, then docs/: an update must not add a file that wins."""
+    dst = tmp_path / "owned"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org")
+    owned = dst / owned_path
+    owned.parent.mkdir(parents=True, exist_ok=True)
+    owned.write_text("* @local/reviewers\n")
+    subprocess.run([
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", "--overwrite",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org", str(ROOT), str(dst),
+    ], check=True)
+    present = [p for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS") if (dst / p).exists()]
+    assert present == [owned_path]
+    assert owned.read_text() == "* @local/reviewers\n"
+
+
+@pytest.mark.parametrize("owner", ["@valid\n*", "@", "@org/", "@/team", "@org/team/extra"])
+def test_code_owner_rejects_malformed_owner_shapes(tmp_path, owner):
+    dst = tmp_path / "bad-owner"
+    dst.mkdir()
+    cmd = [
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org",
+        f"--data=code_owner={owner}", str(ROOT), str(dst),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "code_owner must be empty or one GitHub owner" in result.stderr + result.stdout
+
+
+def test_registered_context_is_consumer_owned_on_update(tmp_path):
+    dst = tmp_path / "registered-owned"
+    dst.mkdir()
+    render(dst, org_name="Manolii-org")
+    context = dst / ".ai/repo-context.yaml"
+    context.write_text("schema_version: 1\nrepo: example/local-customisation\n")
+    subprocess.run([
+        sys.executable, "-m", "copier", "copy", "--defaults", "--quiet", "--overwrite",
+        "--vcs-ref=HEAD", "--data=org_name=Manolii-org", str(ROOT), str(dst),
+    ], check=True)
+    assert context.read_text() == "schema_version: 1\nrepo: example/local-customisation\n"
 
 
 def test_telemetry_keys_follow_the_flag(default_render, tmp_path):

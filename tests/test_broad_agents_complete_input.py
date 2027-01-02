@@ -332,6 +332,30 @@ def test_api_prompt_adaptation_preserves_all_checks_and_interactive_source(runne
     message = sent[0][0]['messages'][0]['content']
     assert rendered in message and 'FULL_SOURCE_TAIL' in message
     assert 'Return every confirmed finding' in message
+    assert 'supplied diff is the complete evidence available to this pass' in rendered
+    assert 'not prerequisites for this no-tool pass' in rendered
+
+
+def test_architecture_api_prompt_removes_interactive_tools_and_states_no_tool_contract(runner, monkeypatch):
+    source = ROOT / '.claude/agents/architecture-impact.md'
+    agent = runner.parse_agent_file(source)
+    rendered = runner._api_instructions(agent.instructions)
+    assert 'Bash("mkdir' in agent.instructions and 'Bash("mkdir' not in rendered
+    assert '<!-- api-interactive:start -->' not in rendered
+    assert '## Tools' not in rendered
+    checks = agent.instructions.split('## Checks', 1)[1]
+    assert checks in rendered
+    for required in ('supplied diff is the complete evidence',
+                     'not prerequisites for the no-tool pass',
+                     'never invent a count', 'missing_context',
+                     'return the JSON response directly',
+                     'Do not claim unavailable source was inspected'):
+        assert required in rendered
+    sent = replies(monkeypatch, runner, [response()])
+    result = runner.invoke_agent(agent, '', 'FULL_SOURCE_TAIL')
+    assert 'skipped' not in result
+    message = sent[0][0]['messages'][0]['content']
+    assert rendered in message and 'FULL_SOURCE_TAIL' in message
 
 
 @pytest.mark.parametrize('text', ['before <!-- api-interactive:start --> rest',

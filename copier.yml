@@ -34,6 +34,36 @@ org_name:
   help: GitHub org the rendered instance belongs to
   default: "{% if install_mode == 'branded' %}manolii-org{% else %}your-org{% endif %}"
 
+# ── Repository identity ─────────────────────────────────────────────────────
+# Universe ids are the public capability-manifest scopes, not credentials. A
+# project outside those universes is explicitly `unregistered`: it still owns
+# its repository identity and IP owner, but no registered universe scope.
+universe:
+  type: str
+  when: false
+  default: "{% if org_name.lower() in ['manolii', 'manolii-org'] %}manolii{% elif org_name.lower() in ['buro', 'buro-built'] %}buro{% elif org_name.lower() in ['impaktful', 'impaktful-platform'] %}impaktful{% elif org_name.lower() == 'cpdcheck' %}cpdcheck{% else %}unregistered{% endif %}"
+
+ip_owner:
+  type: str
+  help: Legal entity or organisation that owns this repository's IP
+  default: "{% if universe == 'manolii' %}Manolii Pty Ltd{% elif universe == 'buro' %}Buro Built{% elif universe == 'impaktful' %}Impaktful Pty Ltd{% elif universe == 'cpdcheck' %}Ensombl Pty Ltd{% else %}{{ org_name }}{% endif %}"
+
+code_owner:
+  type: str
+  help: Optional GitHub reviewer owner for CODEOWNERS, as @user or @org/team; empty means no reviewer assignment is invented
+  default: ""
+  validator: >-
+    {% if code_owner and (
+      not code_owner.startswith('@')
+      or code_owner.split() != [code_owner]
+      or not code_owner[1:]
+      or code_owner[1:].startswith('/')
+      or code_owner[1:].endswith('/')
+      or code_owner[1:].count('/') > 1
+    ) %}
+    code_owner must be empty or one GitHub owner in @user or @org/team form
+    {% endif %}
+
 # ── Feature flags (all default off — ADR-0023 Decision 5 tenet 3) ───────────
 oss_routing:
   type: bool
@@ -225,9 +255,9 @@ _exclude:
   # Pack-only: an instance can omit the monitor this test runs (cost_profile,
   # isolation_profile).
   - tests/test_monitor_litellm_incident.py
-  # The pack's own leaf context manifest (master context governance); a rendered
-  # instance must author its own, never inherit the template's identity.
-  - /.ai/repo-context.yaml
+  # The pack's own leaf context manifest (master context governance) is paired
+  # with .ai/repo-context.yaml.jinja. Copier's deterministic templated-sibling
+  # rule renders the consumer-owned manifest instead of copying this identity.
   # Pack estate policy. consumer_repository is this repo; a rendered consumer
   # must commit its own admission file rather than inherit this one.
   - /.ai/capabilities.json
@@ -477,6 +507,9 @@ _exclude:
   - "{% if not codex_review %}tests/test_codex_review_workflows.py{% endif %}"
   - "{% if not codex_review %}tests/test_codex_automation_request.py{% endif %}"
   # isolation_profile=strict: the maintainer's Doppler / LiteLLM / fleet-coupled files.
+  # Without a code_owner there is nothing to assign. A rendered .github/CODEOWNERS
+  # would also take precedence over a consumer's own root or docs/ CODEOWNERS.
+  - "{% if not code_owner %}.github/CODEOWNERS{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/setup-env-secret.yml{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/dependabot-manual-automerge.yml{% endif %}"
   - "{% if isolation_profile == 'strict' %}.github/workflows/monitor-litellm.yml{% endif %}"
@@ -510,4 +543,6 @@ _skip_if_exists:
   - .claude/model-routing.json
   - .claude/mcp.json
   - .claude/hooks/session-start.sh
+  - .ai/repo-context.yaml
+  - .github/CODEOWNERS
   - ai-manifest.yaml
