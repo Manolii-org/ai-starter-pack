@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `integration-admission-reusable.yml` no longer reads inputs that the candidate commit supplies. It clears its working directory before preparing evidence, and its inline Python runs isolated from the checkout. Callers should use this version or later.
+
+- Consumers without a `code_owner` no longer receive a `.github/CODEOWNERS`. That file would have taken precedence over an existing root or `docs/` CODEOWNERS. Files that already exist are not changed.
+
 - The reviewers no longer refuse a whole PR because a changed line reads a credential by name. The screen that keeps secrets out of model requests sees one diff line at a time and cannot tell whether an environment lookup ends there, so it stopped the classifier and no reviewer ran. The classifier, specialists and broad reviewers now check such a Python line against the exact Git version the diff names, with the proof the Judge already uses. In shell and YAML files (`.sh`, `.bash`, `.yml`, `.yaml`), a shell-style assignment whose complete double-quoted value is a variable reference — also an empty default or a variable-reference default — is also accepted. YAML mappings (`NAME: "$VAR"`) are still refused. The text sent is unchanged and known token formats are still refused everywhere. A literal value, a literal default, another language, another file type, or a Python file whose Git blob is unavailable is refused as before. No caller change.
 
 - Muse Code no longer reviews a change it may have written. Before, only the hand-over of a Codex-written change checked this, so Muse could review its own work whenever Codex was out of capacity. The Muse worker now checks for every caller: it reads the authoring trailers in the PR body and every commit, and posts nothing (`reviewed` stays `false`) if Muse is named, an author cannot be named (for example `X-Originating-Agent: managed-cli` alone), or the history cannot be read completely. Such a change waits for another reviewer. Consumers get this when they move the pin of `muse-fallback-review-reusable.yml`.

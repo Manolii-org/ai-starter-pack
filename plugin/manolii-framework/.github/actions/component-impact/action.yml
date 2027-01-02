@@ -57,5 +57,5 @@ runs:
         echo "### Component impact" >> "$GITHUB_STEP_SUMMARY"
         echo '<details><summary>Report-only dependency impact</summary>' >> "$GITHUB_STEP_SUMMARY"
         echo >> "$GITHUB_STEP_SUMMARY"
-        python3 -c 'import os; s=open(os.environ["OUTPUT_MARKDOWN"], encoding="utf-8").read(); truncated=len(s)>65536; h=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); h.write(s[:65536]); h.write("\n\n_Truncated; see the workflow artifact for the complete report._\n" if truncated else ""); h.close()'
+        python3 -I -c 'import os; s=open(os.environ["OUTPUT_MARKDOWN"], encoding="utf-8").read(); truncated=len(s)>65536; h=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); h.write(s[:65536]); h.write("\n\n_Truncated; see the workflow artifact for the complete report._\n" if truncated else ""); h.close()'
         echo '</details>' >> "$GITHUB_STEP_SUMMARY"
